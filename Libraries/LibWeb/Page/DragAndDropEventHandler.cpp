@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Base64.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibWeb/DOM/Document.h>
@@ -152,24 +153,10 @@ EventResult DragAndDropEventHandler::handle_drag_start(
     if (!text.has_value() && selection_text.has_value())
         text = move(selection_text);
 
-    if (text.has_value()) {
-        m_drag_data_store->add_item({
-            .kind = HTML::DragDataStoreItem::Kind::Text,
-            .type_string = "text/plain"_utf16,
-            .data = Utf16String::from_utf8(*text),
-            .file_data = {},
-            .file_name = {},
-        });
-    }
-    for (auto const& url : urls) {
-        m_drag_data_store->add_item({
-            .kind = HTML::DragDataStoreItem::Kind::Text,
-            .type_string = "text/uri-list"_utf16,
-            .data = Utf16String::formatted("{}\r\n", url),
-            .file_data = {},
-            .file_name = {},
-        });
-    }
+    if (text.has_value())
+        m_drag_data_store->add_text("text/plain"_utf16, Utf16String::from_utf8(*text));
+    for (auto const& url : urls)
+        m_drag_data_store->add_text("text/uri-list"_utf16, Utf16String::formatted("{}\r\n", url));
 
     for (auto& file : files) {
         auto contents = file.take_contents();
@@ -271,16 +258,22 @@ Web::DragData DragAndDropEventHandler::drag_data() const
     if (!m_drag_data_store)
         return data;
 
-    for (auto const& item : m_drag_data_store->item_list()) {
+    for (size_t index = 0; index < m_drag_data_store->size(); ++index) {
+        auto item = m_drag_data_store->item_at(index);
         Web::DragDataItem result;
         result.type = item.type_string.to_utf16_string().to_utf8();
-        if (item.kind == HTML::DragDataStoreItem::Kind::Text) {
+        if (!item.is_file) {
             result.kind = Web::DragDataItem::Kind::Text;
             result.text = item.data.to_utf8();
         } else {
             result.kind = Web::DragDataItem::Kind::File;
-            result.file_data = item.file_data;
-            result.file_name = item.file_name.to_utf8();
+            // The store keeps the file's name in the item data and its bytes
+            // behind a base64 accessor.
+            result.file_name = item.data.to_utf8();
+            if (auto encoded = m_drag_data_store->file_data_as_base64(index); !encoded.is_error()) {
+                if (auto decoded = decode_base64(encoded.value().bytes_as_string_view()); !decoded.is_error())
+                    result.file_data = decoded.release_value();
+            }
         }
         data.items.append(move(result));
     }
