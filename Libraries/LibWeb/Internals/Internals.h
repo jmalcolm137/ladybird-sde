@@ -19,6 +19,8 @@
 #include <LibWeb/Internals/InternalAnimationTimeline.h>
 #include <LibWeb/Internals/InternalsBase.h>
 #include <LibWeb/Painting/Forward.h>
+#include <LibWeb/WebIDL/Buffers.h>
+#include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebCommon/WebIDL/Types.h>
@@ -71,6 +73,7 @@ public:
 
     void gc();
     u32 worker_agent_count() const;
+    u32 network_body_pump_count() const;
     void gc_async(bool move_cells, GC::Ref<WebIDL::Promise>);
     WebIDL::UnsignedLongLong discard_decoded_image_frames();
     WebIDL::ExceptionOr<void> mark_as_garbage(Utf16String const& variable_name);
@@ -148,7 +151,7 @@ public:
     void set_long_stack_traces_enabled(bool);
     Optional<Vector<String>> complete_console_input(Utf16String const& input);
 
-    void find_in_page(Utf16String const& query, bool highlight_all);
+    void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive);
     void find_in_page_next_match();
     void find_in_page_end();
 
@@ -210,6 +213,7 @@ public:
     Utf16String get_computed_aria_level(DOM::Element& element);
     void set_accessibility_focus_target(DOM::Element& element);
     void set_accessibility_interested();
+    void set_listen_for_dom_mutations();
 
     static u16 get_echo_server_port();
     static void set_echo_server_port(u16 port);
@@ -218,7 +222,7 @@ public:
 
     WebIDL::ExceptionOr<void> set_hsts_policy(Utf16String const& domain, u64 max_age, bool include_sub_domains);
     WebIDL::ExceptionOr<void> ingest_hsts_header(Utf16String const& url, Utf16String const& header_value);
-    WebIDL::ExceptionOr<bool> is_known_hsts_host(Utf16String const& domain);
+    GC::Ref<WebIDL::Promise> is_known_hsts_host(Utf16String const& domain);
 
     void set_browser_zoom(double factor);
     void set_device_pixel_ratio(double ratio);
@@ -295,10 +299,12 @@ public:
     void release_system_microphone_answer();
     Utf16String microphone_state();
     bool audio_capture_is_pending();
+    WebIDL::ExceptionOr<GC::Ref<MediaCapture::MediaStreamTrack>> create_encoded_video_track(WebIDL::BufferSourceVariant const& media);
     void release_held_permission_prompt(WebIDL::UnsignedLong waiters);
     GC::Ref<WebIDL::Promise> advance_permission_clock(WebIDL::UnsignedLongLong milliseconds);
     Vector<String> permission_cache_origins();
     String notifications_state_for_testing();
+    String virtual_authenticator_command_for_testing(Utf16String const& command, Utf16String const& parameters);
     void click_notification_for_testing(NotificationsAPI::Notification&);
     void click_notification_by_id_for_testing(WebIDL::UnsignedLongLong browser_notification_id);
     void dismiss_notification_for_testing(NotificationsAPI::Notification&);
@@ -311,6 +317,7 @@ public:
     void synchronize_compositor();
     void hold_next_frame(Utf16String const& hold);
     Utf16String last_frame_presented_by(DOM::Document&);
+    String display_list_window_scroll_positions(DOM::Document&);
     void inject_clock_tick(double frame_time_ms, Optional<double> viewport_scroll_y);
     void inject_clock_tick_scrolling_element(double frame_time_ms, DOM::Element& scroller, double x, double y);
     void inject_hover_pointer(double x, double y, Optional<double> frame_time_ms, Optional<u64> input_event_id, u32 buttons);
@@ -342,6 +349,7 @@ public:
     void force_parallel_layout();
     GC::Ref<JS::Object> style_engine_counters();
     GC::Ref<JS::Object> style_memory_report();
+    GC::Ref<JS::Object> layout_memory_report();
     u64 style_memory_of_frames();
     void panic_render_state_for_testing();
     Vector<String> style_self_check();
@@ -376,6 +384,8 @@ public:
     bool tab_is_heard_playing_audio();
     bool tab_is_using_microphone();
     bool tab_is_capturing_audio();
+    bool tab_is_capturing_video();
+    unsigned long camera_capture_stream_count();
     void report_audio_capture_of_unknown_page(bool capturing);
     WebIDL::UnsignedLongLong picture_in_picture_window_page_id();
     void report_audio_capture_of_page(WebIDL::UnsignedLongLong page_id, bool capturing);

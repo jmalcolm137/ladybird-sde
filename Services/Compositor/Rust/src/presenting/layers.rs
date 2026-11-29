@@ -21,8 +21,9 @@ use super::{
     apply_raster_transform, composite_inside_effects_of_frame, inflated, replay_into, replay_with_scroll_offsets,
 };
 use crate::context_scene::ReceivedLayerPlan;
-use crate::raster_host::{FfiSublayer, LiveContent, RasterHost, SurfaceSampling};
+use crate::raster_host::{LiveContent, RasterHost, SurfaceSampling};
 use crate::surfaces::painting_surface::PaintingSurface;
+use crate::window_server::PlannedSublayer;
 use libcompositing_rust::display_list::commands::{
     CanvasId, CompositorContextId, EffectNodeIndex, ImageFrameResourceId, SpatialNodeIndex, VideoSinkHandle,
 };
@@ -97,7 +98,7 @@ impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
         self.live_content
             .video_sinks
             .get(&video_sink.0)
-            .and_then(|sink| sink.has_frame.then_some(sink.frame_id))
+            .and_then(|sink| sink.frame.is_some().then_some(sink.frame_id))
     }
 
     fn image_frame_pixel_generation(&self, image_frame: ImageFrameResourceId) -> Option<u64> {
@@ -1055,7 +1056,7 @@ impl ContextPresenting {
         frame_allows_lcd_text: bool,
     ) -> (LayerUpdate, IntRect) {
         let raster_transform = self.raster_transform();
-        let tree = frame.frame_inputs.visual_context_tree.as_arc();
+        let tree = &frame.frame_inputs.visual_context_tree;
         // A plan places spaces that scroll at whole device pixels of the viewport it was made within, which a raster
         // that scales them or shifts them by a fraction lacks, as does a viewport of another size. So only a stack of
         // one layer, in the viewport's space, is drawn under a raster transform other than identity, and what
@@ -1120,7 +1121,7 @@ impl ContextPresenting {
         frame_allows_lcd_text: bool,
     ) -> Option<(LayerUpdate, IntRect)> {
         let storage = frame.display_list.storage();
-        let tree = frame.frame_inputs.visual_context_tree.as_arc();
+        let tree = &frame.frame_inputs.visual_context_tree;
         let scroll_offsets = frame.frame_inputs.presented_scroll_state_snapshot.device_offsets();
         let raster_transform = self.raster_transform();
         let stack_of_frames = self
@@ -1562,7 +1563,7 @@ impl ContextPresenting {
                 .as_ref()
                 .map_or_else(Rc::default, |layer_plan| layer_plan.note_lines.clone()),
             work_counts_of_frame: layer_update.work_counts,
-            visual_context_tree_structural_epoch: frame.frame_inputs.visual_context_tree.structural_epoch(),
+            visual_context_tree_structural_epoch: frame.frame_inputs.visual_context_tree.structural_epoch,
             raster_counts_since_reset: RasterCountsByCause::default(),
             frames_rastering_since_reset: 0,
         };
@@ -1646,7 +1647,7 @@ impl ContextPresenting {
         live_content: &LiveContent,
         frame_changes_nothing_it_holds: bool,
         overlays_draw_same_as_in_latest_frame: bool,
-    ) -> (Vec<FfiSublayer>, Vec<IntRect>) {
+    ) -> (Vec<PlannedSublayer>, Vec<IntRect>) {
         let layer_update = &mut frame_damage.layers;
         let rects_painted_straight = if frame_changes_nothing_it_holds && !layer_update.shown_by_window_server() {
             Vec::new()

@@ -4,12 +4,15 @@ set(SOURCES
     ApplyHistoryStep.cpp
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
+    Authenticator.cpp
+    AuthenticatorManager.cpp
     Autocomplete.cpp
     AutocompleteMuxer.cpp
     AutocompleteRanker.cpp
     AutocompleteService.cpp
     BlobURLStore.cpp
     BrowsingSession.cpp
+    CameraServerControlClient.cpp
     CanonicalBrowsingContext.cpp
     CanonicalBrowsingContextGroup.cpp
     CanonicalDocument.cpp
@@ -61,6 +64,7 @@ set(SOURCES
     Process.cpp
     ProcessManager.cpp
     ProcessSnapshot.cpp
+    SecurityKey.cpp
     TabDiscarder.cpp
     TabIndicators.cpp
     TabPerformanceStats.cpp
@@ -110,15 +114,17 @@ set(SOURCES
 if (APPLE)
     list(APPEND SOURCES
         CrashReportPOSIX.cpp
+        FidoHIDDeviceMacOS.cpp
         MediaSessionPlatformBackendMacOS.mm
         NotificationBackendMacOS.mm
+        PlatformAuthenticatorBackendMacOS.mm
         ProcessReaper.cpp
         QuarantineMacOS.mm
         StringConversionsMacOS.mm
     )
-    set_source_files_properties(MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp CrashReportPOSIX.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp)
 endif()
 
 if (NOT WIN32)
@@ -140,6 +146,8 @@ set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
     ../../Services/AudioServer/AudioServerControlClientEndpoint.h
     ../../Services/AudioServer/AudioServerControlEndpoint.h
+    ../../Services/CameraServer/CameraServerControlClientEndpoint.h
+    ../../Services/CameraServer/CameraServerControlEndpoint.h
     ../../Services/ImageDecoder/ImageDecoderControlClientEndpoint.h
     ../../Services/ImageDecoder/ImageDecoderControlEndpoint.h
     ../../Services/RequestServer/RequestClientEndpoint.h
@@ -184,7 +192,24 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 
 target_link_libraries(LibWebView PUBLIC LibCompositing LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading)
+target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading)
+
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
+# The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
+target_link_libraries(libwebview_rust INTERFACE OpenSSL::Crypto)
+target_link_libraries(LibWebView PRIVATE libwebview_rust)
+if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+    # NB: The crate is an implementation detail of this library. Keep its symbols, including its copy of the Rust
+    #     standard library, out of the dynamic symbol table, as ELF symbol interposition would otherwise let the other
+    #     copies in the process bind to this one.
+    target_link_options(LibWebView PRIVATE LINKER:--exclude-libs=liblibwebview_rust.a)
+endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust)
+
+get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
+set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 
 if (LINUX)
     # The connect broker asks the audio library where the daemon is before connecting a helper to it.
@@ -196,7 +221,7 @@ if (LINUX)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices" "-framework Foundation" "-framework MediaPlayer" "-framework UserNotifications")
+    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")

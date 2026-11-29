@@ -29,9 +29,9 @@
 #    include <LibMediaCodecs/FFmpeg/SystemFFmpeg.h>
 #endif
 
-static Media::DecoderErrorOr<NonnullOwnPtr<Media::VideoDecoder>> create_software_video_decoder(Media::CodecID codec_id, ReadonlyBytes codec_initialization_data)
+static Media::DecoderErrorOr<NonnullOwnPtr<Media::VideoDecoder>> create_software_video_decoder(Media::CodecID codec_id, ReadonlyBytes codec_initialization_data, Media::DecoderLatency latency)
 {
-    return NonnullOwnPtr<Media::VideoDecoder> { TRY(Media::FFmpeg::FFmpegVideoDecoder::try_create(codec_id, codec_initialization_data)) };
+    return NonnullOwnPtr<Media::VideoDecoder> { TRY(Media::FFmpeg::FFmpegVideoDecoder::try_create(codec_id, codec_initialization_data, latency)) };
 }
 
 // Software decoders belong in the MediaServer, away from the GPU access this process will have. These are only for
@@ -87,7 +87,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         warnln("Could not set main thread QoS: {}", result.error());
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "VideoDecoderServer"sv));
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-video"sv));
 
     Optional<Gfx::GpuDeviceIdentity> gpu_device_identity;
     if (!gpu_device.is_empty() && features.is_enabled(PlatformFeatures::Feature::VulkanVideo)) {

@@ -77,6 +77,7 @@ public:
     // Asks the Browser to spawn this process's MediaServer if it has none, and to connect a client to it.
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_media_server_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();
+    ErrorOr<NonnullOwnPtr<IPC::Transport>> request_camera_server_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_webrtc_client_transport();
     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_image_decoder_transport();
 
@@ -273,6 +274,8 @@ private:
     virtual void notification_show_failed(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_clicked(Web::PageId page_id, u64 notification_id) override;
     virtual void notification_closed(Web::PageId page_id, u64 notification_id, bool by_user) override;
+    virtual void make_credential_completed(Web::PageId page_id, u64 request_id, Web::WebAuthentication::MakeCredentialResult result) override;
+    virtual void get_assertion_completed(Web::PageId page_id, u64 request_id, Web::WebAuthentication::GetAssertionResult result) override;
     virtual void set_has_focus(Web::PageId page_id, bool) override;
     virtual void set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
     virtual void consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption) override;
@@ -378,7 +381,7 @@ private:
     virtual void exit_fullscreen(Web::PageId page_id) override;
 
     virtual void set_has_picture_in_picture_support(Web::PageId page_id, bool has_support) override;
-    virtual void set_offers_to_trust_self_signed_certificates(Web::PageId page_id, bool offers) override;
+    virtual void set_offers_to_trust_certificates(Web::PageId page_id, bool self_signed, bool invalid) override;
     virtual void did_open_picture_in_picture_window(Web::PageId page_id, Gfx::IntSize window_size) override;
     virtual void picture_in_picture_window_did_resize(Web::PageId page_id, Gfx::IntSize window_size) override;
     virtual void picture_in_picture_window_did_close(Web::PageId page_id, bool pause_video) override;

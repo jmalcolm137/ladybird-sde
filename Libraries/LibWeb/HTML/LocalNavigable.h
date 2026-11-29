@@ -462,6 +462,7 @@ protected:
     Variant<Empty, Traversal, Utf16String> m_ongoing_navigation;
 
 private:
+    void render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback);
     void render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback);
     void record_rendering_invalidation();
 
@@ -847,6 +848,7 @@ public:
     bool resource_cleared = false;
     Optional<HTTP::Cookie::SameSiteStatus> navigation_same_site_status;
     Optional<URL::Origin> inline_content_origin;
+    Optional<URL::Origin> pdf_viewer_origin;
     Optional<CrossProcessId> document_id;
 
     void apply_to(NonnullRefPtr<SessionHistoryEntry> entry);

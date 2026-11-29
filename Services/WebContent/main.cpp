@@ -6,6 +6,7 @@
 
 #include <AK/LexicalPath.h>
 #include <LibAudio/ClientConnection.h>
+#include <LibCamera/ClientConnection.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/Environment.h>
@@ -31,7 +32,6 @@
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -234,7 +234,7 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
 
     args_parser.parse(arguments);
 
-    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "WebContent"sv));
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-render"sv));
 
     if (crash_report_fd >= 0) {
         if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
@@ -326,6 +326,10 @@ NEVER_INLINE static ErrorOr<ProcessState> initialize_process(Main::Arguments arg
     // WebAudio's output plays through the AudioServer; this process never reaches a device itself.
     Audio::ClientConnection::set_transport_factory([webcontent_client] {
         return webcontent_client->request_audio_server_transport();
+    });
+    // Likewise for cameras, which the CameraServer opens.
+    Camera::ClientConnection::set_transport_factory([webcontent_client] {
+        return webcontent_client->request_camera_server_transport();
     });
     // The sandbox keeps this process from spawning the WebRTC helper, so the Browser launches one for it.
     Web::WebRTC::WebRTCAgent::set_transport_factory([webcontent_client] {

@@ -71,6 +71,7 @@
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/NavigationParamsDescriptor.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
+#include <LibWeb/HTML/PolicyContainerFromFetchResponse.h>
 #include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -453,7 +454,7 @@ no_proposed_filename:
 sanitize:
 
     // 14. Adjust filename to be suitable for the local file system.
-    filename = sanitize_suggested_download_filename(filename.value_or({}));
+    filename = sanitize_suggested_download_filename(filename.value_or({})).to_byte_string();
 
     // FIXME: 15. If the platform conventions do not in any way use extensions to determine the types of file on
     //        the file system, then return filename as the filename.
@@ -1019,6 +1020,7 @@ void LocalNavigable::continue_navigation_at_population(NavigationPopulationReque
     output->resource_cleared = result.resource_cleared;
     output->navigation_same_site_status = result.navigation_same_site_status;
     output->inline_content_origin = move(result.inline_content_origin);
+    output->pdf_viewer_origin = move(result.pdf_viewer_origin);
     output->document_id = result.document_id;
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
@@ -2664,8 +2666,10 @@ static void create_navigation_params_by_fetching(
     request->set_redirect_mode(Fetch::Infrastructure::Request::RedirectMode::Manual);
     request->set_replaces_client_id(active_document.relevant_settings_object().id);
     request->set_mode(Fetch::Infrastructure::Request::Mode::Navigate);
-    if (WebDriver::BiDi::network_events_enabled() || WebDriver::BiDi::network_configuration_enabled())
-        WebDriver::BiDi::initialize_network_request(*request, navigable, navigation_id);
+    request->set_observed_navigation(Fetch::Infrastructure::Request::ObservedNavigation {
+        .navigable_id = navigable->id(),
+        .navigation_id = navigation_id.map([](auto const& id) { return id.to_utf8(); }),
+    });
     request->set_referrer(document_state.request_referrer);
     request->set_referrer_policy(document_state.request_referrer_policy);
     request->set_policy_container(source_snapshot_params->source_policy_container);
@@ -3287,22 +3291,48 @@ GC::Ref<DocumentToCreate> DocumentToCreate::create(GC::Ref<NavigationParams> nav
     return GC::Heap::the().allocate<DocumentToCreate>(navigation_params, load_steps, move(origin));
 }
 
-static bool should_offer_to_trust_self_signed_certificate(LocalNavigable& navigable, Utf16String const& error_message)
+enum class RejectedCertificateKind : u8 {
+    None,
+    SelfSigned,
+    Invalid,
+};
+
+static RejectedCertificateKind rejected_certificate_kind(LocalNavigable& navigable, Utf16String const& error_message)
 {
     if (!navigable.is_top_level_traversable())
-        return false;
+        return RejectedCertificateKind::None;
     // NB: Only the error message survives across processes; no server-controlled message matches it exactly.
     //     A false match only requests a UI warning for an unrecorded certificate.
-    auto description = network_error_description(Requests::NetworkError::SSLSelfSignedCertificate);
-    return error_message == Fetch::Fetching::network_request_failed_error_message(description.bytes_as_string_view());
+    auto is_error = [&](Requests::NetworkError error) {
+        auto description = network_error_description(error);
+        return error_message == Fetch::Fetching::network_request_failed_error_message(description.bytes_as_string_view());
+    };
+    if (is_error(Requests::NetworkError::SSLSelfSignedCertificate))
+        return RejectedCertificateKind::SelfSigned;
+    for (auto error : { Requests::NetworkError::SSLCertificateUnknownIssuer, Requests::NetworkError::SSLCertificateExpired, Requests::NetworkError::SSLCertificateNotYetValid, Requests::NetworkError::SSLCertificateNameMismatch, Requests::NetworkError::SSLCertificateInvalid }) {
+        if (is_error(error))
+            return RejectedCertificateKind::Invalid;
+    }
+    return RejectedCertificateKind::None;
 }
 
 static GC::Ref<DOM::Document> create_navigation_error_document(NavigationParams const& navigation_params, URL::URL const& url, Utf16String const& error_message)
 {
-    auto is_self_signed_certificate_error = should_offer_to_trust_self_signed_certificate(*navigation_params.navigable, error_message);
+    auto const& page = navigation_params.navigable->page();
+    auto certificate_kind = rejected_certificate_kind(*navigation_params.navigable, error_message);
     // The UI process replaces this page with a warning only if certificate trust prompts are enabled.
-    auto offer_to_trust_certificate = is_self_signed_certificate_error && navigation_params.navigable->page().offers_to_trust_self_signed_certificates();
-    auto mention_certificate_setting = is_self_signed_certificate_error && !offer_to_trust_certificate ? MentionCertificateSetting::Yes : MentionCertificateSetting::No;
+    auto offer_to_trust_certificate = false;
+    auto mention_certificate_setting = MentionCertificateSetting::No;
+    if (certificate_kind == RejectedCertificateKind::SelfSigned) {
+        offer_to_trust_certificate = page.offers_to_trust_self_signed_certificates();
+        if (!offer_to_trust_certificate)
+            mention_certificate_setting = MentionCertificateSetting::SelfSigned;
+    } else if (certificate_kind == RejectedCertificateKind::Invalid) {
+        offer_to_trust_certificate = page.offers_to_trust_invalid_certificates();
+        // This setting requires the self-signed certificate setting to be enabled.
+        if (!offer_to_trust_certificate && page.offers_to_trust_self_signed_certificates())
+            mention_certificate_setting = MentionCertificateSetting::Invalid;
+    }
     auto error_html = load_error_page(url, error_message.to_utf8(), mention_certificate_setting).release_value_but_fixme_should_propagate_errors();
     auto document = create_document_for_inline_content(navigation_params, [&error_html, offer_to_trust_certificate, &url](auto& document) {
         auto scripting_mode = document.is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
@@ -3371,7 +3401,7 @@ static void load_document_or_handle_download(GC::Ref<NavigationParams> navigatio
         return;
     }
 
-    output.document_to_create = load_document(navigation_params, sniff_bytes);
+    output.document_to_create = load_document(navigation_params, sniff_bytes, output.pdf_viewer_origin);
 
     if (!output.document_to_create) {
         output.download_handled = handle_navigation_response_as_download(navigation_params, source_allows_downloading, source_interface_origin);
@@ -6517,13 +6547,7 @@ void LocalNavigable::paste(Utf16View text)
     // INTEROP: For middle-click paste, Gecko and Blink also fire the paste event — with the event's clipboard data
     //          reading from the primary selection.
     auto data_store = DragDataStore::create();
-    data_store->add_item({
-        .kind = DragDataStoreItem::Kind::Text,
-        .type_string = "text/plain"_utf16_fly_string,
-        .data = Utf16String::from_utf16(text),
-        .file_data = {},
-        .file_name = {},
-    });
+    data_store->add_text("text/plain"_utf16_fly_string, Utf16String::from_utf16(text));
     m_event_handler.perform_paste_action(data_store, nullptr);
 }
 
@@ -7461,6 +7485,34 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
 }
 
 void LocalNavigable::render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback)
+{
+    // A screenshot that a lost Compositor process didn't take is taken once more, from the relaunched one.
+    render_screenshot_once(target, paint_config, [weak_this = GC::Weak { *this }, target, paint_config, callback = move(callback)](auto result) mutable {
+        if (!weak_this || weak_this->has_been_destroyed()) {
+            callback(result == Compositor::ScreenshotResult::Taken ? result : Compositor::ScreenshotResult::Failed);
+            return;
+        }
+        // NB: A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
+        if (result == Compositor::ScreenshotResult::Failed && weak_this->has_compositor_context() && !weak_this->compositor_context().has_compositor_connection())
+            weak_this->page().did_lose_compositor();
+        auto compositor_was_lost = result == Compositor::ScreenshotResult::CompositorLost || weak_this->page().is_compositor_lost();
+        if (result == Compositor::ScreenshotResult::Taken || !compositor_was_lost) {
+            callback(result);
+            return;
+        }
+        weak_this->page().when_compositor_reconnects([weak_this, target = move(target), paint_config, callback = move(callback)]() mutable {
+            if (!weak_this || weak_this->has_been_destroyed()) {
+                callback(Compositor::ScreenshotResult::Failed);
+                return;
+            }
+            weak_this->render_screenshot_once(move(target), paint_config, [callback = move(callback)](auto result) {
+                callback(result == Compositor::ScreenshotResult::CompositorLost ? Compositor::ScreenshotResult::Failed : result);
+            });
+        });
+    });
+}
+
+void LocalNavigable::render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback)
 {
     if (!has_compositor_context()) {
         callback(Compositor::ScreenshotResult::Failed);

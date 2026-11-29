@@ -119,7 +119,7 @@ void ViewImplementation::did_leave_owners_tab(Badge<PictureInPictureWindow>)
 
     // Whether a process may capture audio depends on the tabs its pages are part of.
     traversable().for_each_hosting_page([](WebContentPage& page) {
-        page.client().update_audio_capture_permission();
+        page.client().update_capture_permissions();
     });
 }
 
@@ -158,6 +158,12 @@ ViewImplementation::~ViewImplementation()
     // a change in what the tab shows.
     on_url_change = nullptr;
     on_tab_indicator_change = nullptr;
+    // Closing the page ends its WebAuthn ceremonies, which must not reach for a prompt of the frontend either.
+    on_request_passkey_choice = nullptr;
+    on_request_security_key_prompt = nullptr;
+    on_dismiss_passkey_prompt = nullptr;
+    on_request_security_key_pin = nullptr;
+    on_show_passkey_message = nullptr;
     answer_pending_console_input_completions();
     TabPerformanceMonitor::forget_view(view_id());
     // Leave the views before the permission manager hears: a one-time grant that ends with this view has it revoke
@@ -258,7 +264,7 @@ void ViewImplementation::did_update_url()
 
     did_change_state();
     if (auto page = traversable().display_page(); page && page->routed_connection())
-        page->routed_connection()->update_audio_capture_permission();
+        page->routed_connection()->update_capture_permissions();
     update_displayed_url();
 }
 
@@ -705,6 +711,8 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
         blockers |= DiscardBlockers::RecentlyPlayedAudio;
     if (is_capturing_audio())
         blockers |= DiscardBlockers::CapturingAudio;
+    if (is_capturing_video())
+        blockers |= DiscardBlockers::CapturingVideo;
     if (m_tab_indicators.is_active(TabIndicator::UsingLocation))
         blockers |= DiscardBlockers::UsingLocation;
 
@@ -1003,15 +1011,19 @@ void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, 
         return;
 
     // Snapshot the rejected certificate so trusting it cannot trust a later rejection for the same host.
-    auto certificate = RequestServerManager::the().rejected_self_signed_certificate(session(), url);
-    if (!certificate.has_value())
+    auto rejection = RequestServerManager::the().rejected_certificate(session(), url);
+    if (!rejection.has_value())
+        return;
+
+    // Use RequestServer's errors so a page cannot bypass the certificate trust settings.
+    if (!Requests::is_only_self_signed(rejection->certificate.errors) && !Application::settings().config_variable_as_bool(ConfigVariableID::OfferToTrustInvalidCertificates))
         return;
 
     // Declining reloads the error page; suppress its repeated warning request.
-    if (auto declined = exchange(m_declined_certificate, {}); declined == certificate)
+    if (auto declined = exchange(m_declined_certificate, {}); declined == rejection->certificate)
         return;
 
-    CertificateWarning warning { .url = url, .certificate = certificate.release_value(), .form_submission = {}, .form_initiator_origin = URL::Origin::create_opaque(), .form_is_not_resent = false };
+    CertificateWarning warning { .url = url, .certificate = move(rejection->certificate), .form_submission = {}, .form_initiator_origin = URL::Origin::create_opaque(), .form_is_not_resent = false };
 
     // Preserve the form for resubmission before replacing the error page's history entry.
     auto const& document_state = *traversable().session_history().current_entry().document_state;
@@ -2012,9 +2024,12 @@ static void send_global_privacy_control(WebContentPage const& page)
     page.async_set_enable_global_privacy_control(Application::settings().global_privacy_control() == GlobalPrivacyControl::Yes);
 }
 
-static void send_offer_to_trust_self_signed_certificates(WebContentPage const& page)
+static void send_offers_to_trust_certificates(WebContentPage const& page)
 {
-    page.async_set_offers_to_trust_self_signed_certificates(Application::settings().config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates));
+    auto const& settings = Application::settings();
+    auto self_signed = settings.config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates);
+    auto invalid = self_signed && settings.config_variable_as_bool(ConfigVariableID::OfferToTrustInvalidCertificates);
+    page.async_set_offers_to_trust_certificates(self_signed, invalid);
 }
 
 // Only a page hosting the tab's traversable takes this request: It applies to the page's local traversable, which a page
@@ -2036,7 +2051,7 @@ void ViewImplementation::send_preferences_to_page(WebContentPage& page)
     send_browsing_behavior(page);
     send_autoplay_settings(page);
     send_global_privacy_control(page);
-    send_offer_to_trust_self_signed_certificates(page);
+    send_offers_to_trust_certificates(page);
     auto* spell_checker = Application::the().spell_checker();
     page.async_set_spell_checking_available(spell_checker != nullptr);
     page.async_set_writing_suggestions_available(spell_checker && spell_checker->can_suggest());
@@ -3603,16 +3618,44 @@ void ViewImplementation::update_microphone_capture()
     m_tab_indicators.set_active(TabIndicator::UsingMicrophone, capturing, MonotonicTime::now());
 }
 
+void ViewImplementation::update_camera_capture()
+{
+    // An owned view has no tab of its own, so its capture shows on its owner's, with one linger for them all.
+    if (m_owner_view_id.has_value()) {
+        if (auto owner = find_view_by_id(*m_owner_view_id); owner.has_value())
+            owner->update_camera_capture();
+        return;
+    }
+
+    auto capturing = false;
+    auto check_pages_of = [&](ViewImplementation const& view) {
+        view.traversable().for_each_hosting_page([&](WebContentPage& page) {
+            if (page.is_capturing_video())
+                capturing = true;
+        });
+    };
+
+    check_pages_of(*this);
+    for_each_view([&](ViewImplementation& view) {
+        if (view.m_owner_view_id == m_view_id && view.has_traversable())
+            check_pages_of(view);
+        return IterationDecision::Continue;
+    });
+    m_tab_indicators.set_active(TabIndicator::UsingCamera, capturing, MonotonicTime::now());
+}
+
 void ViewImplementation::did_release_page(Badge<CanonicalTraversable>)
 {
     update_audibility();
     update_microphone_capture();
+    update_camera_capture();
 }
 
 void ViewImplementation::reset_page_media_state()
 {
     update_audibility();
     update_microphone_capture();
+    update_camera_capture();
 
     if (m_screen_wake_lock_state != Web::ScreenWakeLockState::Released) {
         m_screen_wake_lock_state = Web::ScreenWakeLockState::Released;
@@ -5286,8 +5329,8 @@ void ViewImplementation::global_privacy_control_changed()
 
 void ViewImplementation::config_variable_changed(ConfigVariableID id)
 {
-    if (id == ConfigVariableID::OfferToTrustSelfSignedCertificates)
-        traversable().for_each_hosting_page(send_offer_to_trust_self_signed_certificates);
+    if (id == ConfigVariableID::OfferToTrustSelfSignedCertificates || id == ConfigVariableID::OfferToTrustInvalidCertificates)
+        traversable().for_each_hosting_page(send_offers_to_trust_certificates);
 }
 
 Vector<SitePermissionRow> ViewImplementation::site_permission_rows() const
@@ -5296,7 +5339,7 @@ Vector<SitePermissionRow> ViewImplementation::site_permission_rows() const
     auto const& manager = *session().permission_manager;
 
     Vector<SitePermissionRow> rows;
-    for (auto name : { Web::Permissions::PermissionName::Geolocation, Web::Permissions::PermissionName::Microphone, Web::Permissions::PermissionName::Notifications }) {
+    for (auto name : Web::Permissions::PERMISSION_NAMES) {
         auto decision = manager.decision(name, origin);
         rows.append({
             .name = name,
@@ -5416,6 +5459,18 @@ void ViewImplementation::show_microphone_denied_notice()
     auto is_file = top_level_origin.is_opaque() && url().scheme() == "file"sv;
     PermissionPromptRequest request { Web::Permissions::PermissionName::Microphone, move(top_level_origin), is_file, false, PermissionPromptKind::SystemDeniedNotice };
     request_permission_prompt(move(request), [](Web::Permissions::PromptOutcome) { });
+}
+
+void ViewImplementation::did_choose_permission_prompt_device(PermissionPromptRequest const& request, ByteString const& device_id)
+{
+    // The UI is held to what it was offered: a prompt that is still up, and a device that was on it.
+    auto pending = m_pending_permission_prompts.find_if([&](auto const& candidate) { return candidate.request.is_same_request_as(request); });
+    if (pending == m_pending_permission_prompts.end())
+        return;
+    if (!any_of(pending->request.devices, [&](auto const& device) { return device.id == device_id; }))
+        return;
+    if (pending->request.name == Web::Permissions::PermissionName::Camera)
+        WebContentClient::set_preferred_camera(device_id);
 }
 
 void ViewImplementation::did_show_permission_prompt(PermissionPromptRequest const& request)

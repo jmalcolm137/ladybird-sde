@@ -33,6 +33,8 @@ static constexpr auto LANGUAGES_KEY = "languages"sv;
 static constexpr auto TRANSLATION_PREFERS_HIGHER_QUALITY_KEY = "translationPrefersHigherQuality"sv;
 
 static constexpr auto APPEARANCE_KEY = "appearance"sv;
+static constexpr auto SHOW_ALL_TABS_BUTTON_KEY = "showAllTabsButton"sv;
+static constexpr auto SHOW_SIDEBAR_BUTTON_KEY = "showSidebarButton"sv;
 static constexpr auto SHOW_MENU_BAR_KEY = "showMenuBar"sv;
 static constexpr auto ALWAYS_SHOW_SCROLLBARS_KEY = "alwaysShowScrollbars"sv;
 static constexpr auto SHOW_BOOKMARKS_BAR_KEY = "showBookmarksBar"sv;
@@ -221,12 +223,21 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .default_value = false,
         .array_element_type = {},
     },
+    {
+        .id = ConfigVariableID::OfferToTrustInvalidCertificates,
+        .name = "security.certificates.offer_to_trust_invalid"sv,
+        .title = "Offer to trust any certificate that fails verification"sv,
+        .description = "Also ask for certificates that fail verification for any other reason, such as one that has expired, was issued for another site, or comes from an issuer Ladybird doesn't trust. Any of these may mean someone is intercepting the connection."sv,
+        .default_value = false,
+        .array_element_type = {},
+        .depends_on = ConfigVariableID::OfferToTrustSelfSignedCertificates,
+    },
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     {
         .id = ConfigVariableID::UpdateCheckInterval,
         .name = "updates.check_interval_minutes"sv,
         .title = "Update check interval"sv,
-        .description = "How many minutes Ladybird waits after one check for a newer release before it checks again, while it checks for updates by itself. At least 5."sv,
+        .description = "Minutes between update checks after the one at startup, at least 5."sv,
         .default_value = 4 * 60,
         .array_element_type = {},
     },
@@ -856,6 +867,8 @@ JsonValue Settings::serialize_json() const
     settings.set(TRANSLATION_PREFERS_HIGHER_QUALITY_KEY, m_translation_prefers_higher_quality);
 
     JsonObject appearance;
+    appearance.set(SHOW_ALL_TABS_BUTTON_KEY, m_appearance.show_all_tabs_button);
+    appearance.set(SHOW_SIDEBAR_BUTTON_KEY, m_appearance.show_sidebar_button);
     appearance.set(SHOW_MENU_BAR_KEY, m_appearance.show_menu_bar);
     appearance.set(ALWAYS_SHOW_SCROLLBARS_KEY, m_appearance.always_show_scrollbars);
     appearance.set(SHOW_BOOKMARKS_BAR_KEY, show_bookmarks_bar_to_string(m_appearance.show_bookmarks_bar));
@@ -1148,10 +1161,15 @@ Appearance Settings::parse_appearance(JsonValue const& settings)
 
     Appearance appearance;
 
+    if (auto show_all_tabs_button = settings.as_object().get_bool(SHOW_ALL_TABS_BUTTON_KEY); show_all_tabs_button.has_value())
+        appearance.show_all_tabs_button = *show_all_tabs_button;
+    if (auto show_sidebar_button = settings.as_object().get_bool(SHOW_SIDEBAR_BUTTON_KEY); show_sidebar_button.has_value())
+        appearance.show_sidebar_button = *show_sidebar_button;
     if (auto show_menu_bar = settings.as_object().get_bool(SHOW_MENU_BAR_KEY); show_menu_bar.has_value())
         appearance.show_menu_bar = *show_menu_bar;
     if (auto always_show_scrollbars = settings.as_object().get_bool(ALWAYS_SHOW_SCROLLBARS_KEY); always_show_scrollbars.has_value())
         appearance.always_show_scrollbars = *always_show_scrollbars;
+
     if (auto show_bookmarks_bar = settings.as_object().get_string(SHOW_BOOKMARKS_BAR_KEY); show_bookmarks_bar.has_value()) {
         if (auto parsed = bookmarks_bar_position_from_string(*show_bookmarks_bar); parsed.has_value())
             appearance.show_bookmarks_bar = *parsed;

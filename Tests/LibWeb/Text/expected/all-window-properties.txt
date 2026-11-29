@@ -27,6 +27,9 @@ AudioTrack
 AudioTrackList
 AudioWorklet
 AudioWorkletNode
+AuthenticatorAssertionResponse
+AuthenticatorAttestationResponse
+AuthenticatorResponse
 BarProp
 BaseAudioContext
 BeforeUnloadEvent
@@ -103,6 +106,7 @@ CSSUnparsedValue
 CSSVariableReferenceValue
 Cache
 CacheStorage
+CanvasCaptureMediaStreamTrack
 CanvasGradient
 CanvasPattern
 CanvasRenderingContext2D
@@ -395,6 +399,7 @@ ProcessingInstruction
 ProgressEvent
 Promise
 PromiseRejectionEvent
+PublicKeyCredential
 QuotaExceededError
 RTCCertificate
 RTCDTMFSender

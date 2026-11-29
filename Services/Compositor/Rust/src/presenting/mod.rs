@@ -18,10 +18,11 @@ mod window_server;
 use crate::backing_stores::{AllocationOutcome, BackingStores, Publication, StorePublication, StoreResizeOutcome};
 use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
-use crate::raster_host::{FfiSublayer, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
-use crate::remote_layers::{ShowingLayer, WindowServerObject};
+use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
+use crate::remote_layers::ShowingLayer;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::surfaces::presentable_surface::PresentableSurface;
+use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
 use damage::{FrameDamage, PaintedFrame, StoreDamage};
 use layer_overlay::LayerOverlaySwitch;
 use layers::ContextLayers;
@@ -75,7 +76,7 @@ pub struct PresentingEnvironment<'a> {
 }
 
 impl PresentingEnvironment<'_> {
-    pub fn window_server_showing_context(&self) -> Option<&WindowServerObject> {
+    pub fn window_server_showing_context(&self) -> Option<&dyn WindowServer> {
         self.remote_layer
             .as_ref()
             .map(|remote_layer| &*remote_layer.window_server)
@@ -88,9 +89,8 @@ pub struct PreparedFrame {
     pub bitmap_id: i32,
     pub damage_rect: IntRect,
     pub device_pixel_ratio: f64,
-    /// What the window server shows of the frame by itself, bottom to top, lent by the presenting state until the next
-    /// frame.
-    pub sublayers: Vec<FfiSublayer>,
+    /// What the window server shows of the frame by itself, bottom to top.
+    pub sublayers: Vec<FrameSublayer>,
     /// Whether the sublayers are all of the frame, so that the window server shows no store below them.
     pub window_server_shows_every_layer: bool,
 }
@@ -232,11 +232,11 @@ fn raster_region_around(
     Some(IntRect::new(x, y, width, height))
 }
 
-fn rect_of_size(size: IntSize) -> IntRect {
+pub(crate) fn rect_of_size(size: IntSize) -> IntRect {
     IntRect::new(0, 0, size.width, size.height)
 }
 
-fn size_of(rect: IntRect) -> IntSize {
+pub(crate) fn size_of(rect: IntRect) -> IntSize {
     IntSize {
         width: rect.width,
         height: rect.height,
@@ -277,7 +277,7 @@ pub struct ContextPresenting {
 
     frame_without_store_in_flight: bool,
     backing_stores: BackingStores,
-    sublayers_of_latest_frame: Vec<FfiSublayer>,
+    sublayers_of_latest_frame: Vec<PlannedSublayer>,
     /// Whether the window server showed every layer of the frame presented last by itself, with no store below them.
     latest_frame_was_presented_without_store_below_sublayers: bool,
     size_of_latest_rendered_frame: IntSize,
@@ -412,8 +412,7 @@ impl ContextPresenting {
             match self
                 .backing_stores
                 .allocate(allocation, publication, shares_gpu_images, &mut |kind, size| {
-                    env.raster
-                        .create_store(env.context_id, kind, size, env.window_server_showing_context())
+                    env.raster.create_store(env.context_id, kind, size)
                 }) {
                 AllocationOutcome::Offscreen => StoreResizeOutcome::ReallocatedOffscreen,
                 AllocationOutcome::Failed => StoreResizeOutcome::Failed,
@@ -515,12 +514,11 @@ impl ContextPresenting {
         raster: &RasterHost,
         context_id: CompositorContextId,
         publishing_presentation: Option<u64>,
-        window_server: Option<&WindowServerObject>,
     ) -> bool {
         let Some(stores) = self
             .backing_stores
             .add_store_if_window_server_still_reads_every_released_store(&mut |kind, size| {
-                raster.create_store(context_id, kind, size, window_server)
+                raster.create_store(context_id, kind, size)
             })
         else {
             return false;
@@ -561,11 +559,11 @@ impl ContextPresenting {
         raster: &RasterHost,
         context_id: CompositorContextId,
         publishing_presentation: Option<u64>,
-        window_server: Option<&WindowServerObject>,
     ) -> bool {
-        let Some(stores) = self.backing_stores.add_stores_up_to_initial_count(&mut |kind, size| {
-            raster.create_store(context_id, kind, size, window_server)
-        }) else {
+        let Some(stores) = self
+            .backing_stores
+            .add_stores_up_to_initial_count(&mut |kind, size| raster.create_store(context_id, kind, size))
+        else {
             return false;
         };
         Self::publish_added_stores(raster, context_id, publishing_presentation, stores);
@@ -996,13 +994,14 @@ impl ContextPresenting {
                 (None, -1, damage_rect)
             }
         };
-        self.sublayers_of_latest_frame = sublayers.clone();
+        let sublayers_for_frame = sublayers_for_frame(&sublayers, &live_content);
+        self.sublayers_of_latest_frame = sublayers;
         Some(PreparedFrame {
             rendered_surface,
             bitmap_id,
             damage_rect,
             device_pixel_ratio: self.device_pixel_ratio,
-            sublayers,
+            sublayers: sublayers_for_frame,
             window_server_shows_every_layer,
         })
     }
@@ -1257,7 +1256,7 @@ impl ContextPresenting {
     }
 
     fn allows_lcd_text(&self, display_list: &DisplayList, frame_inputs: &FrameInputs) -> bool {
-        let tree = frame_inputs.visual_context_tree.as_arc();
+        let tree = &frame_inputs.visual_context_tree;
         // LCD coverage follows the physical pixel grid. Destination blending can erase pixels in the canvas fill.
         self.backing_stores.publication() == StorePublication::Published
             && !self.scales_frames_to_fit
@@ -1363,7 +1362,7 @@ pub(crate) fn replay_with_scroll_offsets(
     let display_list = frame.display_list;
     assert_eq!(
         display_list.compatible_visual_context_tree_structural_epoch(),
-        frame_inputs.visual_context_tree.structural_epoch()
+        frame_inputs.visual_context_tree.structural_epoch
     );
     env.raster.paint(
         env.context_id,
@@ -1378,7 +1377,7 @@ pub(crate) fn replay_with_scroll_offsets(
                 composited_contexts: env.nested_contexts,
             };
             let storage = display_list.storage();
-            let tree = frame_inputs.visual_context_tree.as_arc();
+            let tree = &frame_inputs.visual_context_tree;
             replay_display_list(
                 tree,
                 storage,
@@ -1410,7 +1409,7 @@ pub(crate) fn composite_inside_effects_of_frame(
                 composited_contexts: env.nested_contexts,
             };
             let storage = display_list.storage();
-            let tree = frame_inputs.visual_context_tree.as_arc();
+            let tree = &frame_inputs.visual_context_tree;
             composite_inside_effects(
                 tree,
                 storage,

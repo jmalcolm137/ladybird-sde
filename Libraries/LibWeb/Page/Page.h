@@ -18,6 +18,7 @@
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
 #include <LibAudio/Forward.h>
+#include <LibCamera/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
 #include <LibGC/Root.h>
@@ -109,6 +110,7 @@
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/StorageAPI/StorageEndpoint.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
+#include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
 
 namespace Web {
@@ -273,6 +275,9 @@ public:
     // Whether the UI process replaces self-signed certificate error pages with trust prompts.
     bool offers_to_trust_self_signed_certificates() const { return m_offers_to_trust_self_signed_certificates; }
     void set_offers_to_trust_self_signed_certificates(bool b) { m_offers_to_trust_self_signed_certificates = b; }
+    // The same, for certificates that fail verification for any other reason.
+    bool offers_to_trust_invalid_certificates() const { return m_offers_to_trust_invalid_certificates; }
+    void set_offers_to_trust_invalid_certificates(bool b) { m_offers_to_trust_invalid_certificates = b; }
 
     u64 wheel_event_listener_state_generation() const { return m_wheel_event_listener_state_generation; }
     u64 keyboard_scroll_state_generation() const { return m_keyboard_scroll_state_generation; }
@@ -313,7 +318,7 @@ public:
     void did_complete_window_rect_request(u64 completion_id);
     void set_window_rect_observer(GC::Ptr<GC::Function<void(DevicePixelRect, u64)>> window_rect_observer) { m_window_rect_observer = window_rect_observer; }
 
-    void did_receive_network_activity(Fetch::Engine::Event::NetworkActivity const&);
+    void did_receive_network_activity(Fetch::Engine::Event::TransportActivity const&);
 
     void did_request_alert(Utf16String const& message);
     void alert_closed();
@@ -409,7 +414,9 @@ public:
 
     // The browser-process bridge for the Permissions spec's "ask the user for express permission" step.
     using PermissionPromptCallback = GC::Ref<GC::Function<void(Web::Permissions::EffectiveState)>>;
-    void request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, PermissionPromptCallback);
+    // The requester names the device where it has said which camera (e.g.) it wants, which leaves the user no choice of one
+    // to be offered.
+    void request_permission(HTML::CrossProcessId requesting_document_id, Utf16String const& name, bool names_device, PermissionPromptCallback);
     void permission_request_completed(u64 request_id, Web::Permissions::EffectiveState);
 
     // The list of notifications (https://notifications.spec.whatwg.org/#list-of-notifications) this page has asked
@@ -424,6 +431,18 @@ public:
     // The document whose script created notifications is gone: Their objects can't get events any more, and the UI
     // process hears that, so a later click opens the site instead.
     void notifications_document_destroyed(DOM::Document const&);
+
+    // The WebAuthn ceremonies that this page asked the browser process for, which holds the authenticators.
+    using MakeCredentialCallback = GC::Ref<GC::Function<void(WebAuthentication::MakeCredentialResult const&)>>;
+    u64 make_credential(HTML::CrossProcessId document_id, WebAuthentication::MakeCredentialRequest const&, MakeCredentialCallback);
+    void make_credential_completed(u64 request_id, WebAuthentication::MakeCredentialResult const&);
+    using GetAssertionCallback = GC::Ref<GC::Function<void(WebAuthentication::GetAssertionResult const&)>>;
+    u64 get_assertion(HTML::CrossProcessId document_id, WebAuthentication::GetAssertionRequest const&, GetAssertionCallback);
+    // The page gave up on the ceremony, such as when script aborted it.
+    void cancel_web_authentication_request(u64 request_id);
+    // NB: A document that goes away gets no answer, and the user is no longer asked for it.
+    void cancel_web_authentication_requests_of_document(HTML::CrossProcessId document_id);
+    void get_assertion_completed(u64 request_id, WebAuthentication::GetAssertionResult const&);
 
     // https://w3c.github.io/geolocation/#dfn-emulated-position-data
     // NB: The top-level traversable's, which the UI process tells every page representing it.
@@ -460,6 +479,12 @@ public:
     void prepare_canvas_contexts_for_compositing();
     void notify_all_canvas_elements_of_lost_backing_storage();
     void notify_all_webgl_contexts_lost();
+
+    bool is_compositor_lost() const { return m_compositor_lost; }
+    void did_lose_compositor();
+    void did_reconnect_compositor();
+    void when_compositor_reconnects(Function<void()>);
+    void did_finish_reconnecting_compositor();
 
     struct ContextMenuRequest {
         enum class Kind : u8 {
@@ -533,12 +558,16 @@ public:
     void clear_find_in_page_active_match();
 
     bool listen_for_dom_mutations() const { return m_listen_for_dom_mutations; }
-    void set_listen_for_dom_mutations(bool listen_for_dom_mutations) { m_listen_for_dom_mutations = listen_for_dom_mutations; }
+    void set_listen_for_dom_mutations(bool);
 
     // True once an assistive technology has asked for the accessibility tree. Gates whether focus changes and DOM
     // changes reach the UI, so that only assistive-technology users pay for the focus reports and whole-tree rebuilds.
     bool accessibility_interested() const { return m_accessibility_interested; }
-    void set_accessibility_interested(bool accessibility_interested) { m_accessibility_interested = accessibility_interested; }
+    void set_accessibility_interested(bool);
+
+    // Tells the page's documents whether something but their observers hears of their mutations, see
+    // DOM::Document::has_mutation_listener().
+    void update_documents_with_mutation_listeners();
 
     void enqueue_fullscreen_enter(GC::Ref<DOM::Element>, GC::Ref<DOM::Document>, DOM::RequestFullscreenError, GC::Ptr<WebIDL::Promise>, Fullscreen::RequestType);
     void enqueue_fullscreen_exit(GC::Ref<DOM::Document> doc, bool resize, GC::Ptr<WebIDL::Promise>, Optional<HTML::CrossProcessId> requesting_navigable_id = {});
@@ -561,7 +590,7 @@ private:
     template<typename Callback>
     void for_each_canvas_element(Callback&& callback);
 
-    Vector<GC::Root<DOM::Document>> documents_in_active_window() const;
+    Vector<GC::Root<DOM::Document>> documents_to_search() const;
     void discard_provisional_navigable_of(HTML::RemoteNavigable&);
 
     enum class SearchDirection {
@@ -616,6 +645,7 @@ private:
     bool m_enable_autoscroll { true };
     bool m_enable_primary_paste { true };
     bool m_offers_to_trust_self_signed_certificates { false };
+    bool m_offers_to_trust_invalid_certificates { false };
     u64 m_wheel_event_listener_state_generation { 0 };
     u64 m_keyboard_scroll_state_generation { 0 };
     bool m_keyboard_scroll_state_is_current { false };
@@ -689,6 +719,11 @@ private:
 
     HashMap<u64, GC::Ref<NotificationsAPI::Notification>> m_notifications_list;
     u64 m_next_notification_id { 0 };
+
+    HashMap<u64, MakeCredentialCallback> m_pending_make_credential_requests;
+    HashMap<u64, GetAssertionCallback> m_pending_get_assertion_requests;
+    HashMap<u64, HTML::CrossProcessId> m_documents_of_web_authentication_requests;
+    u64 m_next_web_authentication_request_id { 0 };
 
     // AD-HOC: Denied until the UI process sends the browser-wide setting, so a request cannot observe the test
     //         position in the short window before that arrives.
@@ -764,6 +799,9 @@ private:
     ViewportIsFullscreen m_viewport_is_fullscreen { ViewportIsFullscreen::No };
     bool m_fullscreen_ipc_sent_to_ui { false };
     bool m_processing_fullscreen_operations { false };
+
+    bool m_compositor_lost { false };
+    Vector<Function<void()>> m_waiting_for_compositor_reconnection;
 };
 
 class WEB_API PageClient : public JS::Cell {
@@ -930,7 +968,6 @@ public:
     virtual void page_did_simulate_worker_request_server_connection_loss() { }
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
     virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }
-    virtual bool page_did_is_known_hsts_host(String const&) { return false; }
     virtual u64 page_did_request_storage_usage([[maybe_unused]] Web::HTML::EnvironmentId const& environment_id) { return {}; }
 
     virtual URL::BlobURLEntry::Token page_did_add_blob_url_entry(HTML::EnvironmentSettingsObject const&, [[maybe_unused]] Utf16String const& url, [[maybe_unused]] FileAPI::SerializedBlobURLEntry const& entry) { return 0; }
@@ -969,6 +1006,7 @@ public:
     virtual bool page_did_request_tab_is_heard_playing_audio_for_testing() { return false; }
     virtual bool page_did_request_tab_is_using_microphone_for_testing() { return false; }
     virtual bool page_did_request_tab_is_capturing_audio_for_testing() { return false; }
+    virtual bool page_did_request_tab_is_capturing_video_for_testing() { return false; }
     virtual void page_did_report_audio_capture_for_testing([[maybe_unused]] Web::PageId labelled_page_id, [[maybe_unused]] bool capturing) { }
     virtual void page_did_retire_picture_in_picture_window_for_testing() { }
     virtual Vector<bool> page_did_request_tab_audibility_transitions_for_testing() { return {}; }
@@ -1003,7 +1041,7 @@ public:
     virtual void page_did_cancel_geolocation_position_request([[maybe_unused]] u64 request_id) { }
     virtual void page_did_start_geolocation_position_watch([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id) { }
     virtual void page_did_stop_geolocation_position_watch([[maybe_unused]] u64 request_id) { }
-    virtual void page_did_request_permission([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] Utf16String const& name) { }
+    virtual void page_did_request_permission([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId requesting_document_id, [[maybe_unused]] Utf16String const& name, [[maybe_unused]] bool names_device) { }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_request_permission_snapshot([[maybe_unused]] URL::Origin const& top_level_origin) { return {}; }
     virtual Optional<Web::Permissions::PermissionSnapshot> page_did_set_permission_for_testing([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] String const& name, [[maybe_unused]] String const& state) { return {}; }
     virtual void page_did_set_next_permission_prompt_outcome_for_testing([[maybe_unused]] String const& name, [[maybe_unused]] String const& outcome, [[maybe_unused]] bool held) { }
@@ -1022,6 +1060,13 @@ public:
     virtual void page_did_request_dismiss_notification_for_testing([[maybe_unused]] u64 notification_id) { }
     virtual void page_did_request_hold_next_notification_show_for_testing() { }
     virtual void page_did_request_fail_held_notification_show_for_testing() { }
+
+    virtual void page_did_request_make_credential([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::MakeCredentialRequest const&) { }
+    virtual void page_did_request_get_assertion([[maybe_unused]] u64 request_id, [[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] WebAuthentication::GetAssertionRequest const&) { }
+    virtual void page_did_cancel_web_authentication_request([[maybe_unused]] u64 request_id) { }
+    virtual void page_did_focus_web_authentication_field([[maybe_unused]] HTML::CrossProcessId document_id) { }
+    virtual bool page_did_request_is_user_verifying_platform_authenticator_available() { return false; }
+    virtual String page_did_request_virtual_authenticator_command_for_testing([[maybe_unused]] String const& command, [[maybe_unused]] String const& parameters) { return "{}"_string; }
 
     virtual void page_did_finish_test([[maybe_unused]] Utf16String const& text) { }
     virtual void page_did_set_test_timeout([[maybe_unused]] double milliseconds) { }
@@ -1051,6 +1096,8 @@ public:
     // A media element adopted from another page's document plays its sound for this page from then on.
     virtual void rebind_media_playback_manager(MediaClient::RemotePlaybackManager&);
     // Every microphone track captures through its own, for this page.
+    // Every camera track captures through a stream of its source's, for this page.
+    virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Camera::CaptureStream>>> create_camera_capture_stream(StringView device_id, Camera::StreamRequest, Function<void(Camera::Frame const&)>);
     virtual NonnullRefPtr<Core::Promise<NonnullRefPtr<Audio::RecordStream>>> create_audio_record_stream(StringView device_id, Function<void(ReadonlyBytes, Audio::SampleSpecification const&)>);
     virtual void page_did_change_screen_wake_lock_state(ScreenWakeLockState) { }
 

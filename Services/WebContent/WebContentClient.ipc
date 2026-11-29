@@ -39,6 +39,7 @@
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
 #include <LibWebCommon/HTML/SameDocumentNavigationEntry.h>
 #include <LibWebCommon/NotificationsAPI/NotificationData.h>
+#include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
 #include <LibWebCommon/HTML/SelectItem.h>
@@ -156,8 +157,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_inspect_current_flexbox(Web::PageId page_id, String flexbox_layout) =|
     did_inspect_indexed_database(Web::PageId page_id, u64 request_id, String result) =|
     did_inspect_accessibility_tree(Web::PageId page_id, String accessibility_tree) =|
-    did_get_accessibility_tree(Web::PageId page_id, u64 sequence, Vector<WebView::AccessibilityNodeData> nodes) =|
-    did_change_accessibility_tree(Web::PageId page_id, u64 base_sequence, u64 sequence, WebView::AccessibilityTreeDelta delta) =|
+    did_get_accessibility_tree(Web::PageId page_id, u64 sequence, WebView::EncodedAccessibilityTree tree) =|
+    did_change_accessibility_tree(Web::PageId page_id, u64 base_sequence, u64 sequence, WebView::EncodedAccessibilityTreeDelta delta) =|
     did_accessibility_focus_change(Web::PageId page_id, i64 focused_node_id) =|
     did_get_hovered_node_id(Web::PageId page_id, Web::UniqueNodeID node_id) =|
     did_get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::UniqueNodeID node_id) =|
@@ -200,11 +201,10 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_update_cookie(HTTP::Cookie::Cookie cookie) =|
     did_request_delete_all_cookies(Web::PageId page_id, u64 request_id, URL::URL url) =|
 
-    did_is_known_hsts_host(String domain) => (bool result)
-
     did_lose_request_server_connection(Optional<Utf16String> top_level_site) => (Optional<IPC::TransportHandle> handle)
     request_media_server_connection() => (Optional<IPC::TransportHandle> handle)
     request_audio_server_connection() => (Optional<IPC::TransportHandle> handle)
+    request_camera_server_connection() => (Optional<IPC::TransportHandle> handle)
     request_webrtc_client_connection() => (Optional<IPC::TransportHandle> handle)
     request_image_decoder_connection() => (Optional<IPC::TransportHandle> handle)
     did_release_image_decoder() =|
@@ -252,7 +252,7 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_cancel_geolocation_position_request(Web::PageId page_id, u64 request_id) =|
     did_start_geolocation_position_watch(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id) =|
     did_stop_geolocation_position_watch(Web::PageId page_id, u64 request_id) =|
-    did_request_permission(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name) =|
+    did_request_permission(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, Utf16String name, bool names_device) =|
     [NotRouted] did_request_permission_snapshot(Web::PageId page_id, URL::Origin top_level_origin) => (Web::Permissions::PermissionSnapshot snapshot)
     did_request_show_notification(Web::PageId page_id, u64 notification_id, Web::HTML::CrossProcessId document_id, Web::NotificationsAPI::NotificationData data, Optional<Gfx::ShareableBitmap> icon) =|
     did_request_close_notification(Web::PageId page_id, u64 notification_id) =|
@@ -264,6 +264,12 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_dismiss_notification_for_testing(Web::PageId page_id, u64 notification_id) =|
     did_request_hold_next_notification_show_for_testing(Web::PageId page_id) =|
     did_request_fail_held_notification_show_for_testing(Web::PageId page_id) =|
+    did_request_make_credential(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::MakeCredentialRequest request) =|
+    did_request_get_assertion(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id, Web::WebAuthentication::GetAssertionRequest request) =|
+    did_cancel_web_authentication_request(Web::PageId page_id, u64 request_id) =|
+    did_focus_web_authentication_field(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|
+    [NotRouted] did_request_is_user_verifying_platform_authenticator_available(Web::PageId page_id) => (bool is_available)
+    [NotRouted] did_request_virtual_authenticator_command_for_testing(Web::PageId page_id, String command, String parameters) => (String result)
     did_request_file_picker(Web::PageId page_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) =|
     did_show_validation_message(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) =|
     did_request_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|

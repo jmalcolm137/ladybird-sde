@@ -42,7 +42,9 @@ At the moment, many core library support components are inherited from SerenityO
 
 ## How do I build and run the real Ladybird?
 
-See [build instructions](Documentation/BuildInstructionsLadybird.md) for information on how to build Ladybird.
+Download the alpha release for Linux or macOS from [ladybird.org](https://ladybird.org/download/).
+
+To build it yourself, see the [build instructions](Documentation/BuildInstructionsLadybird.md).
 
 Ladybird runs on Linux, macOS, Windows (with WSL2), and many other \*Nixes.
 

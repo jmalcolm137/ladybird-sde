@@ -658,6 +658,12 @@ pub struct MaskValues {
     pub mask_origin: ComputedStyleValueHandle,
     pub mask_size: ComputedStyleValueHandle,
     pub mask_composite: ComputedStyleValueHandle,
+    pub mask_border_source: ComputedStyleValueHandle,
+    pub mask_border_slice: ComputedStyleValueHandle,
+    pub mask_border_width: ComputedStyleValueHandle,
+    pub mask_border_outset: ComputedStyleValueHandle,
+    pub mask_border_repeat: ComputedStyleValueHandle,
+    pub mask_border_mode: ComputedStyleValueHandle,
 }
 
 /// The background computed values. Rust keeps every canonical longhand while
@@ -751,6 +757,16 @@ impl FontValues {
                 *value
             }
             _ => self.font_size.to_double(),
+        }
+    }
+
+    /// Whether the cascades of both fonts resolve every code point to the same fonts. This compares what the frozen
+    /// lists select, and not the identities of the cascades.
+    pub fn font_cascade_resolves_like(&self, other: &Self) -> bool {
+        match (self.frozen_font_list.list(), other.frozen_font_list.list()) {
+            (Some(list), Some(other_list)) => list.resolves_like(other_list),
+            // NB: Only a cascade that nobody published has no frozen list, and it resolves like itself alone.
+            _ => self.font_cascade_list == other.font_cascade_list,
         }
     }
 

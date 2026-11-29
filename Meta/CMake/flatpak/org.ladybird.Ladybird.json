@@ -7,7 +7,7 @@
     "org.freedesktop.Sdk.Extension.llvm20",
     "org.freedesktop.Sdk.Extension.rust-stable"
   ],
-  "command": "Ladybird",
+  "command": "ladybird",
   "finish-args": [
     "--device=dri",
     "--device=input",
@@ -248,28 +248,6 @@
       ]
     },
     {
-      "name": "woff2",
-      "buildsystem": "cmake-ninja",
-      "sources": [
-        {
-          "type": "git",
-          "url": "https://github.com/google/woff2.git",
-          "tag": "v1.0.2",
-          "disable-submodules": true
-        },
-        {
-          "type": "patch",
-          "path": "woff2/output-h-add-missing-stdint-include.patch"
-        }
-      ],
-      "config-opts": [
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_PREFIX_PATH=/app",
-        "-DCANONICAL_PREFIXES=ON",
-        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-      ]
-    },
-    {
       "name": "dav1d",
       "buildsystem": "meson",
       "sources": [
@@ -295,7 +273,8 @@
         {
           "type": "git",
           "url": "https://chromium.googlesource.com/libyuv/libyuv",
-          "commit": "a37e6bc81b52d39cdcfd0f1428f5d6c2b2bc9861"
+          "commit": "d98915a654d3564e4802a0004add46221c4e4348",
+          "x-branch": "1916"
         }
       ],
       "config-opts": [
