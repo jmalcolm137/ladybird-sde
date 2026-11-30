@@ -703,6 +703,8 @@ void BrowserTab::stop()
 
 void BrowserTab::go_back()
 {
+    if (Core::Environment::has("LADYBIRD_SDE_TEST_LOG_NAVIGATION"sv))
+        warnln("go_back: tab={} attached={} can_go_back={}", m_tab_id, is_attached(), m_can_go_back);
     if (is_attached())
         m_engine.go_back(m_tab_id);
 }

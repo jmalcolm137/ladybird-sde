@@ -71,6 +71,15 @@ wait_for_log() {
     return 1
 }
 
+wait_for_url() {
+    local url="$1" timeout_seconds="${2:-10}"
+    for _ in $(seq 1 $((timeout_seconds * 20))); do
+        grep -qF ": $url" "$WORK/frontend.log" 2>/dev/null && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
 not_in_log() {
     ! grep -q "GET $1" "$WORK/server.log" 2>/dev/null
 }
@@ -148,6 +157,7 @@ start_frontend() {
     env -u LD_LIBRARY_PATH WAYLAND_DISPLAY="$SOCK" SERENITY_RES_ROOT="$SERENITY/Base/res" \
         SDE_APP_BIN_DIR="$LAGOM/bin" LADYBIRD_SOURCE_DIR="$ROOT" \
         LADYBIRD_ENGINE_HOST="$ENGINE" LADYBIRD_SDE_PROFILE="$profile" \
+        LADYBIRD_SDE_TEST_LOG_NAVIGATION=1 \
         XDG_RUNTIME_DIR="$RUNTIME_DIR" "$FRONTEND" "$@" >"$WORK/frontend.log" 2>&1 &
     FRONTEND_PID=$!
     for _ in $(seq 1 100); do grep -q 'toplevel mapped' "$WORK/compositor.log" 2>/dev/null && return 0; sleep 0.1; done
@@ -270,12 +280,12 @@ check "restored active tab loads the last URL" $?
 not_in_log /a.html; check "restored background tab stays lazy" $?
 sleep 1
 chord 56 105   # Alt+Left
-HISTORY_OK=1
-wait_for_log /b.html 6 || HISTORY_OK=0
+HISTORY_OK=0
+wait_for_url "$URL/b.html" 6 && HISTORY_OK=1
 if [[ "$HISTORY_OK" == 0 ]]; then
     click 500 500   # focus the page, then retry
     chord 56 105
-    wait_for_log /b.html 6 && HISTORY_OK=1
+    wait_for_url "$URL/b.html" 6 && HISTORY_OK=1
 fi
 [[ "$HISTORY_OK" == 1 ]]; check "restored tab keeps its session history" $?
 LAZY_OK=0

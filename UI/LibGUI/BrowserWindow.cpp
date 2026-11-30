@@ -1379,6 +1379,8 @@ void BrowserWindow::handle_engine_tab_event(JsonObject const& event, u64 tab_id)
     } else if (type == "title"sv) {
         tab->set_title(String::from_byte_string(string_for_key(event, "title"sv)).release_value());
     } else if (type == "url"sv) {
+        if (Core::Environment::has("LADYBIRD_SDE_TEST_LOG_NAVIGATION"sv))
+            warnln("url event tab={}: {}", tab->tab_id(), string_for_key(event, "url"sv));
         tab->set_url(String::from_byte_string(string_for_key(event, "url"sv)).release_value());
         tab->set_bookmarked(event.get_bool("bookmarked"sv).value_or(false));
         if (m_history_refresh_timer)
