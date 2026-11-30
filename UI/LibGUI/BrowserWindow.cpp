@@ -406,6 +406,8 @@ void BrowserWindow::create_actions()
     }, m_window.ptr());
 
     m_open_file_action = GUI::Action::create("&Open File…"sv, { Mod_Ctrl, Key_O }, [this](auto&) {
+        if (Core::Environment::has("LADYBIRD_SDE_TEST_LOG_QUICK_PARITY"sv))
+            warnln("open file picker");
         auto path = GUI::FilePicker::get_open_filepath(m_window.ptr(), "Open File"sv, Core::StandardPaths::home_directory());
         if (!path.has_value())
             return;
@@ -1393,10 +1395,17 @@ void BrowserWindow::handle_engine_tab_event(JsonObject const& event, u64 tab_id)
         tab->set_bookmarked(event.get_bool("bookmarked"sv).value_or(false));
         if (m_history_refresh_timer)
             m_history_refresh_timer->start();
-        if (active_tab() == tab)
+        if (active_tab() == tab) {
             update_bookmark_action();
+            // Actions that depend on the committed URL (Report Website Issue)
+            // must follow the page, not just tab switches.
+            update_action_state();
+        }
+
     } else if (type == "loading"sv) {
         tab->set_loading(event.get_bool("loading"sv).value_or(false));
+        if (active_tab() == tab)
+            update_action_state();
     } else if (type == "zoom_changed"sv) {
         tab->set_zoom_level(event.get_double_with_precision_loss("zoom"sv).value_or(1.0));
     } else if (type == "autocomplete_results"sv) {
@@ -1876,7 +1885,11 @@ void BrowserWindow::show()
         // to type an address, so the address bar takes focus (typing into the
         // page instead would submit to whatever search field it has). A restored
         // tab has a page to read, so it keeps focus.
-        if (tab->initial_url().is_empty() || tab->current_url().is_empty())
+        auto const& initial_url = tab->initial_url();
+        auto const is_blank_page = initial_url.is_empty()
+            || initial_url == "about:newtab"sv
+            || initial_url == "about:blank"sv;
+        if (is_blank_page)
             tab->focus_location();
         else
             tab->web_view().set_focus(true);

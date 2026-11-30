@@ -652,6 +652,7 @@ void BrowserTab::navigate(String const& url)
 {
     m_inline_completion_active = false;
     m_location_edited = false;
+    m_current_url = url;
     m_inline_base_query = url;
     m_last_location_text = url;
     hide_autocomplete();
@@ -896,12 +897,14 @@ void BrowserTab::set_url(String const& url)
     // A loading page, a redirect or a restored tab must not replace the text
     // the user is typing, nor close the completion list they are using.
     if (m_location_box->is_focused() && m_location_edited) {
+        m_current_url = url;
         update_site_button();
         return;
     }
 
     hide_autocomplete();
     m_location_edited = false;
+    m_current_url = url;
 
     if (m_location_box->text() != url.to_byte_string()) {
         // Programmatic update: do not treat it as a user edit.
@@ -1399,7 +1402,7 @@ void BrowserTab::set_status(StringView text)
 
 String BrowserTab::current_url() const
 {
-    return String::from_byte_string(m_location_box->text()).release_value();
+    return m_current_url;
 }
 
 void BrowserTab::set_crashed(bool crashed)

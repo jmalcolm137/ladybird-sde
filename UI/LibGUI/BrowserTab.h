@@ -248,6 +248,9 @@ private:
     u64 m_session_window_id { 0 };
     u64 m_request_id { 0 };
     String m_initial_url;
+    // The URL the view has, independent of what the location box shows: while
+    // the user edits the box its text is not the page URL.
+    String m_current_url;
     String m_site_button_url;
     String m_pending_navigation;
     String m_requested_url;
