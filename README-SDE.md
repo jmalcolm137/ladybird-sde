@@ -223,7 +223,8 @@ on a fully animated page (4,000 animated elements) dropped from ~54% of a core
 to ~7%, leaving the UI thread free for input and chrome work.
 
 Reference numbers on this machine (headless compositor, 40 tabs): the window
-maps in ~250 ms and the Tabs-menu rebuilds cost ~20 ms in total, with no single
+maps in a few hundred milliseconds (0.2-1.0 s depending on machine load, median
+~0.45 s) and the Tabs-menu rebuilds cost ~20-30 ms in total, with no single
 rebuild over a few milliseconds. Before the action-reuse and lazy-menu changes
 the same run took ~1.2-1.5 s to show the window and one rebuild blocked the UI
 for a full second while the compositor caught up.
