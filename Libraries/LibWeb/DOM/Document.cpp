@@ -24,6 +24,9 @@
 #include <AK/Utf16View.h>
 #include <AK/Utf8View.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
+#include <LibFetch/Fetch/Fetching/Checks.h>
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
 #include <LibGC/RootHashMap.h>
@@ -83,9 +86,8 @@
 #include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
 #include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
-#include <LibWeb/ContentSecurityPolicy/Policy.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/AccessibilityTreeNode.h>
@@ -129,11 +131,8 @@
 #include <LibWeb/Editing/SpellCheckController.h>
 #include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
-#include <LibWeb/Fetch/Engine/NetworkTransportHandle.h>
-#include <LibWeb/Fetch/Fetching/Checks.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -154,6 +153,7 @@
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
+#include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLDialogElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
@@ -200,7 +200,6 @@
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/PopStateEvent.h>
 #include <LibWeb/HTML/RadioButtonGroupRegistry.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
@@ -290,6 +289,9 @@
 #include <LibWeb/WebRTC/WebRTCAgent.h>
 #include <LibWeb/XPath/XPath.h>
 #include <LibWebCommon/CSS/SystemColor.h>
+#include <LibWebCommon/ContentSecurityPolicy/Policy.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
@@ -1339,6 +1341,12 @@ void Document::set_find_in_page_active_match(GC::Ptr<Range> active_match)
     request_frame_for_pending_repaint();
 }
 
+void Document::note_find_in_page_dim_changed()
+{
+    m_search_text_states_are_stale = true;
+    request_frame_for_pending_repaint();
+}
+
 void Document::note_selection_changed()
 {
     m_selection_states_are_stale = true;
@@ -1546,6 +1554,8 @@ void Document::remove_find_in_page_highlighted_matches_whose_text_changed()
     }
     if (matches.size() != m_find_in_page_highlighted_matches.size())
         set_find_in_page_highlighted_matches(move(matches));
+    if (m_find_in_page_highlighted_matches.is_empty() && !page().has_find_in_page_highlighted_matches())
+        page().stop_dimming_for_find_in_page();
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write
@@ -2087,7 +2097,9 @@ WebIDL::ExceptionOr<void> Document::set_title(Utf16View title)
         }
 
         // 4. String replace all with the given value within element.
-        element->set_text(title);
+        // NB: libweb_rust sets the text of the title element, see Rust/src/html/title.rs.
+        auto value = Utf16String::from_utf16(title);
+        RustFFI::rust_html_title_element_set_text(element.ptr(), value.raw_identity());
     }
 
     // -> Otherwise
@@ -2195,44 +2207,60 @@ CSS::PreferredColorScheme Document::canvas_color_scheme(Layout::BegunRead const&
     return color_scheme;
 }
 
-void Document::update_base_element(Badge<HTML::HTMLBaseElement>)
+void Document::first_base_elements_changed(GC::Ptr<HTML::HTMLBaseElement> first_base_element_with_href, GC::Ptr<HTML::HTMLBaseElement> first_base_element_with_target, bool href_of_first_base_element_with_href_changed)
 {
-    GC::Ptr<HTML::HTMLBaseElement> base_element_with_href = nullptr;
-    GC::Ptr<HTML::HTMLBaseElement> base_element_with_target = nullptr;
+    m_first_base_element_with_target_in_tree_order = first_base_element_with_target;
 
-    for_each_in_subtree_of_type<HTML::HTMLBaseElement>([&base_element_with_href, &base_element_with_target](HTML::HTMLBaseElement& base_element_in_tree) {
-        if (!base_element_with_href && base_element_in_tree.has_attribute_ns({}, HTML::AttributeNames::href)) {
-            base_element_with_href = &base_element_in_tree;
-            if (base_element_with_target)
-                return TraversalDecision::Break;
-        }
-        if (!base_element_with_target && base_element_in_tree.has_attribute(HTML::AttributeNames::target)) {
-            base_element_with_target = &base_element_in_tree;
-            if (base_element_with_href)
-                return TraversalDecision::Break;
-        }
+    // https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
+    // The frozen base URL must be immediately set for an element whenever any of the following situations occur:
+    // - The base element becomes the first base element in tree order with an href content attribute in its Document.
+    // - The base element is the first base element in tree order with an href content attribute in its Document, and
+    //   its href content attribute is changed.
+    bool must_set_the_frozen_base_url = first_base_element_with_href
+        && (first_base_element_with_href != m_first_base_element_with_href_in_tree_order || href_of_first_base_element_with_href_changed);
+    Optional<URL::URL> old_base_url;
+    if (must_set_the_frozen_base_url)
+        old_base_url = base_url();
 
-        return TraversalDecision::Continue;
-    });
-
-    m_first_base_element_with_href_in_tree_order = base_element_with_href;
-    m_first_base_element_with_target_in_tree_order = base_element_with_target;
+    m_first_base_element_with_href_in_tree_order = first_base_element_with_href;
     m_serialized_base_url.clear();
+
+    if (must_set_the_frozen_base_url)
+        set_the_frozen_base_url(*first_base_element_with_href, *old_base_url);
 }
 
-void Document::did_set_frozen_base_url(Badge<HTML::HTMLBaseElement>)
+// https://html.spec.whatwg.org/multipage/semantics.html#set-the-frozen-base-url
+void Document::set_the_frozen_base_url(HTML::HTMLBaseElement const& element, URL::URL const& old_base_url)
 {
+    // 1. Let document be element's node document.
+    // NB: That is this document.
+
+    // 2. Let urlRecord be the result of parsing the value of element's href content attribute with document's fallback
+    //    base URL, and document's character encoding. (Thus, the base element isn't affected by itself.)
+    auto href = element.get_attribute_ns({}, HTML::AttributeNames::href).value_or({});
+    auto encoding = encoding_or_default();
+    auto url_record = DOMURL::parse(href, fallback_base_url(), encoding.utf16_view());
+
+    // 3. If any of the following are true:
+    //    - urlRecord is failure;
+    //    - urlRecord's scheme is "data" or "javascript"; or
+    //    - running Is base allowed for Document? on urlRecord and document returns "Blocked",
+    if (!url_record.has_value()
+        || url_record->scheme() == "data"
+        || url_record->scheme() == "javascript"
+        || ContentSecurityPolicy::is_base_allowed_for_document(url_record.value(), *this) == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
+        // then set element's frozen base URL to document's fallback base URL and return.
+        m_frozen_base_url = fallback_base_url();
+        m_serialized_base_url.clear();
+        return;
+    }
+
+    // 4. Set element's frozen base URL to urlRecord.
+    m_frozen_base_url = url_record.release_value();
     m_serialized_base_url.clear();
-}
 
-GC::Ptr<HTML::HTMLBaseElement> Document::first_base_element_with_href_in_tree_order() const
-{
-    return m_first_base_element_with_href_in_tree_order;
-}
-
-GC::Ptr<HTML::HTMLBaseElement> Document::first_base_element_with_target_in_tree_order() const
-{
-    return m_first_base_element_with_target_in_tree_order;
+    // 5. Respond to base URL changes given document.
+    respond_to_base_url_changes(url(), old_base_url);
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#respond-to-base-url-changes
@@ -2286,7 +2314,7 @@ void Document::respond_to_base_url_changes(URL::URL const& old_document_url, URL
     if (!base_url_unchanged) {
         for_each_shadow_including_descendant([&](Node& node) {
             if (auto* element = as_if<Element>(node); element && element->has_attribute(HTML::AttributeNames::background)
-                && element->is_presentational_hint(HTML::AttributeNames::background))
+                && element->attribute_is_presentational_hint(HTML::AttributeNames::background))
                 CSS::republish_presentational_hints(*element);
             return TraversalDecision::Continue;
         });
@@ -2347,8 +2375,8 @@ URL::URL Document::base_url() const
 {
     // 1. If document has a descendant base element that has an href attribute, then return the frozen base URL of the
     //    first such base element in tree order.
-    if (auto base_element = first_base_element_with_href_in_tree_order())
-        return base_element->frozen_base_url();
+    if (m_first_base_element_with_href_in_tree_order)
+        return m_frozen_base_url;
 
     // 2. If document's base URL override is non-null, then return document's base URL override.
     if (m_base_url_override.has_value())
@@ -2852,6 +2880,9 @@ void Document::set_quirks_mode(QuirksMode mode)
     if (m_quirks_mode == mode)
         return;
     m_quirks_mode = mode;
+    // NB: libweb_rust reads the mode as it folds the IDs and classes it tells the style engine of.
+    auto quirks_flag = RustFFI::DOCUMENT_STYLE_IN_QUIRKS_MODE;
+    m_document_core.style_flags = static_cast<u8>(in_quirks_mode() ? (m_document_core.style_flags | quirks_flag) : (m_document_core.style_flags & ~quirks_flag));
 
     // Quirks mode changes how id and class selectors match, so cached query results must not survive it.
     bump_dom_tree_version();
@@ -4287,23 +4318,6 @@ void Document::adopt_node_from_other_document(Node& node, Document& old_document
         for (auto range : ranges_to_transfer)
             range->update_owner_document({});
     }
-}
-
-// https://dom.spec.whatwg.org/#dom-document-adoptnode
-WebIDL::ExceptionOr<GC::Ref<Node>> Document::adopt_node(GC::Ref<Node> node)
-{
-    // 1. If node is a document, then throw a "NotSupportedError" DOMException.
-    if (is<Document>(*node))
-        return WebIDL::NotSupportedError::create("Cannot adopt a document into a document"_utf16);
-
-    // 2. If node is a shadow root, then throw a "HierarchyRequestError" DOMException.
-    if (is<ShadowRoot>(*node))
-        return WebIDL::HierarchyRequestError::create("Cannot adopt a shadow root into a document"_utf16);
-
-    adopt_node_steps(*node);
-
-    // 4. Return node.
-    return node;
 }
 
 DocumentType const* Document::doctype() const
@@ -5813,58 +5827,6 @@ void Document::detach_parser()
     m_parser = nullptr;
 }
 
-// https://www.w3.org/TR/xml/#NT-NameStartChar
-static bool is_valid_name_start_character(u32 code_point)
-{
-    return code_point == ':'
-        || (code_point >= 'A' && code_point <= 'Z')
-        || code_point == '_'
-        || (code_point >= 'a' && code_point <= 'z')
-        || (code_point >= 0xc0 && code_point <= 0xd6)
-        || (code_point >= 0xd8 && code_point <= 0xf6)
-        || (code_point >= 0xf8 && code_point <= 0x2ff)
-        || (code_point >= 0x370 && code_point <= 0x37d)
-        || (code_point >= 0x37f && code_point <= 0x1fff)
-        || (code_point >= 0x200c && code_point <= 0x200d)
-        || (code_point >= 0x2070 && code_point <= 0x218f)
-        || (code_point >= 0x2c00 && code_point <= 0x2fef)
-        || (code_point >= 0x3001 && code_point <= 0xD7ff)
-        || (code_point >= 0xf900 && code_point <= 0xfdcf)
-        || (code_point >= 0xfdf0 && code_point <= 0xfffd)
-        || (code_point >= 0x10000 && code_point <= 0xeffff);
-}
-
-// https://www.w3.org/TR/xml/#NT-NameChar
-static inline bool is_valid_name_character(u32 code_point)
-{
-    return is_valid_name_start_character(code_point)
-        || code_point == '-'
-        || code_point == '.'
-        || (code_point >= '0' && code_point <= '9')
-        || code_point == 0xb7
-        || (code_point >= 0x300 && code_point <= 0x36f)
-        || (code_point >= 0x203f && code_point <= 0x2040);
-}
-
-// https://www.w3.org/TR/xml/#NT-Name
-bool Document::is_valid_name(Utf16View const& name)
-{
-    if (name.is_empty())
-        return false;
-    auto it = name.begin();
-
-    if (!is_valid_name_start_character(*it))
-        return false;
-    ++it;
-
-    for (; it != name.end(); ++it) {
-        if (!is_valid_name_character(*it))
-            return false;
-    }
-
-    return true;
-}
-
 // https://dom.spec.whatwg.org/#dom-document-createnodeiterator
 GC::Ref<NodeIterator> Document::create_node_iterator(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter> filter)
 {
@@ -6438,6 +6400,11 @@ void Document::destroy()
     abort();
 
     m_page->notifications_document_destroyed(*this);
+    if (!m_find_in_page_highlighted_matches.is_empty()) {
+        set_find_in_page_highlighted_matches({});
+        if (!page().has_find_in_page_highlighted_matches())
+            page().stop_dimming_for_find_in_page();
+    }
     stop_compositor_animation_timers();
     cancel_active_refresh();
 
@@ -6814,9 +6781,9 @@ void Document::ensure_style_engine_tracks_tree()
 {
     // A document without a browsing context never updates style, so its tree is not tracked until the style of an
     // element in it is asked for.
-    if (m_style_engine_tracks_tree)
+    if (style_engine_tracks_tree())
         return;
-    m_style_engine_tracks_tree = true;
+    m_document_core.style_engine_host = style_computer().style_engine().host();
     CSS::record_document_tree_tracked(*this);
     for (auto* child = first_child(); child; child = child->next_sibling())
         CSS::record_subtree_connecting(*child);
@@ -7509,33 +7476,6 @@ Vector<String> Document::cached_accessible_text_mismatches()
     }
     quick_sort(mismatches);
     return mismatches;
-}
-
-// https://dom.spec.whatwg.org/#dom-document-createattribute
-WebIDL::ExceptionOr<GC::Ref<Attr>> Document::create_attribute(Utf16FlyString const& local_name)
-{
-    // 1. If localName is not a valid attribute local name, then throw an "InvalidCharacterError" DOMException.
-    if (!is_valid_attribute_local_name(local_name))
-        return WebIDL::InvalidCharacterError::create("Invalid character in attribute name."_utf16);
-
-    // 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
-    // 3. Return a new attribute whose local name is localName and node document is this.
-    if (is_html_document())
-        return Attr::create(*this, local_name.to_ascii_lowercase());
-    return Attr::create(*this, local_name);
-}
-
-// https://dom.spec.whatwg.org/#dom-document-createattributens
-WebIDL::ExceptionOr<GC::Ref<Attr>> Document::create_attribute_ns(Optional<Utf16FlyString> namespace_, Utf16FlyString const& qualified_name)
-{
-    // 1. Let (namespace, prefix, localName) be the result of validating and extracting namespace and qualifiedName given "attribute".
-    auto extracted_qualified_name_or_error = validate_and_extract(move(namespace_), qualified_name, ValidationContext::Attribute);
-    if (extracted_qualified_name_or_error.is_error())
-        return validate_and_extract_error_to_dom_exception(extracted_qualified_name_or_error.release_error());
-    auto extracted_qualified_name = extracted_qualified_name_or_error.release_value();
-
-    // 2. Return a new attribute whose namespace is namespace, namespace prefix is prefix, local name is localName, and node document is this.
-    return Attr::create(*this, extracted_qualified_name);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
@@ -11462,6 +11402,7 @@ Optional<Painting::DisplayListRecording> Document::start_recording(Layout::Begun
     }
     if (config.should_show_caret_hit_test_debug_overlay)
         overlay_inputs.caret_debug_rect = m_caret_hit_test_debug_rect;
+    overlay_inputs.drag_image = m_drag_image_overlay;
 
     return Painting::start_rust_display_list_recording(read, *this, visual_context_tree_structural_epoch, surface_clear_color, cache_mode, config, overlay_inputs, move(committed));
 }
@@ -11510,6 +11451,17 @@ void Document::set_caret_hit_test_debug_rect(Optional<CSSPixelRect> rect)
         return;
 
     m_caret_hit_test_debug_rect = rect;
+    set_needs_repaint(InvalidateDisplayList::PaintCommands);
+    set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    page().client().request_frame_for(*this);
+}
+
+void Document::set_drag_image_overlay(Optional<Painting::DragImageOverlay> overlay)
+{
+    if (m_drag_image_overlay == overlay)
+        return;
+
+    m_drag_image_overlay = move(overlay);
     set_needs_repaint(InvalidateDisplayList::PaintCommands);
     set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
     page().client().request_frame_for(*this);
@@ -11966,6 +11918,33 @@ Utf16String Document::dump_display_list(Painting::DisplayListDumpOptions const& 
         return "No display list"_utf16;
 
     return Painting::serialize_painting_dump(read, *this, options);
+}
+
+Optional<Painting::ElementRaster> Document::rasterize_element(Element& element, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport)
+{
+    Layout::ForcedReadScope read { *this };
+    update_layout(UpdateLayoutReason::RasterizeElement);
+
+    if (!has_committed_viewport_box() || !page().has_compositor_host())
+        return {};
+
+    auto const* layout_node = element.layout_node(read);
+    if (!layout_node || !Painting::has_committed_box(*layout_node))
+        return {};
+
+    update_highlight_states_if_needed(read);
+    Painting::publish_image_map_area_facts_if_needed(read, *this);
+    // Reading the epoch brings the visual context tree up to date, which the recording freezes.
+    (void)paint_state().visual_context_tree_structural_epoch(read);
+
+    element.for_each_shadow_including_inclusive_descendant([](Node& node) {
+        if (auto* canvas = as_if<HTML::HTMLCanvasElement>(node); canvas && canvas->canvas_rendering_context_2d())
+            canvas->prepare_for_compositing();
+        return TraversalDecision::Continue;
+    });
+    page().compositor_host().flush_canvas_2d_stream();
+
+    return Painting::rasterize_element(read, *this, *layout_node, maximum_size, point_in_viewport);
 }
 
 Utf16String Document::dump_stacking_context_tree()

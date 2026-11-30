@@ -20,6 +20,9 @@
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/TimeZone.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
+#include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Cursor.h>
@@ -78,8 +81,6 @@
 #include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Fetching/NetworkBodyPump.h>
-#include <LibWeb/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/Geometry/DOMPointReadOnly.h>
 #include <LibWeb/Geometry/DOMRect.h>
@@ -119,7 +120,6 @@
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Loader/ContentBlocker.h>
-#include <LibWeb/Loader/LoaderConfig.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
@@ -1185,6 +1185,22 @@ Optional<Utf16String> Internals::current_cursor_pixel(i32 x, i32 y)
     return Utf16String::from_utf8(image_cursor->bitmap.bitmap()->get_pixel(x, y).to_string());
 }
 
+Optional<Utf16String> Internals::drag_image_rect()
+{
+    auto const& overlay = window().associated_document().drag_image_overlay();
+    if (!overlay.has_value())
+        return {};
+    return Utf16String::formatted("{}", overlay->rect);
+}
+
+Optional<Utf16String> Internals::drag_image_pixel(i32 x, i32 y)
+{
+    auto const& overlay = window().associated_document().drag_image_overlay();
+    if (!overlay.has_value())
+        return {};
+    return Utf16String::from_utf8(overlay->frame.bitmap_sharing_pixels()->get_pixel(x, y).to_string());
+}
+
 Utf16String Internals::theme_color()
 {
     auto& document = window().associated_document();
@@ -1199,12 +1215,13 @@ Utf16String Internals::selected_text_for_clipboard()
     return {};
 }
 
-void Internals::find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive)
+void Internals::find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page)
 {
     page().find_in_page({
         .string = query,
         .case_sensitivity = case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive,
         .highlight_all_matches = highlight_all,
+        .dim_page = dim_page,
     });
 }
 
@@ -1216,6 +1233,11 @@ void Internals::find_in_page_next_match()
 void Internals::find_in_page_end()
 {
     page().find_in_page_end();
+}
+
+bool Internals::is_dimmed_for_find_in_page()
+{
+    return page().is_dimmed_for_find_in_page(window().associated_document());
 }
 
 WebIDL::ExceptionOr<void> Internals::set_clipboard_file(Utf16String const& name, Utf16String const& mime_type, Utf16String const& data)
@@ -1388,6 +1410,13 @@ void Internals::spoof_current_origin_in_this_process(Utf16String const& url_stri
     auto url = DOMURL::parse(url_string.utf16_view());
     VERIFY(url.has_value());
     window().associated_document().set_origin(url->origin());
+}
+
+void Internals::spoof_current_url_in_this_process(Utf16String const& url_string)
+{
+    auto url = DOMURL::parse(url_string.utf16_view());
+    VERIFY(url.has_value());
+    window().associated_document().set_url(url.release_value());
 }
 
 void Internals::load_url(Utf16String const& url_string)
@@ -3367,6 +3396,15 @@ bool Internals::rendering_update_holds_tasks_of(DOM::Document& document)
     return HTML::main_thread_event_loop().rendering_update_in_flight_holds_tasks_of_for_testing(document);
 }
 
+bool Internals::animation_can_skip_per_frame_style_update(DOM::Element& element)
+{
+    for (auto animation : element.associated_animations_unordered()) {
+        if (auto effect = animation.effect(); effect.has_value())
+            return effect->can_skip_per_frame_style_update();
+    }
+    return false;
+}
+
 void Internals::update_compositor_animations()
 {
     Layout::ForcedReadScope read { window().associated_document() };
@@ -4269,6 +4307,17 @@ GC::Ref<WebIDL::Promise> Internals::writing_suggestion_settled()
     auto& realm = window().principal_realm();
     auto promise = WebIDL::create_promise_for(window());
     page().when_writing_suggestions_settled(GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
+        HTML::TemporaryExecutionContext execution_context { realm };
+        WebIDL::resolve_promise(promise);
+    }));
+    return promise;
+}
+
+GC::Ref<WebIDL::Promise> Internals::text_replacement_settled()
+{
+    auto& realm = window().principal_realm();
+    auto promise = WebIDL::create_promise_for(window());
+    page().when_text_replacements_settled(GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
         HTML::TemporaryExecutionContext execution_context { realm };
         WebIDL::resolve_promise(promise);
     }));

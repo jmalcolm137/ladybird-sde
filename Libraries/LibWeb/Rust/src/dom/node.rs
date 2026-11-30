@@ -15,12 +15,14 @@ use core::marker::PhantomPinned;
 use core::ptr::NonNull;
 
 use super::node_class::NodeClassId;
+use super::node_core::DocumentCore;
 use super::node_core::DocumentFragmentCore;
 use super::node_core::NodeCore;
 use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::prefix::CharacterDataPrefix;
 use super::prefix::DocumentFragmentPrefix;
+use super::prefix::DocumentPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::prefix_of;
 use super::strings::StringField;
@@ -30,6 +32,9 @@ use crate::stage::MainThread;
 /// This library's copy of LibGC's heap region base, which compressed cell pointers are offsets from. LibGC fills it in
 /// through the GC::HeapRegionBaseCopyRegistration that Node.cpp makes of it, before any cell exists, and never changes
 /// it after that.
+///
+/// NB: The copy has no C name, as the inlined decodes of the crates that call this one read it as well. C++ finds it
+///     with rust_dom_heap_region_base_copy(), see node_interface.rs.
 #[repr(transparent)]
 struct HeapRegionBaseCopy(UnsafeCell<usize>);
 
@@ -39,8 +44,12 @@ unsafe impl Sync for HeapRegionBaseCopy {}
 
 // OPTIMIZATION: A copy of the base in this library, which a decode reads with one PC-relative load instead of a load of
 //               js_heap_region_base's address from the GOT first.
-#[unsafe(export_name = "rust_dom_heap_region_base")]
 static HEAP_REGION_BASE: HeapRegionBaseCopy = HeapRegionBaseCopy(UnsafeCell::new(0));
+
+/// The address of this library's copy of the heap region base, which LibGC fills in.
+pub(super) fn heap_region_base_copy() -> *mut usize {
+    HEAP_REGION_BASE.0.get()
+}
 
 #[inline(always)]
 pub(super) fn heap_region_base() -> usize {
@@ -233,6 +242,15 @@ impl<'a> Node<'a> {
     pub fn style_engine_tree_scope(self) -> TreeScopeID {
         assert!(self.is_shadow_root());
         self.fragment_core().style_engine_tree_scope()
+    }
+
+    /// The core of the node's node document.
+    /// https://dom.spec.whatwg.org/#concept-node-document
+    #[inline(always)]
+    pub fn document_core(self) -> &'a DocumentCore {
+        // SAFETY: A node the DOM keeps alive keeps its node document alive, and every document starts with a
+        //         DocumentPrefix, which Document.cpp asserts.
+        unsafe { &prefix_of::<DocumentPrefix, _>(Self::decode(self.core().document()).cell).core }
     }
 
     #[inline(always)]

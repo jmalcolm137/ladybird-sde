@@ -10,6 +10,7 @@
 pub mod adopt;
 pub mod attr;
 pub mod attributes;
+pub mod bindings;
 pub mod character_data;
 pub mod child_index;
 pub mod clone;
@@ -17,7 +18,9 @@ pub mod collection;
 pub mod dispatch;
 pub mod element;
 pub mod element_core;
+pub mod element_kind_facts;
 pub mod element_objects;
+pub mod element_steps;
 pub mod event;
 pub mod event_listeners;
 pub mod event_target;

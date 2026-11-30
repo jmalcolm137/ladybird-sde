@@ -49,6 +49,8 @@ from Generators.libweb_bindings.rust_names import rust_identifier
 from Generators.libweb_bindings.rust_names import rust_local_name
 from Generators.libweb_bindings.rust_overloads import write_constructor_overload_resolution
 from Generators.libweb_bindings.rust_overloads import write_operation_overload_resolution
+from Generators.libweb_bindings.rust_reflection import check_implemented_in_cpp
+from Generators.libweb_bindings.rust_reflection import write_rust_reflected_attributes
 from Generators.libweb_bindings.rust_structured_serialize import write_rust_serializable_dispatch
 from Generators.libweb_bindings.rust_to_idl_value import rust_default_value
 from Generators.libweb_bindings.rust_to_idl_value import rust_to_idl_value
@@ -64,10 +66,14 @@ from Generators.libweb_bindings.rust_types import CPP_PARENT_INTERFACES
 from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
 from Generators.libweb_bindings.rust_types import cpp_ancestor
 from Generators.libweb_bindings.rust_types import cpp_interface_name_constant
+from Generators.libweb_bindings.rust_types import dom_node_handles
 from Generators.libweb_bindings.rust_types import holds_cells
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
+from Generators.libweb_bindings.rust_types import is_dom_node_handle_union
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
 from Generators.libweb_bindings.rust_types import is_promise_type
+from Generators.libweb_bindings.rust_types import node_class_name
+from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import rust_implemented_members
 from Generators.libweb_bindings.rust_types import rust_interface_path
 from Generators.libweb_bindings.rust_types import rust_member_definition_entry_point
@@ -171,6 +177,10 @@ def check_interface_is_supported(interface: Interface, module: Module, context: 
     for other in inheriting_interfaces(interface, context):
         if not is_implemented_in_rust(other):
             fail(f"{other.name}, which is not implemented in Rust, inherits from it")
+
+    for attribute in interface.regular_attributes:
+        if "DirectGetter" in attribute.extended_attributes:
+            fail(f"its attribute {attribute.name} is [DirectGetter], which only a node interface's attribute can be")
 
     rust_members(interface)
 
@@ -769,7 +779,11 @@ def write_parameter_conversions(
                 parameter.type, parameter.extended_attributes, "argument", parameter.name, context, parameter_what
             )
             keeps_cells_alive = holds_cells(parameter.type, context)
-            storage = "MarkedVec::new(vm)" if keeps_cells_alive else "Vec::new()"
+            storage = (
+                "MarkedVec::new(vm)"
+                if keeps_cells_alive
+                else f"Vec::with_capacity(vm.argument_count().saturating_sub({index}))"
+            )
             mutability = "" if keeps_cells_alive else "mut "
             out.write(
                 f"""        let {mutability}{name} = {storage};
@@ -1214,7 +1228,8 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
     };
     use crate::bindings::interface::{
         Inherits, Interface, Ref, Wrapped, cell_class, construct_arguments, construct_wrapper, create_dictionary_object,
-        define_attribute, define_cached_attribute, define_constants, define_indexed_properties_iterator,
+        define_attribute, define_cached_attribute, define_constants, define_direct_getter_attribute,
+        define_indexed_properties_iterator,
         define_interface_object_properties, define_operation, define_to_string_tag, define_unimplemented_property,
         define_value_iterator_properties, entry_point_arguments, implementation_if, implementation_of,
         SecurityCheckType, prototype_from_new_target, realm_exposes_experimental_member, realm_is_secure_context,
@@ -1229,11 +1244,16 @@ RUST_BINDINGS_IMPORTS = """    #![allow(unused_imports)]
         DefaultIterator, DefaultIteratorClasses, define_pair_iterator_properties, entries, for_each, iterator_next, keys,
         values,
     };
-    use crate::bindings::callback::{CallbackFunction, CallbackInterface, PromiseCallbackFunction};
+    use crate::bindings::callback::{CallbackFunction, CallbackInterface, CallbackInterfaceObject, PromiseCallbackFunction};
+    use crate::bindings::dom_event_target::{DomEventTarget, this_event_target};
+    use crate::bindings::dom_node::{DomNode, this_node, to_dom_node};
+    use crate::bindings::dom_range::{DomRange, this_range, to_dom_range};
     use crate::bindings::event_target::{event_handler_attribute, set_event_handler_attribute};
     use crate::bindings::global_object::window_or_worker_global_scope_from_global_object;
     use crate::bindings::promise::{WebIdlPromise, create_rejected_promise};
     use crate::bindings::{CallContext, WebIdlResult, with_custom_element_reactions};
+    use libweb_rust::dom::node_class::NodeClassId;
+    use libweb_rust::dom::bindings::RangeInterface;
 """
 
 
@@ -2694,9 +2714,11 @@ pub(crate) mod definitions {
 
     use crate::bindings::CallContext;
     use crate::bindings::callback::{CallbackFunction, CallbackInterface, PromiseCallbackFunction};
+    use crate::bindings::dom_node::DomNode;
+    use libweb_rust::dom::node_class::NodeClassId;
     use crate::bindings::conversions::{
         ArrayBufferView, BufferSource, BufferSourceRules, BufferSourceTypes, ByteString, CppInterface, EmptyDictionary, FromJs, ToJs, UsvString,
-        buffer_source_if, dictionary_member, dictionary_object, enumeration_value_to_js, implements_cpp_interface,
+        buffer_source_if, dictionary_member, dictionary_object, EnumerationValue, enumeration_value_to_js, implements_cpp_interface,
         frozen_array_to_js, iterator_method, record_from_js, record_to_js, rooted_sequence_to_js, sequence_from_iterable, sequence_from_js,
         sequence_to_js, throw_no_union_types_matched, to_array_buffer_view, to_boolean, to_buffer_source,
         to_byte_string, to_cpp_interface, to_cpp_interface_in_union,
@@ -2731,7 +2753,11 @@ pub(crate) mod definitions {
         write_any_interface_from_js(out, interface, context)
     for union_type, directions in usage.rust_unions.items():
         if directions.from_js:
-            write_union_from_js(out, context, union_type)
+            if is_dom_node_handle_union(union_type, context):
+                with dom_node_handles():
+                    write_union_from_js(out, context, union_type)
+            else:
+                write_union_from_js(out, context, union_type)
         if directions.to_js:
             write_union_to_js(out, context, union_type)
     out.write("}\n")
@@ -2763,30 +2789,73 @@ def write_rust_bindings(
             write_rust_interface(out, context, module, interface, values[interface.name])
     write_rust_serializable_dispatch(out, intrinsics, values)
     write_rust_wrap_for_cpp(out, context, usage)
+    write_rust_reflected_attributes(out, context)
 
 
 def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext, interface: Interface) -> None:
     """The bindings of the members of an interface implemented in C++ that are [ImplementedIn=Rust]. The functions of
-    the Rust module of the interface's IDL file implement them, and receive the wrapper of the object they run on. The
-    C++ bindings call an entry point for each to define it on the interface prototype object, in the order of the
-    IDL."""
+    the Rust module of the interface's IDL file implement them, and receive the object they run on: the node itself
+    for a node interface, and the wrapper of the object for any other. The C++ bindings call an entry point for each to
+    define it on the interface prototype object, in the order of the IDL."""
+    if (
+        node_class_name(interface, context) is not None
+        or range_interface_name(interface, context) is not None
+        or interface.name == "EventTarget"
+    ):
+        with dom_node_handles():
+            write_rust_members_of_cpp_interface_with_handles(out, context, interface)
+        return
+    write_rust_members_of_cpp_interface_with_handles(out, context, interface)
+
+
+def write_rust_members_of_cpp_interface_with_handles(
+    out: TextIO, context: GenerationContext, interface: Interface
+) -> None:
     rust_members_of_interface = rust_implemented_members(interface)
     assert rust_members_of_interface is not None
     members = rust_members(rust_members_of_interface)
     implementation = rust_module_path(interface.path)
+    node_class = node_class_name(interface, context)
+    range_interface = range_interface_name(interface, context)
+    is_event_target = interface.name == "EventTarget"
+    if node_class is not None:
+        this_type = "DomNode"
+    elif range_interface is not None:
+        this_type = "DomRange"
+    elif is_event_target:
+        this_type = "DomEventTarget"
+    else:
+        this_type = "CppInterface"
     method_documentation = "".join(
-        f"/// - `{signature.replace('&self', 'this: &CppInterface')}`\n"
+        f"/// - `{signature.replace('&self', f'this: &{this_type}')}`\n"
         for signature in implementation_method_signatures(context, rust_members_of_interface, members)
     )
-    out.write(
-        f"""
-/// The bindings of the members of {interface.name} that are implemented in Rust, which call these functions of
-/// {implementation}:
-{method_documentation}pub(crate) mod {rust_module_name(interface)} {{
-{RUST_BINDINGS_IMPORTS}
-    use {implementation} as Implementation;
-
-    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
+    if is_event_target:
+        this_implementation = """    /// The event target that an operation runs on, and the context it runs in.
+    #[inline(always)]
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(DomEventTarget, CallContext<'vm>)> {
+        let (target, realm) = this_event_target(vm, identifier, check_type)?;
+        Ok((target, CallContext::new(vm, realm)))
+    }
+"""
+    elif range_interface is not None:
+        this_implementation = f"""    /// The range that an attribute or an operation runs on, and the context it runs in.
+    #[inline(always)]
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(DomRange, CallContext<'vm>)> {{
+        let (range, realm) = this_range(vm, RangeInterface::{range_interface}, "{interface.namespaced_name}", identifier, check_type)?;
+        Ok((range, CallContext::new(vm, realm)))
+    }}
+"""
+    elif node_class is None:
+        this_implementation = f"""    /// The wrapper of the object that an attribute or an operation runs on, and the context it runs in.
     fn this_implementation<'vm>(
         vm: &'vm Vm,
         identifier: &str,
@@ -2797,12 +2866,47 @@ def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext,
         Ok((unsafe {{ CppInterface::from_wrapper(object) }}, CallContext::new(vm, realm)))
     }}
 """
+    else:
+        this_implementation = f"""    /// The node that an attribute or an operation runs on, and the context it runs in.
+    #[inline(always)]
+    fn this_implementation<'vm>(
+        vm: &'vm Vm,
+        identifier: &str,
+        check_type: SecurityCheckType,
+    ) -> ThrowCompletionOr<(DomNode, CallContext<'vm>)> {{
+        let (node, realm) = this_node(vm, NodeClassId::{node_class}, "{interface.namespaced_name}", identifier, check_type)?;
+        Ok((node, CallContext::new(vm, realm)))
+    }}
+"""
+    out.write(
+        f"""
+/// The bindings of the members of {interface.name} that are implemented in Rust, which call these functions of
+/// {implementation}:
+{method_documentation}pub(crate) mod {rust_module_name(interface)} {{
+{RUST_BINDINGS_IMPORTS}
+    use {implementation} as Implementation;
+
+{this_implementation}"""
     )
     write_rust_attributes(out, context, rust_members_of_interface, members.attributes)
     for attribute in members.attributes:
         name = attribute.attribute.name
         getter = f"raw_native!({attribute.getter_function})"
-        if attribute.is_cached:
+        if "DirectGetter" in attribute.attribute.extended_attributes:
+            # NB: The engine follows the compressed pointer at the offset from the node or range itself, and returns the
+            #     main world wrapper of the node it names, without calling the getter. libweb_rust::dom::bindings has the
+            #     offset.
+            if (node_class is None and range_interface is None) or not attribute.attribute.readonly:
+                raise UnsupportedByRustBindings(
+                    f"{interface.path}: {interface.name}.{name} is [DirectGetter], which the Rust bindings only "
+                    "handle on a read only attribute of a node or range interface"
+                )
+            field = attribute.attribute.extended_attributes.get("DirectGetter") or title_case_to_snake_case(name)
+            offset = (
+                f"libweb_rust::dom::bindings::{title_case_to_snake_case(interface.name).upper()}_{field.upper()}_OFFSET"
+            )
+            definition = f'define_direct_getter_attribute(vm, realm, prototype, "{name}", {getter}, {offset});'
+        elif attribute.is_cached:
             definition = f'define_cached_attribute(vm, realm, prototype, "{name}", {getter});'
         else:
             has_setter = not attribute.attribute.readonly or attribute.put_forwards is not None
@@ -2845,6 +2949,27 @@ def write_rust_members_of_cpp_interface(out: TextIO, context: GenerationContext,
         // SAFETY: The caller passes live pointers.
         let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
         define_operation(vm, realm, prototype, "{operation_set.name}", raw_native!({operation_set.function}), {operation_set.length});
+    }}
+"""
+        )
+    if members.stringifier is not None:
+        write_rust_stringifier(out, members.stringifier.function, members.stringifier.method)
+        out.write(
+            f"""
+    /// Defines {interface.name}.toString(), the stringifier, on the interface prototype object.
+    ///
+    /// # Safety
+    ///
+    /// The pointers must be the VM, a realm and the interface prototype object of the realm.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn {rust_member_definition_entry_point(interface, rust_members_of_interface.stringifier)}(
+        vm: *mut c_void,
+        realm: *mut c_void,
+        prototype: *mut c_void,
+    ) {{
+        // SAFETY: The caller passes live pointers.
+        let (vm, realm, prototype) = unsafe {{ entry_point_arguments(vm, realm, prototype) }};
+        define_operation(vm, realm, prototype, "toString", raw_native!({members.stringifier.function}), 0);
     }}
 """
         )
@@ -2945,11 +3070,11 @@ def check_rust_bindings(context: GenerationContext, usage: DefinitionUsage, intr
             )
         if is_implemented_in_rust(interface):
             check_interface_is_supported(interface, module, context)
-        check_rust_members_of_interface(interface)
+        check_rust_members_of_interface(interface, context)
     write_rust_bindings(StringIO(), context, usage, intrinsics)
 
 
-def check_rust_members_of_interface(interface: Interface) -> None:
+def check_rust_members_of_interface(interface: Interface, context: GenerationContext) -> None:
     """Raises an error for a member marked [ImplementedIn] that the bindings do not handle: so far, only the regular
     attributes and operations of an interface implemented in C++ that is not a global interface can be."""
 
@@ -2966,6 +3091,9 @@ def check_rust_members_of_interface(interface: Interface) -> None:
     for member in interface.regular_attributes + interface.regular_operations:
         implemented_in = member.extended_attributes.get("ImplementedIn")
         if implemented_in is None:
+            continue
+        if implemented_in == "Cpp" and isinstance(member, Attribute):
+            check_implemented_in_cpp(interface, member, context)
             continue
         if implemented_in != "Rust":
             fail(member.name, "the only value is Rust")

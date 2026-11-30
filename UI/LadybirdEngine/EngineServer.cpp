@@ -1496,7 +1496,8 @@ void EngineServer::handle_find(u64 tab_id, JsonObject const& command)
     auto case_sensitivity = command.get_bool("match_case"sv).value_or(false)
         ? CaseSensitivity::CaseSensitive
         : CaseSensitivity::CaseInsensitive;
-    tab->view->find_in_page(Utf16String::from_utf8_with_replacement_character(query->bytes_as_string_view()), case_sensitivity, true);
+    // Upstream removed the "highlight all matches" argument along with that option.
+    tab->view->find_in_page(Utf16String::from_utf8_with_replacement_character(query->bytes_as_string_view()), case_sensitivity);
 }
 
 void EngineServer::handle_find_next(u64 tab_id, bool forward)

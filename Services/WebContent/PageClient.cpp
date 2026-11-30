@@ -19,6 +19,7 @@
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
 #include <LibDevTools/IndexedDBSerialization.h>
+#include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ShareableBitmap.h>
@@ -54,7 +55,6 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/TextDirectiveGenerator.h>
@@ -2442,6 +2442,11 @@ void PageClient::page_did_request_page_translation_for_testing(String const& tar
 void PageClient::page_did_request_writing_suggestion(u64 request_id, Utf16String const& text, u32 caret_offset)
 {
     client().async_did_request_writing_suggestion(m_id, request_id, text, caret_offset);
+}
+
+void PageClient::page_did_request_text_replacement(u64 request_id, Utf16String const& text)
+{
+    client().async_did_request_text_replacement(m_id, request_id, text);
 }
 
 void PageClient::page_did_request_primary_paste()

@@ -19,6 +19,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use super::collection::CollectionCell;
+use super::element_steps::FfiPresentationalHint;
 use super::mutation_observers::InterestedObserver;
 use super::mutation_observers::MutationRecordFacts;
 use super::node_core::DOCUMENT_HAS_EDITING_HISTORY;
@@ -106,23 +107,82 @@ pub struct MoveScope {
     _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
 }
 
-/// What the C++ side of cloning a node keeps across the clone, opaque to Rust: DOM::CloneScope, which lives in the C++
-/// frame below the Rust code that clones the node. It holds the fallback registry the copies are made with, and the
-/// exception a callback threw.
+/// An exception that a step of a DOM algorithm that C++ runs threw, for the caller of the algorithm to rethrow: a
+/// WebIDL::Exception, which C++ makes in the storage and takes out again, see DOM::store_hook_exception() and
+/// DOM::take_hook_exception(). The caller of the algorithm owns the slot, in its frame, where the stack scan finds
+/// what the exception holds.
+///
+/// NB: The slot never moves while it holds an exception, as only a reference to it is ever handed on.
 #[repr(C)]
-pub struct CloneScope {
-    _private: [u8; 0],
-    // NB: The marker makes the scope neither Send, Sync nor Unpin, as C++ owns it.
-    _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+pub struct HookException {
+    /// The storage of the WebIDL::Exception, which Rust never reads. DOM/Node.cpp asserts that one fits.
+    pub storage: [u64; HOOK_EXCEPTION_STORAGE_WORDS],
+    /// Whether the storage holds an exception.
+    pub holds_exception: bool,
 }
 
-/// What C++ keeps across a call that can run the Trusted Types callback, opaque to Rust: DOM::TrustedTypesScope, which
-/// lives in the C++ frame below the Rust code. It holds the exception the callback threw.
-#[repr(C)]
-pub struct TrustedTypesScope {
-    _private: [u8; 0],
-    // NB: The marker makes the scope neither Send, Sync nor Unpin, as C++ owns it.
-    _marker: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
+/// The size of the storage of a HookException, in words.
+pub const HOOK_EXCEPTION_STORAGE_WORDS: usize = 4;
+
+impl HookException {
+    /// A slot that holds no exception.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            storage: [0; HOOK_EXCEPTION_STORAGE_WORDS],
+            holds_exception: false,
+        }
+    }
+
+    /// Whether a step threw, and the slot holds what it threw.
+    #[inline(always)]
+    pub fn holds_exception(&self) -> bool {
+        self.holds_exception
+    }
+}
+
+impl Default for HookException {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HookException {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.holds_exception {
+            drop_hook_exception(self);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_hook_exception(exception: &mut HookException) {
+    // SAFETY: Only the main thread makes the slots that hold exceptions, and the table is registered before any node
+    //         exists, see RegisteredHooks.
+    let hooks = unsafe { *HOOKS.0.get() }.expect("the DOM hooks are registered before any node exists");
+    // SAFETY: The slot holds an exception, which nothing else uses.
+    unsafe { (hooks.drop_hook_exception)(exception) }
+}
+
+/// The fallback registry of a clone, an HTML::CustomElementRegistry that Rust hands back to C++ and never reads, or
+/// null.
+/// https://dom.spec.whatwg.org/#concept-node-clone
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct FallbackRegistry(pub *mut c_void);
+
+impl FallbackRegistry {
+    #[inline(always)]
+    pub const fn null() -> Self {
+        Self(core::ptr::null_mut())
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
 }
 
 /// The callbacks of cloning a node.
@@ -130,19 +190,19 @@ pub struct TrustedTypesScope {
 pub struct CloneHooks {
     /// See [`clone_single_node`].
     pub clone_single_node: unsafe extern "C" fn(
-        scope: &mut CloneScope,
+        exception: &mut HookException,
         document: RawNodeRef,
         node: RawNodeRef,
-        uses_fallback_registry: bool,
+        fallback_registry: FallbackRegistry,
         subtree: bool,
         copy: &mut NullableNodeRef,
     ) -> bool,
     /// See [`run_element_cloning_steps`].
     pub run_element_cloning_steps:
-        unsafe extern "C" fn(scope: &mut CloneScope, node: RawNodeRef, copy: RawNodeRef, subtree: bool) -> bool,
+        unsafe extern "C" fn(exception: &mut HookException, node: RawNodeRef, copy: RawNodeRef, subtree: bool) -> bool,
     /// See [`attach_shadow_root_copy`].
     pub attach_shadow_root_copy: unsafe extern "C" fn(
-        scope: &mut CloneScope,
+        exception: &mut HookException,
         node: RawNodeRef,
         copy: RawNodeRef,
         shadow_root_copy: &mut NullableNodeRef,
@@ -233,6 +293,10 @@ pub struct DomHooks {
     pub run_post_connection_steps: unsafe extern "C" fn(nodes: ak::Span<'_, NodeRef>),
     /// See [`schedule_list_item_renumbering`].
     pub schedule_list_item_renumbering: unsafe extern "C" fn(nodes: ak::Span<'_, NodeRef>),
+    /// See [`schedule_list_item_renumbering_for_list_owner`].
+    pub schedule_list_item_renumbering_for_list_owner: unsafe extern "C" fn(element: RawNodeRef),
+    /// See [`list_box_options_changed`].
+    pub list_box_options_changed: unsafe extern "C" fn(select: RawNodeRef),
     /// See [`begin_removing_all_children`].
     pub begin_removing_all_children: unsafe extern "C" fn(parent: RawNodeRef) -> ChildrenRemoval,
     /// See [`end_removing_all_children`].
@@ -275,6 +339,8 @@ pub struct DomHooks {
     pub live_range_boundary_points_set: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`range_boundary_points_set`].
     pub range_boundary_points_set: unsafe extern "C" fn(range: NonNull<RangeCell>),
+    /// See [`range_collapsed`].
+    pub range_collapsed: unsafe extern "C" fn(range: NonNull<RangeCell>),
     /// See [`call_node_filter`].
     pub call_node_filter: unsafe extern "C" fn(filter: *const c_void, node: RawNodeRef) -> NodeFilterCall,
     /// See [`collection_filter_matches`].
@@ -316,9 +382,9 @@ pub struct DomHooks {
     pub synchronize_style_attribute: unsafe extern "C" fn(element: RawNodeRef),
     /// Gets the Trusted Types-compliant attribute value for the attribute named `name` of the element, given the string
     /// whose raw word is `value`, into `verified_value`, as a reference that passes to the caller. Answers false where
-    /// it threw, whose exception `scope` then holds. Can run script.
+    /// it threw, whose exception `exception` then holds. Can run script.
     pub trusted_types_compliant_attribute_value: unsafe extern "C" fn(
-        scope: &mut TrustedTypesScope,
+        exception: &mut HookException,
         element: RawNodeRef,
         name: NonNull<QualifiedNameImpl>,
         value: usize,
@@ -337,10 +403,66 @@ pub struct DomHooks {
     ),
     /// The range of the document's selection, or null. Runs no script.
     pub selection_range: unsafe extern "C" fn(document: RawNodeRef) -> Option<NonNull<RangeCell>>,
+    /// See [`style_engine_staged_first_input`].
+    pub style_engine_staged_first_input: unsafe extern "C" fn(document: RawNodeRef),
     /// See [`custom_element_definition_disables_shadow`].
     pub custom_element_definition_disables_shadow: unsafe extern "C" fn(element: RawNodeRef) -> bool,
     /// See [`construct_shadow_root`].
     pub construct_shadow_root: unsafe extern "C" fn(shadow_root: RawNodeRef),
+    /// Destroys the exception that the slot holds, which nothing rethrew. Runs no script.
+    pub drop_hook_exception: unsafe extern "C" fn(exception: &mut HookException),
+    /// See [`PresentationalHintHooks`].
+    pub presentational_hints: PresentationalHintHooks,
+    /// See [`box_kind`].
+    pub box_kind: unsafe extern "C" fn(element: RawNodeRef) -> u8,
+    /// See [`ElementStepHooks`].
+    pub element_steps: ElementStepHooks,
+}
+
+/// The callbacks through which the steps that Rust runs for classes of elements, see element_steps.rs, and the members
+/// of their interfaces that Rust has, reach the systems that C++ keeps.
+#[repr(C)]
+pub struct ElementStepHooks {
+    /// See [`document_title_changed`].
+    pub document_title_changed: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`refresh_disabled_state_of_descendant_form_controls`].
+    pub refresh_disabled_state_of_descendant_form_controls: unsafe extern "C" fn(field_set: RawNodeRef),
+    /// See [`form_owner_of_field_set`].
+    pub form_owner_of_field_set: unsafe extern "C" fn(field_set: RawNodeRef) -> RawNullableNodeRef,
+    /// See [`obtain_theme_color`].
+    pub obtain_theme_color: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`obtain_supported_color_schemes`].
+    pub obtain_supported_color_schemes: unsafe extern "C" fn(document: RawNodeRef),
+    /// See [`set_referrer_policy_from_meta_content`].
+    pub set_referrer_policy_from_meta_content: unsafe extern "C" fn(document: RawNodeRef, content: usize),
+    /// See [`run_shared_declarative_refresh_steps`].
+    pub run_shared_declarative_refresh_steps: unsafe extern "C" fn(meta_element: RawNodeRef, input: usize),
+    /// See [`set_pragma_set_default_language`].
+    pub set_pragma_set_default_language: unsafe extern "C" fn(document: RawNodeRef, candidate: usize),
+    /// See [`enforce_meta_content_security_policy`].
+    pub enforce_meta_content_security_policy: unsafe extern "C" fn(document: RawNodeRef, input: usize),
+    /// See [`first_base_elements_changed`].
+    pub first_base_elements_changed: unsafe extern "C" fn(
+        document: RawNodeRef,
+        first_base_element_with_href: RawNullableNodeRef,
+        first_base_element_with_target: RawNullableNodeRef,
+        href_of_first_base_element_with_href_changed: bool,
+    ),
+}
+
+/// The callbacks through which the presentational hints of elements reach C++: the steps of the C++ classes that have
+/// them, see element_steps.rs, and the list of hints that C++ collects.
+#[repr(C)]
+pub struct PresentationalHintHooks {
+    /// Whether an attribute of the element whose qualified name is the string whose raw word is `name` is a
+    /// presentational hint for it, as its C++ class says. Runs no script.
+    pub is_presentational_hint: unsafe extern "C" fn(element: RawNodeRef, name: usize) -> bool,
+    /// Appends the presentational hints that the C++ class of the element maps its attributes to, to `list`. Runs no
+    /// script.
+    pub apply_presentational_hints: unsafe extern "C" fn(element: RawNodeRef, list: *mut c_void),
+    /// Appends `hints`, whose references to their values pass to C++, to `list`. Runs no script.
+    pub append_presentational_hints:
+        unsafe extern "C" fn(list: *mut c_void, hints: ak::Span<'_, FfiPresentationalHint>),
 }
 
 // What the character_data_replaced hook runs, a bit each in its steps byte.
@@ -415,8 +537,12 @@ fn hooks(_main_thread: &mut MainThread<'_>) -> &'static DomHooks {
 /// No node may exist yet, and the call must be made on the main thread, before any other thread starts.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_register_hooks(hooks: &'static DomHooks) {
+    super::element_steps::verify_class_steps();
     // SAFETY: Guaranteed by the caller.
-    unsafe { *HOOKS.0.get() = Some(hooks) };
+    unsafe {
+        super::node_class::add_cxx_class_steps();
+        *HOOKS.0.get() = Some(hooks);
+    }
 }
 
 /// What the DOM's algorithms do as they insert `node` into `parent`, before step 4.2, after step 4.1 has emptied a
@@ -466,6 +592,168 @@ pub(crate) fn run_post_connection_steps(main_thread: &mut MainThread<'_>, nodes:
 pub(crate) fn schedule_list_item_renumbering(main_thread: &mut MainThread<'_>, nodes: &[NodeRef]) {
     // SAFETY: The callback is called on the main thread with live nodes, which the caller roots.
     unsafe { (hooks(main_thread).schedule_list_item_renumbering)(ak::Span::new(nodes)) }
+}
+
+/// Schedules the renumbering of the list of the list owner of `element`, the nearest ol, ul or menu element among its
+/// ancestors, if it has one.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn schedule_list_item_renumbering_for_list_owner(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).schedule_list_item_renumbering_for_list_owner)(element) }
+}
+
+/// Tells `select`, a select element, that the rows of its list box may show its options differently.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn list_box_options_changed(main_thread: &mut MainThread<'_>, select: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live select element.
+    unsafe { (hooks(main_thread).list_box_options_changed)(select) }
+}
+
+/// Tells the page of the title of `document`, which may have changed, where the document is the active document of a
+/// traversable navigable.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn document_title_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.document_title_changed)(document) }
+}
+
+/// Has the form-associated elements among the descendants of `field_set`, a fieldset element, refresh their disabled
+/// state, which its disabled attribute and its first legend element child decide.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn refresh_disabled_state_of_descendant_form_controls(main_thread: &mut MainThread<'_>, field_set: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live fieldset element.
+    unsafe {
+        (hooks(main_thread)
+            .element_steps
+            .refresh_disabled_state_of_descendant_form_controls)(field_set);
+    }
+}
+
+/// The form owner of `field_set`, a fieldset element, which C++ keeps.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-owner
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn form_owner_of_field_set(main_thread: &mut MainThread<'_>, field_set: NodeRef) -> Option<NodeRef> {
+    // SAFETY: The callback is called on the main thread with a live fieldset element.
+    unsafe { (hooks(main_thread).element_steps.form_owner_of_field_set)(field_set) }.into()
+}
+
+/// Tells the page of the theme color of `document`, which the meta elements named theme-color give.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-theme-color
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn obtain_theme_color(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.obtain_theme_color)(document) }
+}
+
+/// Has `document` take in the color schemes that the meta elements named color-scheme give.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-color-scheme
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn obtain_supported_color_schemes(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).element_steps.obtain_supported_color_schemes)(document) }
+}
+
+/// Steps 4 to 6 of updating the referrer policy of `document` from the content attribute of a meta element named
+/// referrer, whose value is `content`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_referrer_policy_from_meta_content(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    content: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe {
+        (hooks(main_thread).element_steps.set_referrer_policy_from_meta_content)(document, content.raw_identity());
+    }
+}
+
+/// Runs the shared declarative refresh steps with the node document of `meta_element`, `input`, and `meta_element`.
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#shared-declarative-refresh-steps
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn run_shared_declarative_refresh_steps(
+    main_thread: &mut MainThread<'_>,
+    meta_element: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live meta element and a live string.
+    unsafe {
+        (hooks(main_thread).element_steps.run_shared_declarative_refresh_steps)(meta_element, input.raw_identity());
+    }
+}
+
+/// Sets the pragma-set default language of `document` to `candidate`, which changes the language of the elements
+/// that take it.
+/// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn set_pragma_set_default_language(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    candidate: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.set_pragma_set_default_language)(document, candidate.raw_identity()) }
+}
+
+/// Steps 3 to 5 of the Content security policy state of a meta element, whose content attribute's value is `input`,
+/// which enforce the policy it gives on `document`.
+/// https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn enforce_meta_content_security_policy(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    input: &ak::Utf16String,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and a live string.
+    unsafe { (hooks(main_thread).element_steps.enforce_meta_content_security_policy)(document, input.raw_identity()) }
+}
+
+/// Tells `document` which of its base elements are the first base element with an href attribute and the first base
+/// element with a target attribute, in tree order, either of which may have changed, as may the href attribute of the
+/// first with one where `href_of_first_base_element_with_href_changed` says so. Sets the frozen base URL of the first
+/// with an href attribute where the spec says to.
+/// https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn first_base_elements_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    first_base_element_with_href: Option<NodeRef>,
+    first_base_element_with_target: Option<NodeRef>,
+    href_of_first_base_element_with_href_changed: bool,
+) {
+    // SAFETY: The callback is called on the main thread with a live document and live base elements of it.
+    unsafe {
+        (hooks(main_thread).element_steps.first_base_elements_changed)(
+            document,
+            first_base_element_with_href.into(),
+            first_base_element_with_target.into(),
+            href_of_first_base_element_with_href_changed,
+        );
+    }
 }
 
 /// What the DOM's insertions do for `node` after steps 7.2 to 7.6, which have inserted it into the children of `parent`,
@@ -783,6 +1071,16 @@ pub(crate) fn range_boundary_points_set(main_thread: &mut MainThread<'_>, range:
     unsafe { (hooks(main_thread).range_boundary_points_set)(range) }
 }
 
+/// Tells the selection and the highlights of `range` that collapse() has set its start or end, as collapsing it through
+/// the range's methods does.
+///
+/// Allocates. Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn range_collapsed(main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
+    // SAFETY: The callback is called on the main thread with a live range.
+    unsafe { (hooks(main_thread).range_collapsed)(range) }
+}
+
 /// Calls `filter`, a DOM::TraversalFilter, with `node`: the user object operation "acceptNode" of a traverser's
 /// filter, step 6 of filtering. Answers the result, or that it threw, in which case C++ keeps the exception.
 /// https://dom.spec.whatwg.org/#concept-node-filter
@@ -902,11 +1200,10 @@ pub(crate) fn transient_registered_observer_added(
     unsafe { (hooks(main_thread).transient_registered_observer_added)(observer, node) }
 }
 
-/// Steps 1 to 4 and 6 of cloning a single node `node` with `document` and, where `uses_fallback_registry` says so, the
-/// fallback registry of `scope`: makes the copy, and gives it the state of `node` that its interface has but for an
-/// element's attributes, which the caller copies. For a node that is no element, also runs the cloning steps of
-/// cloning a node with `subtree`, step 3 of it. Answers the copy, or none where a step threw, whose exception `scope`
-/// then holds.
+/// Steps 1 to 4 and 6 of cloning a single node `node` with `document` and the fallback registry `fallback_registry`:
+/// makes the copy, and gives it the state of `node` that its interface has but for an element's attributes, which the
+/// caller copies. For a node that is no element, also runs the cloning steps of cloning a node with `subtree`, step 3
+/// of it. Answers the copy, or none where a step threw, whose exception `exception` then holds.
 /// https://dom.spec.whatwg.org/#clone-a-single-node
 /// https://dom.spec.whatwg.org/#concept-node-clone
 ///
@@ -915,30 +1212,24 @@ pub(crate) fn transient_registered_observer_added(
 #[inline]
 pub(crate) fn clone_single_node(
     main_thread: &mut MainThread<'_>,
-    scope: &mut CloneScope,
+    exception: &mut HookException,
     document: NodeRef,
     node: NodeRef,
-    uses_fallback_registry: bool,
+    fallback_registry: FallbackRegistry,
     subtree: bool,
 ) -> Option<NodeRef> {
     let mut copy = NullableNodeRef::from(None);
-    // SAFETY: The callback is called on the main thread with live nodes and the scope of the clone.
+    // SAFETY: The callback is called on the main thread with live nodes, the fallback registry of the clone, and the
+    //         slot of the clone's exception.
     let ok = unsafe {
-        (hooks(main_thread).cloning.clone_single_node)(
-            scope,
-            document,
-            node,
-            uses_fallback_registry,
-            subtree,
-            &mut copy,
-        )
+        (hooks(main_thread).cloning.clone_single_node)(exception, document, node, fallback_registry, subtree, &mut copy)
     };
     ok.then(|| Option::from(copy).expect("a callback that does not throw makes a copy"))
 }
 
 /// The rest of cloning a single node, the element `node`, into `copy` after its attributes: has `copy` take the inline
 /// style declarations of `node`, and runs the cloning steps of cloning a node with `subtree`, step 3 of it. Answers
-/// false where a step threw, whose exception `scope` then holds.
+/// false where a step threw, whose exception `exception` then holds.
 /// https://dom.spec.whatwg.org/#clone-a-single-node
 /// https://dom.spec.whatwg.org/#concept-node-clone
 ///
@@ -947,31 +1238,32 @@ pub(crate) fn clone_single_node(
 #[inline]
 pub(crate) fn run_element_cloning_steps(
     main_thread: &mut MainThread<'_>,
-    scope: &mut CloneScope,
+    exception: &mut HookException,
     node: NodeRef,
     copy: NodeRef,
     subtree: bool,
 ) -> bool {
-    // SAFETY: The callback is called on the main thread with live nodes and the scope of the clone.
-    unsafe { (hooks(main_thread).cloning.run_element_cloning_steps)(scope, node, copy, subtree) }
+    // SAFETY: The callback is called on the main thread with live nodes and the slot of the clone's exception.
+    unsafe { (hooks(main_thread).cloning.run_element_cloning_steps)(exception, node, copy, subtree) }
 }
 
 /// Steps 6.1 to 6.6 of cloning a node, for `node`, a shadow host, and its copy `copy`: where the shadow root of `node`
 /// is clonable, attaches a shadow root to `copy` like it, and answers it. Answers Ok(None) where the shadow root is not
-/// clonable, and Err(()) where a step threw, whose exception `scope` then holds.
+/// clonable, and Err(()) where a step threw, whose exception `exception` then holds.
 /// https://dom.spec.whatwg.org/#concept-node-clone
 ///
 /// Allocates. Runs no script, and changes no tree.
 #[inline]
 pub(crate) fn attach_shadow_root_copy(
     main_thread: &mut MainThread<'_>,
-    scope: &mut CloneScope,
+    exception: &mut HookException,
     node: NodeRef,
     copy: NodeRef,
 ) -> Result<Option<NodeRef>, ()> {
     let mut shadow_root_copy = NullableNodeRef::from(None);
-    // SAFETY: The callback is called on the main thread with live nodes and the scope of the clone.
-    let ok = unsafe { (hooks(main_thread).cloning.attach_shadow_root_copy)(scope, node, copy, &mut shadow_root_copy) };
+    // SAFETY: The callback is called on the main thread with live nodes and the slot of the clone's exception.
+    let ok =
+        unsafe { (hooks(main_thread).cloning.attach_shadow_root_copy)(exception, node, copy, &mut shadow_root_copy) };
     match ok {
         true => Ok(shadow_root_copy.into()),
         false => Err(()),
@@ -1036,12 +1328,12 @@ pub(crate) fn synchronize_style_attribute(main_thread: &mut MainThread<'_>, elem
 /// https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation
 ///
 /// Gets the Trusted Types-compliant attribute value for the attribute named `name` of `element`, given `value`, see
-/// DomHooks::trusted_types_compliant_attribute_value. Answers none where it threw, whose exception `scope` then holds.
-/// The callback can run script.
+/// DomHooks::trusted_types_compliant_attribute_value. Answers none where it threw, whose exception `exception` then
+/// holds. The callback can run script.
 #[inline]
 pub(crate) fn trusted_types_compliant_attribute_value(
     main_thread: &mut MainThread<'_>,
-    scope: &mut TrustedTypesScope,
+    exception: &mut HookException,
     element: NodeRef,
     name: NonNull<QualifiedNameImpl>,
     value: &ak::Utf16String,
@@ -1051,7 +1343,7 @@ pub(crate) fn trusted_types_compliant_attribute_value(
     //         references to.
     let ok = unsafe {
         (hooks(main_thread).trusted_types_compliant_attribute_value)(
-            scope,
+            exception,
             element,
             name,
             value.raw_identity(),
@@ -1085,6 +1377,16 @@ pub(crate) fn selection_range(main_thread: &mut MainThread<'_>, document: NodeRe
     unsafe { (hooks(main_thread).selection_range)(document) }
 }
 
+/// Has the style engine that tracks the tree of `document` request a frame, as the input the DOM algorithms just staged
+/// with it is the first since its last barrier, unless an arrival it awaits requests one.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn style_engine_staged_first_input(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live document.
+    unsafe { (hooks(main_thread).style_engine_staged_first_input)(document) }
+}
+
 /// Whether `element`'s local name is a valid custom element name, or its is value is not null, and the custom element
 /// definition that looking one up given its custom element registry, its namespace, its local name and its is value
 /// finds is non-null and disables shadow, as step 3 of attaching a shadow root asks.
@@ -1105,4 +1407,47 @@ pub(crate) fn custom_element_definition_disables_shadow(main_thread: &mut MainTh
 pub(crate) fn construct_shadow_root(main_thread: &mut MainThread<'_>, shadow_root: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live shadow root, whose payload nothing constructed.
     unsafe { (hooks(main_thread).construct_shadow_root)(shadow_root) }
+}
+
+/// Whether an attribute of `element` whose qualified name is the string whose raw word is `name` is a presentational
+/// hint for it, as its C++ class says.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn is_presentational_hint(main_thread: &mut MainThread<'_>, element: NodeRef, name: usize) -> bool {
+    // SAFETY: The callback is called on the main thread with a live element, and the caller holds the string.
+    unsafe { (hooks(main_thread).presentational_hints.is_presentational_hint)(element, name) }
+}
+
+/// Appends the presentational hints that the C++ class of `element` maps its attributes to, to the C++ list `list`.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn apply_presentational_hints(main_thread: &mut MainThread<'_>, element: NodeRef, list: *mut c_void) {
+    // SAFETY: The callback is called on the main thread with a live element, and the caller passes on the list C++
+    //         gave it.
+    unsafe { (hooks(main_thread).presentational_hints.apply_presentational_hints)(element, list) }
+}
+
+/// Appends `hints` to the C++ list `list`, which takes the references to their values.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn append_presentational_hints(
+    main_thread: &mut MainThread<'_>,
+    list: *mut c_void,
+    hints: &[FfiPresentationalHint],
+) {
+    // SAFETY: The callback is called on the main thread, and the caller passes on the list C++ gave it.
+    unsafe { (hooks(main_thread).presentational_hints.append_presentational_hints)(list, ak::Span::new(hints)) }
+}
+
+/// Which principal box `element` asks for, before its computed style has a say, as its C++ class works it out, as a
+/// CSS::ElementBoxKind.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn box_kind(main_thread: &mut MainThread<'_>, element: NodeRef) -> u8 {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).box_kind)(element) }
 }

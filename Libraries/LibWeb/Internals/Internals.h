@@ -100,6 +100,7 @@ public:
     GC::Ref<WebIDL::Promise> translation_settled();
 
     GC::Ref<WebIDL::Promise> request_writing_suggestion_for_testing(Utf16String const& text, WebIDL::UnsignedLong caret_offset);
+    GC::Ref<WebIDL::Promise> text_replacement_settled();
     Utf16String writing_suggestion();
     GC::Ref<WebIDL::Promise> writing_suggestion_settled();
     GC::Ref<WebIDL::Promise> writing_suggestion_request_sent();
@@ -139,6 +140,8 @@ public:
     Optional<Utf16String> hovered_link();
     Utf16String current_cursor();
     Optional<Utf16String> current_cursor_pixel(i32 x, i32 y);
+    Optional<Utf16String> drag_image_rect();
+    Optional<Utf16String> drag_image_pixel(i32 x, i32 y);
     Utf16String theme_color();
 
     Utf16String selected_text_for_clipboard();
@@ -151,9 +154,10 @@ public:
     void set_long_stack_traces_enabled(bool);
     Optional<Vector<String>> complete_console_input(Utf16String const& input);
 
-    void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive);
+    void find_in_page(Utf16String const& query, bool highlight_all, bool case_sensitive, bool dim_page);
     void find_in_page_next_match();
     void find_in_page_end();
+    bool is_dimmed_for_find_in_page();
 
     WebIDL::ExceptionOr<void> set_clipboard_file(Utf16String const& name, Utf16String const& mime_type, Utf16String const& data);
 
@@ -166,6 +170,7 @@ public:
 
     void spoof_current_url(Utf16String const& url);
     void spoof_current_origin_in_this_process(Utf16String const& url);
+    void spoof_current_url_in_this_process(Utf16String const& url);
     void set_navigator_compatibility_mode(Bindings::InternalsNavigatorCompatibilityMode);
     void load_url(Utf16String const& url);
 
@@ -339,6 +344,7 @@ public:
     void release_held_frame();
     bool rendering_update_holds_tasks_of(DOM::Document&);
     void update_compositor_animations();
+    bool animation_can_skip_per_frame_style_update(DOM::Element&);
     bool run_empty_animation_style_update_for_testing();
     void arm_compositor_animation_timers_for_testing();
     void fire_compositor_animation_wakeup_for_testing(double frame_time_ms);

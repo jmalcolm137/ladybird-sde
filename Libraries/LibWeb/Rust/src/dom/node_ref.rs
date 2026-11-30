@@ -163,7 +163,7 @@ impl NodeRef {
 
     /// The node as a read handle, for as long as `main_thread` is borrowed, which keeps anything from changing the DOM.
     #[inline(always)]
-    pub(super) fn read<'a>(self, main_thread: &'a MainThread<'_>) -> Node<'a> {
+    pub(crate) fn read<'a>(self, main_thread: &'a MainThread<'_>) -> Node<'a> {
         // SAFETY: The node is alive for as long as the reference is held, and the shared borrow of the main thread
         //         token keeps anything from changing the DOM for 'a.
         unsafe { Node::from_cell(&*self.cell.as_ptr(), main_thread) }
@@ -348,6 +348,15 @@ impl NodeRef {
         }
         // SAFETY: Rust makes every doctype as a DocumentTypeObject.
         Some(&unsafe { prefix_of::<DocumentTypeObject, _>(self.pinned_cell()) }.core)
+    }
+
+    /// The start of the cell of the element's NamedNodeMap, or none for an element that has no map, or a node that is
+    /// no element.
+    #[inline(always)]
+    pub(super) fn attribute_map_cell(&self) -> Option<NonNull<NodeCell>> {
+        let compressed = self.element_core()?.attribute_list().attribute_map()?.get();
+        // NB: A map is a cell like a node, which a compressed pointer names alike.
+        Some(decompress(NodePointer::from_compressed(compressed)))
     }
 
     /// The core of the element's NamedNodeMap, read for as long as the reference is borrowed, during which nothing may

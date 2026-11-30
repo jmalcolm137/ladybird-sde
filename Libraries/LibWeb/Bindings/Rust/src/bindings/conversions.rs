@@ -12,7 +12,7 @@ use core::ops::Range;
 use core::ptr::NonNull;
 use std::borrow::Cow;
 
-use ak::{Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
+use ak::{Utf16FlyString, Utf16String, Utf16StringUnits, convert_valid_utf16_to_utf8, utf8_length_from_valid_utf16};
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
     IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, ThrowCompletionOr, Trace, TypedArrayBase,
@@ -243,11 +243,36 @@ pub(crate) fn to_enumeration_value(
     }
 }
 
+/// A value of an enumeration, with AK's one-word representation of it when it is a short string, which is computed when
+/// the program is compiled.
+#[derive(Clone, Copy)]
+pub(crate) struct EnumerationValue {
+    value: &'static str,
+    short_string_raw: Option<usize>,
+}
+
+impl EnumerationValue {
+    pub(crate) const fn new(value: &'static str) -> Self {
+        Self {
+            value,
+            short_string_raw: ak::utf16_short_string_raw(value),
+        }
+    }
+}
+
 /// A value of an enumeration converted to a JS value, https://webidl.spec.whatwg.org/#js-enumeration
-pub(crate) fn enumeration_value_to_js(cx: &CallContext, enumeration_value: &str) -> Value {
+#[inline]
+pub(crate) fn enumeration_value_to_js(cx: &CallContext, enumeration_value: EnumerationValue) -> Value {
+    if let Some(raw) = enumeration_value.short_string_raw {
+        // NB: A short string is its own fly string, so the VM finds the string it made for it before without building
+        //     the string again.
+        // SAFETY: A short string owns no allocation or reference count.
+        let string = unsafe { Utf16FlyString::from_raw_owned(raw) };
+        return Value::from_string(PrimitiveString::create_from_fly_string(cx.vm(), &string));
+    }
     Value::from_string(PrimitiveString::create_from_ascii(
         cx.vm(),
-        enumeration_value.as_bytes(),
+        enumeration_value.value.as_bytes(),
     ))
 }
 
@@ -1292,6 +1317,16 @@ impl ToJs for Gc<FunctionObject> {
 impl ToJs for Utf16String {
     fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
         Ok(Value::from_string(PrimitiveString::create(cx.vm(), self)))
+    }
+}
+
+/// An interned string, converted through the VM's cache of JS strings for interned strings.
+impl ToJs for Utf16FlyString {
+    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+        Ok(Value::from_string(PrimitiveString::create_from_fly_string(
+            cx.vm(),
+            &self,
+        )))
     }
 }
 

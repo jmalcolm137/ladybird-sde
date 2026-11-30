@@ -23,9 +23,11 @@
 #include <LibWeb/Bindings/Sanitizer.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CountersSet.h>
+#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/Invalidation/LanguageInvalidator.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
+#include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/SelectorMatching.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
@@ -68,15 +70,18 @@
 #include <LibWeb/HTML/CustomElements/CustomElementReactionNames.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
+#include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLInsertion.h>
 #include <LibWeb/HTML/HTMLLegendElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
+#include <LibWeb/HTML/HTMLMetaElement.h>
 #include <LibWeb/HTML/HTMLOptGroupElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
 #include <LibWeb/HTML/HTMLScriptElement.h>
@@ -113,6 +118,9 @@
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/XLink/AttributeNames.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/Infra/CharacterTypes.h>
 #include <LibWebCommon/Infra/Strings.h>
 
@@ -124,8 +132,7 @@ static_assert(sizeof(Node) == 96);
 
 // NB: libweb_rust follows the compressed node pointers of the cores with a copy of the heap region base of its own,
 //     which LibGC fills in before any node exists. See Rust/src/dom/node.rs.
-extern "C" FlatPtr rust_dom_heap_region_base;
-static GC::HeapRegionBaseCopyRegistration s_rust_dom_heap_region_base_registration { rust_dom_heap_region_base };
+static GC::HeapRegionBaseCopyRegistration s_rust_dom_heap_region_base_registration { *reinterpret_cast<FlatPtr*>(RustFFI::rust_dom_heap_region_base_copy()) };
 
 static bool final_direct_list_item_does_not_renumber_existing_content(Element const& list_item)
 {
@@ -361,9 +368,9 @@ WebIDL::ExceptionOr<void> Node::set_text_content(Optional<Utf16String> const& ma
     // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs, with the nodes that replacing all
     //     collects rooted by the list. Setting the value of an Attr node can throw.
     RootedNodeList nodes;
-    TrustedTypesScope scope;
-    if (!RustFFI::rust_dom_set_text_content(this, maybe_content.has_value() ? maybe_content->raw_identity() : 0, &nodes.core(), &scope))
-        return scope.exception.release_value();
+    RustFFI::HookException exception {};
+    if (!RustFFI::rust_dom_set_text_content(this, maybe_content.has_value() ? maybe_content->raw_identity() : 0, &nodes.core(), &exception))
+        return take_hook_exception(exception);
     return {};
 }
 
@@ -398,33 +405,12 @@ void Node::bump_character_data_version()
     RustFFI::rust_dom_bump_character_data_version(this);
 }
 
-// https://dom.spec.whatwg.org/#dom-node-normalize
-WebIDL::ExceptionOr<void> Node::normalize()
-{
-    // NB: libweb_rust runs the steps, see Rust/src/dom/character_data.rs. The list holds the descendant exclusive Text
-    //     nodes as the steps remove them.
-    RootedNodeList nodes;
-    RustFFI::rust_dom_normalize(this, &nodes.core());
-    return {};
-}
-
 // https://dom.spec.whatwg.org/#dom-node-nodevalue
 Optional<Utf16String> Node::node_value() const
 {
     // NB: libweb_rust runs the getter steps, see Rust/src/dom/node_interface.rs.
     if (auto raw = RustFFI::rust_dom_node_value(this))
         return Utf16String::adopt_raw(raw);
-    return {};
-}
-
-// https://dom.spec.whatwg.org/#ref-for-dom-node-nodevalue%E2%91%A0
-WebIDL::ExceptionOr<void> Node::set_node_value(Optional<Utf16String> const& maybe_value)
-{
-    // NB: libweb_rust runs the setter steps, see Rust/src/dom/node_interface.rs. Setting the value of an Attr node can
-    //     throw.
-    TrustedTypesScope scope;
-    if (!RustFFI::rust_dom_set_node_value(this, maybe_value.has_value() ? maybe_value->raw_identity() : 0, &scope))
-        return scope.exception.release_value();
     return {};
 }
 
@@ -474,6 +460,28 @@ bool Node::is_browsing_context_connected() const
     return is_connected() && document().browsing_context();
 }
 
+// NB: Rust lays out the slot, and C++ alone makes and destroys the exception in its storage.
+static_assert(sizeof(WebIDL::Exception) <= sizeof(RustFFI::HookException::storage));
+static_assert(alignof(WebIDL::Exception) <= alignof(RustFFI::HookException));
+
+void store_hook_exception(RustFFI::HookException& slot, WebIDL::Exception exception)
+{
+    VERIFY(!slot.holds_exception);
+    new (slot.storage) WebIDL::Exception(move(exception));
+    slot.holds_exception = true;
+}
+
+WebIDL::Exception take_hook_exception(RustFFI::HookException& slot)
+{
+    VERIFY(slot.holds_exception);
+    auto* stored_exception = reinterpret_cast<WebIDL::Exception*>(slot.storage);
+    auto exception = move(*stored_exception);
+    using StoredException = WebIDL::Exception;
+    stored_exception->~StoredException();
+    slot.holds_exception = false;
+    return exception;
+}
+
 // The exception libweb_rust's validity checks (see Rust/src/dom/pre_insert.rs) say to throw.
 WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity)
 {
@@ -493,20 +501,6 @@ WebIDL::ExceptionOr<void> throw_if_not_valid(RustFFI::PreInsertValidity validity
         return WebIDL::SyntaxError::create("Unknown position. Must be one of 'beforebegin', 'afterbegin', 'beforeend' or 'afterend'"_utf16);
     }
     VERIFY_NOT_REACHED();
-}
-
-WebIDL::ExceptionOr<void> Node::insert_nodes_or_strings(RustFFI::NodesOrStringsMethod method, ReadonlySpan<Variant<GC::Ref<Node>, Utf16String>> nodes)
-{
-    // NB: The nodes and strings stay alive and rooted in `nodes`, which the bindings hold, for as long as the call.
-    Vector<RustFFI::NodeOrString, 8> arguments;
-    arguments.ensure_capacity(nodes.size());
-    for (auto const& node_or_string : nodes) {
-        node_or_string.visit(
-            [&](GC::Ref<Node> const& node) { arguments.unchecked_append({ RustFFI::NodeOrStringKind::Node, bit_cast<size_t>(node.ptr()) }); },
-            [&](Utf16String const& string) { arguments.unchecked_append({ RustFFI::NodeOrStringKind::String, string.raw_identity() }); });
-    }
-    RootedNodeList list;
-    return throw_if_not_valid(RustFFI::rust_dom_insert_nodes_or_strings(this, method, arguments.data(), arguments.size(), &list.core()));
 }
 
 // https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity
@@ -741,12 +735,12 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(GC::Ptr<Document> document, 
 
     // NB: libweb_rust runs the rest, see Rust/src/dom/clone.rs. The list holds the nodes whose children it clones,
     //     and their copies.
-    CloneScope scope { .fallback_registry = fallback_registry, .exception = {} };
+    RustFFI::HookException exception {};
     RootedNodeList copies;
     GC::Ptr<Node> copy;
-    TRY(throw_if_not_valid(RustFFI::rust_dom_clone_a_node(this, document.ptr(), subtree, parent.ptr(), &scope, fallback_registry != nullptr, &copies.core(), &copy)));
+    TRY(throw_if_not_valid(RustFFI::rust_dom_clone_a_node(this, document.ptr(), subtree, parent.ptr(), &exception, fallback_registry.ptr(), &copies.core(), &copy)));
     if (!copy)
-        return scope.exception.release_value();
+        return take_hook_exception(exception);
     return GC::Ref { *copy };
 }
 
@@ -997,17 +991,6 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_single_node(Document& document, G
 
     // 7. Return copy.
     return GC::Ref { *copy };
-}
-
-// https://dom.spec.whatwg.org/#dom-node-clonenode
-WebIDL::ExceptionOr<GC::Ref<Node>> Node::clone_node(bool subtree)
-{
-    // 1. If this is a shadow root, then throw a "NotSupportedError" DOMException.
-    if (is<ShadowRoot>(*this))
-        return WebIDL::NotSupportedError::create("Cannot clone shadow root"_utf16);
-
-    // 2. Return the result of cloning a node given this with subtree set to subtree.
-    return clone_node(nullptr, subtree);
 }
 
 void Node::set_document(Badge<Document, NamedNodeMap>, Document& document)
@@ -1383,14 +1366,8 @@ static void derive_inside_blocking_wheel_event_handler_state_after_tree_change(N
 
 void Node::inserted()
 {
-    // NB: The DOM insertion steps visit shadow-including inclusive descendants in tree order,
-    //     so by the time we get here, our parent (or host, for shadow roots) has already had
-    //     its connected flag updated, and we can just inherit from it.
-    if (auto* shadow_root = as_if<ShadowRoot>(*this))
-        set_is_connected(shadow_root->host() && shadow_root->host()->is_connected());
-    else if (parent())
-        set_is_connected(parent()->is_connected());
-
+    // NB: libweb_rust sets the connected flag of a whole subtree before its insertion steps run, see
+    //     Rust/src/dom/insert.rs.
     if (is_connected())
         document().page().keyboard_scroll_dom_tree_changed(*this);
     recompute_editable_subtree_flag();
@@ -1706,9 +1683,9 @@ bool Node::is_uninteresting_whitespace_node() const
 
 IterationDecision Node::serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const
 {
-    // In a document whose layout is known to be stale, no box says if whitespace renders, so it's left out, as the
-    // whitespace of a text node without a box is.
-    auto is_uninteresting_whitespace = child.document().layout_is_known_stale()
+    // In a document whose layout is stale, no box says if whitespace renders, so it's left out, as the whitespace of a
+    // text node without a box is.
+    auto is_uninteresting_whitespace = !child.document().layout_is_up_to_date()
         ? is<Text>(child) && static_cast<Text const&>(child).data().is_ascii_whitespace()
         : child.is_uninteresting_whitespace_node();
     if (is_uninteresting_whitespace)
@@ -1722,9 +1699,11 @@ IterationDecision Node::serialize_child_as_json(JsonArraySerializer<Utf16StringB
 void Node::serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>& object) const
 {
     Layout::ForcedReadScope read { document() };
-    // A document whose layout is known to be stale, as that of a display: none iframe is (no rendering update lays it
-    // out), is serialized without what its boxes say: They aren't the boxes its nodes would get.
-    auto const* box = document().layout_is_known_stale() ? nullptr : this->layout_node(read);
+    // A document whose layout is stale, as that of a display: none iframe is (no rendering update lays it out), is
+    // serialized without what its boxes say: They aren't the boxes its nodes would get.
+    // NB: Whether layout is known to be stale isn't enough here: Writes the host has yet to apply leave it unknown, and
+    //     the read of a layout node applies them, after which it can be known.
+    auto const* box = document().layout_is_up_to_date() ? this->layout_node(read) : nullptr;
     MUST(object.add("name"sv, node_name().view()));
     MUST(object.add("id"sv, unique_id().value()));
     bool serialized_content_document = false;
@@ -1953,24 +1932,6 @@ WebIDL::ExceptionOr<void> Node::replace_with_html(Utf16String const& html, Bindi
     return HTML::filter_and_replace_with_html(*parent, *this, html.utf16_view(), &options, HTML::FragmentParserMode::Safe);
 }
 
-// https://dom.spec.whatwg.org/#dom-node-issamenode
-bool Node::is_same_node(GC::Ptr<Node const> other_node) const
-{
-    // The isSameNode(otherNode) method steps are to return true if otherNode is this; otherwise false.
-    return GC::Ref { *this } == other_node;
-}
-
-// https://dom.spec.whatwg.org/#dom-node-isequalnode
-bool Node::is_equal_node(GC::Ptr<Node const> other_node) const
-{
-    // The isEqualNode(otherNode) method steps are to return true if otherNode is non-null and this equals otherNode; otherwise false.
-    if (!other_node)
-        return false;
-
-    // NB: libweb_rust runs the algorithm, see Rust/src/dom/queries.rs.
-    return RustFFI::rust_dom_is_equal_node(this, other_node.ptr());
-}
-
 Vector<Utf16FlyString> Node::get_in_scope_prefixes() const
 {
     // https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-fragments
@@ -2065,13 +2026,6 @@ Optional<Utf16String> Node::locate_a_namespace(Optional<Utf16View> prefix) const
 }
 
 // https://dom.spec.whatwg.org/#dom-node-lookupnamespaceuri
-Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16String> const& prefix) const
-{
-    if (prefix.has_value())
-        return lookup_namespace_uri(prefix->utf16_view());
-    return lookup_namespace_uri(Optional<Utf16View> {});
-}
-
 Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16View> prefix) const
 {
     // 1. If prefix is the empty string, then set it to null.
@@ -2082,33 +2036,7 @@ Optional<Utf16String> Node::lookup_namespace_uri(Optional<Utf16View> prefix) con
     return locate_a_namespace(prefix);
 }
 
-// https://dom.spec.whatwg.org/#dom-node-lookupprefix
-Optional<Utf16String> Node::lookup_prefix(Optional<Utf16String> const& namespace_) const
-{
-    if (namespace_.has_value())
-        return lookup_prefix(namespace_->utf16_view());
-    return lookup_prefix(Optional<Utf16View> {});
-}
-
-Optional<Utf16String> Node::lookup_prefix(Optional<Utf16View> namespace_) const
-{
-    // 1. If namespace is null or the empty string, then return null.
-    if (!namespace_.has_value() || namespace_->is_empty())
-        return {};
-
-    // NB: libweb_rust runs step 2, see Rust/src/dom/queries.rs.
-    auto namespace_string = Utf16String::from_utf16(*namespace_);
-    return located_namespace(RustFFI::rust_dom_lookup_prefix(this, namespace_string.raw_identity()));
-}
-
 // https://dom.spec.whatwg.org/#dom-node-isdefaultnamespace
-bool Node::is_default_namespace(Optional<Utf16String> const& namespace_) const
-{
-    if (namespace_.has_value())
-        return is_default_namespace(namespace_->utf16_view());
-    return is_default_namespace(Optional<Utf16View> {});
-}
-
 bool Node::is_default_namespace(Optional<Utf16View> namespace_) const
 {
     // 1. If namespace is the empty string, then set it to null.
@@ -2145,11 +2073,6 @@ GC::Ref<Node> Node::get_root_node(RootNodeComposed composed)
 {
     // NB: libweb_rust runs the method steps, see Rust/src/dom/node_interface.rs.
     return const_cast<Node&>(*RustFFI::rust_dom_get_root_node(this, composed == RootNodeComposed::Yes));
-}
-
-GC::Ref<Node> Node::get_root_node(Bindings::GetRootNodeOptions const& options)
-{
-    return get_root_node(options.composed ? RootNodeComposed::Yes : RootNodeComposed::No);
 }
 
 Utf16String Node::debug_description() const
@@ -3078,6 +3001,16 @@ public:
         }
     }
 
+    static void schedule_list_item_renumbering_for_list_owner(Node* element)
+    {
+        as<Element>(*element).schedule_list_item_renumber_for_list_owner();
+    }
+
+    static void list_box_options_changed(Node* select)
+    {
+        as<HTML::HTMLSelectElement>(*select).list_box_options_did_change();
+    }
+
     // NB: The parser's insertions leave the list numbering alone, see RustFFI::InsertionKind::Parser.
     static void schedule_list_item_renumbering(ReadonlySpan<GC::Ref<Node>> nodes)
     {
@@ -3232,11 +3165,11 @@ public:
     }
 
     // https://dom.spec.whatwg.org/#clone-a-single-node
-    static bool clone_single_node(CloneScope* scope, Node* document, Node* node, bool uses_fallback_registry, bool subtree, GC::Ptr<Node>* copy)
+    static bool clone_single_node(RustFFI::HookException* exception, Node* document, Node* node, HTML::CustomElementRegistry* fallback_registry, bool subtree, GC::Ptr<Node>* copy)
     {
-        auto result = node->clone_single_node(as<Document>(*document), uses_fallback_registry ? scope->fallback_registry : nullptr);
+        auto result = node->clone_single_node(as<Document>(*document), fallback_registry);
         if (result.is_error()) {
-            scope->exception = result.release_error();
+            store_hook_exception(*exception, result.release_error());
             return false;
         }
         *copy = result.value();
@@ -3247,13 +3180,13 @@ public:
         // 3. Run any cloning steps defined for node in other applicable specifications and pass node, copy, and subtree
         //    as parameters.
         if (auto cloned = node->cloned(**copy, subtree); cloned.is_error()) {
-            scope->exception = cloned.release_error();
+            store_hook_exception(*exception, cloned.release_error());
             return false;
         }
         return true;
     }
 
-    static bool run_element_cloning_steps(CloneScope* scope, Node* node, Node* copy, bool subtree)
+    static bool run_element_cloning_steps(RustFFI::HookException* exception, Node* node, Node* copy, bool subtree)
     {
         // https://dom.spec.whatwg.org/#clone-a-single-node
         // INTEROP: The copy takes the inline style declarations of node instead of having Content Security Policy
@@ -3264,14 +3197,14 @@ public:
         // 3. Run any cloning steps defined for node in other applicable specifications and pass node, copy, and subtree
         //    as parameters.
         if (auto cloned = node->cloned(*copy, subtree); cloned.is_error()) {
-            scope->exception = cloned.release_error();
+            store_hook_exception(*exception, cloned.release_error());
             return false;
         }
         return true;
     }
 
     // https://dom.spec.whatwg.org/#concept-node-clone
-    static bool attach_shadow_root_copy(CloneScope* scope, Node* node, Node* copy, GC::Ptr<Node>* shadow_root_copy)
+    static bool attach_shadow_root_copy(RustFFI::HookException* exception, Node* node, Node* copy, GC::Ptr<Node>* shadow_root_copy)
     {
         // 6. If node is an element, node is a shadow host, and node’s shadow root’s clonable is true:
         auto& node_element = static_cast<Element&>(*node);
@@ -3294,7 +3227,7 @@ public:
         // 4. Attach a shadow root with copy, node’s shadow root’s mode, true, node’s shadow root’s serializable,
         //    node’s shadow root’s delegates focus, node’s shadow root’s slot assignment, and shadowRootRegistry.
         if (auto attached = copy_element.attach_a_shadow_root(node_element.shadow_root()->mode(), true, node_element.shadow_root()->serializable(), node_element.shadow_root()->delegates_focus(), node_element.shadow_root()->slot_assignment(), shadow_root_registry); attached.is_error()) {
-            scope->exception = attached.release_error();
+            store_hook_exception(*exception, attached.release_error());
             return false;
         }
 
@@ -3401,6 +3334,11 @@ public:
         // 2. If definition is non-null and definition’s disable shadow is true, then throw a "NotSupportedError"
         //    DOMException.
         return definition && definition->disable_shadow();
+    }
+
+    static void style_engine_staged_first_input(Node* document)
+    {
+        static_cast<Document&>(*document).style_computer().style_engine().note_staged_first_input();
     }
 
     static void construct_shadow_root(Node* shadow_root)
@@ -3513,6 +3451,144 @@ public:
         // 8. Queue a mutation observer microtask.
         queue_mutation_observer_microtask(surrounding_agent);
     }
+
+    static bool is_presentational_hint(Node* element, size_t name)
+    {
+        return as<Element>(*element).is_presentational_hint(Utf16FlyString::from_raw(name));
+    }
+
+    static void apply_presentational_hints(Node* element, void* list)
+    {
+        Vector<CSS::StyleProperty> properties;
+        as<Element>(*element).apply_presentational_hints(properties);
+        auto& hints = *static_cast<Vector<CSS::PresentationalHint>*>(list);
+        hints.ensure_capacity(hints.size() + properties.size());
+        for (auto const& property : properties)
+            hints.unchecked_append({ property.property_id, CSS::RustStyleValueHandle::retained(property.value->rust_style_value_data()) });
+    }
+
+    static u8 box_kind(Node* element)
+    {
+        return to_underlying(as<Element>(*element).box_kind());
+    }
+
+    static void document_title_changed(Node* document_node)
+    {
+        auto& document = as<Document>(*document_node);
+        auto navigable = document.navigable();
+        if (navigable && navigable->is_traversable())
+            navigable->page().client().page_did_change_title(document.title());
+    }
+
+    static void obtain_theme_color(Node* document_node)
+    {
+        auto& document = as<Document>(*document_node);
+        Layout::ForcedReadScope read { document };
+        document.obtain_theme_color(read);
+    }
+
+    static void obtain_supported_color_schemes(Node* document)
+    {
+        as<Document>(*document).obtain_supported_color_schemes();
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#meta-referrer
+    static void set_referrer_policy_from_meta_content(Node* document, size_t raw_content)
+    {
+        auto content = Utf16String::from_raw(raw_content);
+
+        // 4. Let value be the value of element's content attribute, converted to ASCII lowercase.
+        auto value = content.utf16_view();
+
+        // 5. If value is one of the values given in the first column of the following table, then set value to the value given in the second column:
+        ReferrerPolicy::ReferrerPolicy policy;
+        if (value.equals_ignoring_ascii_case(u"never"sv))
+            policy = ReferrerPolicy::ReferrerPolicy::NoReferrer;
+        else if (value.equals_ignoring_ascii_case(u"default"sv))
+            policy = ReferrerPolicy::DEFAULT_REFERRER_POLICY;
+        else if (value.equals_ignoring_ascii_case(u"always"sv))
+            policy = ReferrerPolicy::ReferrerPolicy::UnsafeURL;
+        else if (value.equals_ignoring_ascii_case(u"origin-when-crossorigin"sv))
+            policy = ReferrerPolicy::ReferrerPolicy::OriginWhenCrossOrigin;
+        // 6. If value is a referrer policy, then...
+        else if (auto parsed_policy = ReferrerPolicy::from_string(value); parsed_policy.has_value())
+            policy = *parsed_policy;
+        else
+            return;
+
+        // 6. ...set element's node document's policy container's referrer policy to policy.
+        as<Document>(*document).policy_container()->referrer_policy = policy;
+    }
+
+    static void run_shared_declarative_refresh_steps(Node* meta_element, size_t raw_input)
+    {
+        auto input = Utf16String::from_raw(raw_input);
+        auto& element = as<HTML::HTMLMetaElement>(*meta_element);
+        element.document().shared_declarative_refresh_steps(input, &element);
+    }
+
+    static void set_pragma_set_default_language(Node* document_node, size_t raw_candidate)
+    {
+        auto& document = as<Document>(*document_node);
+        // 9. Set the pragma-set default language to candidate.
+        document.set_pragma_set_default_language(Utf16String::from_raw(raw_candidate));
+        CSS::Invalidation::invalidate_style_after_language_change(*document.document_element());
+    }
+
+    // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
+    static void enforce_meta_content_security_policy(Node* document_node, size_t raw_input)
+    {
+        auto& document = as<Document>(*document_node);
+        auto input = Utf16String::from_raw(raw_input);
+
+        // 3. Let policy be the result of executing Content Security Policy's parse a serialized Content Security
+        //    Policy algorithm on the meta element's content attribute's value, with a source of "meta", and a
+        //    disposition of "enforce".
+        auto policy = ContentSecurityPolicy::Policy::parse_a_serialized_csp(input, ContentSecurityPolicy::Policy::Source::Meta, ContentSecurityPolicy::Policy::Disposition::Enforce);
+
+        // 4. Remove all occurrences of the report-uri, frame-ancestors, and sandbox directives from policy.
+        policy->remove_directive(ContentSecurityPolicy::Directives::Names::ReportUri);
+        policy->remove_directive(ContentSecurityPolicy::Directives::Names::FrameAncestors);
+        policy->remove_directive(ContentSecurityPolicy::Directives::Names::Sandbox);
+
+        // FIXME: File spec issue stating the policy's self origin isn't set here.
+        policy->set_self_origin(document.origin());
+
+        // 5. Enforce the policy policy.
+        // NB: This goes in the document's own policy container, which for a document with a browsing context is
+        //     its settings object's too. A document without one, e.g. from DOMParser, shares its relevant settings
+        //     object with the document that created it, which a policy in its markup must never reach.
+        document.policy_container()->csp_list.enforce_policy(policy);
+
+        // NB: A process hosting a child navigable reads its container's node document's CSP list from the
+        //     container's state: Its frame-src governs where the child navigable can be navigated to, and a
+        //     document created in the child navigable inherits its insecure requests policy.
+        document.report_container_state_of_child_navigables();
+    }
+
+    static void first_base_elements_changed(Node* document, Node* first_base_element_with_href, Node* first_base_element_with_target, bool href_of_first_base_element_with_href_changed)
+    {
+        auto base_element = [](Node* node) -> HTML::HTMLBaseElement* { return node ? &as<HTML::HTMLBaseElement>(*node) : nullptr; };
+        as<Document>(*document).first_base_elements_changed(base_element(first_base_element_with_href), base_element(first_base_element_with_target), href_of_first_base_element_with_href_changed);
+    }
+
+    static void refresh_disabled_state_of_descendant_form_controls(Node* field_set)
+    {
+        as<HTML::HTMLFieldSetElement>(*field_set).refresh_disabled_state_of_descendant_form_controls();
+    }
+
+    static Node* form_owner_of_field_set(Node* field_set)
+    {
+        return as<HTML::HTMLFieldSetElement>(*field_set).form();
+    }
+
+    static void append_presentational_hints(void* list, ReadonlySpan<RustFFI::FfiPresentationalHint> hints)
+    {
+        auto& list_hints = *static_cast<Vector<CSS::PresentationalHint>*>(list);
+        list_hints.ensure_capacity(list_hints.size() + hints.size());
+        for (auto const& hint : hints)
+            list_hints.unchecked_append({ static_cast<CSS::PropertyID>(hint.property_id), CSS::RustStyleValueHandle { static_cast<CSS::StyleValueFFI::StyleValueData const*>(hint.value) } });
+    }
 };
 
 template<RustFFI::InsertionKind kind>
@@ -3528,6 +3604,8 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .inserted_into_connected_children = RustDOMHooks::inserted_into_connected_children,
     .run_post_connection_steps = RustDOMHooks::run_post_connection_steps,
     .schedule_list_item_renumbering = RustDOMHooks::schedule_list_item_renumbering,
+    .schedule_list_item_renumbering_for_list_owner = RustDOMHooks::schedule_list_item_renumbering_for_list_owner,
+    .list_box_options_changed = RustDOMHooks::list_box_options_changed,
     .begin_removing_all_children = RustDOMHooks::begin_removing_all_children,
     .end_removing_all_children = RustDOMHooks::end_removing_all_children,
     .prepare_removal = RustDOMHooks::prepare_removal,
@@ -3553,6 +3631,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     },
     .live_range_boundary_points_set = RustDOMHooks::live_range_boundary_points_set,
     .range_boundary_points_set = RustRangeHooks::range_boundary_points_set,
+    .range_collapsed = RustRangeHooks::range_collapsed,
     .call_node_filter = RustDOMHooks::call_node_filter,
     .collection_filter_matches = RustDOMHooks::collection_filter_matches,
     .ensure_rare_data = RustDOMHooks::ensure_rare_data,
@@ -3564,8 +3643,28 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
     .character_data_replaced = RustCharacterDataHooks::character_data_replaced,
     .selection_range = RustCharacterDataHooks::selection_range,
+    .style_engine_staged_first_input = RustDOMHooks::style_engine_staged_first_input,
     .custom_element_definition_disables_shadow = RustDOMHooks::custom_element_definition_disables_shadow,
     .construct_shadow_root = RustDOMHooks::construct_shadow_root,
+    .drop_hook_exception = [](RustFFI::HookException* exception) { (void)take_hook_exception(*exception); },
+    .presentational_hints = {
+        .is_presentational_hint = RustDOMHooks::is_presentational_hint,
+        .apply_presentational_hints = RustDOMHooks::apply_presentational_hints,
+        .append_presentational_hints = RustDOMHooks::append_presentational_hints,
+    },
+    .box_kind = RustDOMHooks::box_kind,
+    .element_steps = {
+        .document_title_changed = RustDOMHooks::document_title_changed,
+        .refresh_disabled_state_of_descendant_form_controls = RustDOMHooks::refresh_disabled_state_of_descendant_form_controls,
+        .form_owner_of_field_set = RustDOMHooks::form_owner_of_field_set,
+        .obtain_theme_color = RustDOMHooks::obtain_theme_color,
+        .obtain_supported_color_schemes = RustDOMHooks::obtain_supported_color_schemes,
+        .set_referrer_policy_from_meta_content = RustDOMHooks::set_referrer_policy_from_meta_content,
+        .run_shared_declarative_refresh_steps = RustDOMHooks::run_shared_declarative_refresh_steps,
+        .set_pragma_set_default_language = RustDOMHooks::set_pragma_set_default_language,
+        .enforce_meta_content_security_policy = RustDOMHooks::enforce_meta_content_security_policy,
+        .first_base_elements_changed = RustDOMHooks::first_base_elements_changed,
+    },
 };
 
 static struct RustDOMHooksRegistration {

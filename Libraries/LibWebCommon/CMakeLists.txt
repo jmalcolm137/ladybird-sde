@@ -1,6 +1,12 @@
 set(SOURCES
     Clipboard/SystemClipboard.cpp
+    ContentSecurityPolicy/Directives/Directive.cpp
+    ContentSecurityPolicy/Directives/KeywordSources.cpp
+    ContentSecurityPolicy/Directives/Names.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
+    ContentSecurityPolicy/Directives/SourceExpression.cpp
+    ContentSecurityPolicy/Policy.cpp
+    ContentSecurityPolicy/PolicyList.cpp
     ContentSecurityPolicy/SerializedPolicy.cpp
     CSS/PreferredColorScheme.cpp
     CSS/StyleSheetIdentifier.cpp
@@ -15,6 +21,7 @@ set(SOURCES
     Gamepad/GamepadSharedState.cpp
     Gamepad/GamepadSnapshot.cpp
     Gamepad/GamepadStateBuffer.cpp
+    HighResolutionTime/Clocks.cpp
     HTML/AutoplayPolicy.cpp
     NotificationsAPI/NotificationData.cpp
     HTML/BroadcastChannelMessage.cpp
@@ -28,6 +35,7 @@ set(SOURCES
     HTML/NavigationParamsDescriptor.cpp
     HTML/NavigationPopulationRequest.cpp
     HTML/NavigationSourceSnapshot.cpp
+    HTML/PolicyContainers.cpp
     HTML/PostedMessageDescriptor.cpp
     HTML/POSTResource.cpp
     HTML/PreparedNavigationDescriptor.cpp
@@ -44,6 +52,7 @@ set(SOURCES
     HTML/SerializedPolicyContainer.cpp
     HTML/SessionHistoryEntryDescriptor.cpp
     HTML/SessionHistoryEntryIdentity.cpp
+    HTML/URLRewriting.cpp
     HTML/WebViewHints.cpp
     HTML/WorkerAgentTypes.cpp
     Infra/Strings.cpp
@@ -61,6 +70,7 @@ set(SOURCES
     Page/InputTrace.cpp
     Page/MediaContextMenu.cpp
     Page/SpellingError.cpp
+    Page/TextReplacement.cpp
     Page/Translation.cpp
     Page/WritingSuggestion.cpp
     Permissions/Permissions.cpp
@@ -173,7 +183,7 @@ endif()
 ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT)
 # NB: The enumerations of LibWeb's IDL modules are generated into LibWebCommon along with LibWeb's bindings.
 add_dependencies(LibWebCommon generate_bindings)
-target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibGfx LibHTTP LibIPC LibRequests LibURL)
+target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibGfx LibHTTP LibIPC LibRequests LibTextCodec LibURL)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEATURES allocator FFI_HEADER RustFFI.h)
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)

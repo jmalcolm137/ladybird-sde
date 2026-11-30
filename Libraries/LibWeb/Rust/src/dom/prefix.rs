@@ -24,7 +24,7 @@
 //! |---|---|---|---|
 //! | WrappablePrefix | vtable | GC::Cell's vtable pointer | Rust defining the object, with C++ as a payload |
 //! | WrappablePrefix | cell_header | GC::Cell's identity hash state, State and CellKind | the GC API crate |
-//! | WrappablePrefix | preservation_flags | GC::Cell's embedder flags, which Bindings::GCAllocatedWrappable keeps its wrapper preservation flags in | wrapper preservation in Rust |
+//! | WrappablePrefix | preservation_flags | GC::Cell's embedder flags, which Bindings::GCAllocatedWrappable keeps its wrapper preservation flags in, and DOM::EventTarget whether it is an event target that is no node | wrapper preservation in Rust |
 //! | WrappablePrefix | main_world_wrapper | Bindings::Wrappable::m_main_world_wrapper, a GC::Weak<JS::HostObject> | the GC API crate's weak references |
 //! | TextPrefix | slottable_mixin_vtable | the vtable pointer of DOM::Text's SlottableMixin base | SlottableMixin without virtual functions |
 //! | ElementPrefix | slottable_mixin_vtable | the vtable pointer of DOM::Element's SlottableMixin base | SlottableMixin without virtual functions |
@@ -36,7 +36,7 @@
 //! | ElementPrefix | animation_style_generation | DOM::Element::m_animation_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | animation_subtree_style_generation | DOM::Element::m_animation_subtree_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | published_presentational_hint_properties | DOM::Element::m_published_presentational_hint_properties, a Vector<CSS::StyleProperty> | presentational hints in Rust |
-//! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_initial_style_features_pending to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
+//! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_is_being_activated to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
 //! | ElementPrefix | inline_style | DOM::Element::m_inline_style, a GC::Member<CSS::CSSStyleProperties> | the GC API crate |
 //! | ElementPrefix | lang_value | DOM::Element::m_lang_value, an Optional<Utf16String> | the lang value in the core |
 //! | HTMLElementPrefix | global_event_handlers_vtable | the vtable pointer of HTML::HTMLElement's HTML::GlobalEventHandlers base | GlobalEventHandlers without virtual functions |
@@ -57,8 +57,10 @@
 
 use core::cell::Cell;
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::mem::offset_of;
+use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libgc_api::cell::{CELL_KIND_OTHER, CELL_STATE_LIVE};
@@ -68,6 +70,7 @@ use super::attr::AttrCore;
 use super::element_core::ElementCore;
 use super::event_target::EventTargetCore;
 use super::event_target::EventTargetDataField;
+use super::event_target::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE;
 use super::mutation_observers::RareDataField;
 use super::node_class::NodeClassId;
 use super::node_core::CharacterDataCore;
@@ -126,6 +129,17 @@ impl<T: Copy + PartialEq, const N: usize> OpaqueCxx<T, N> {
         //         leaves in it.
         unsafe { (*self.0.get()).assume_init_read() == units }
     }
+
+    /// What the slot holds, as C++ left it.
+    ///
+    /// # Safety
+    ///
+    /// As for holds().
+    #[inline(always)]
+    pub(super) unsafe fn read(&self) -> [T; N] {
+        // SAFETY: As in holds().
+        unsafe { (*self.0.get()).assume_init_read() }
+    }
 }
 
 #[cfg(test)]
@@ -150,9 +164,41 @@ pub struct WrappablePrefix {
 }
 
 impl WrappablePrefix {
+    /// The offset of Bindings::Wrappable::m_main_world_wrapper in a wrappable.
+    pub(super) const MAIN_WORLD_WRAPPER_OFFSET: usize = offset_of!(WrappablePrefix, main_world_wrapper);
+
     #[inline(always)]
     pub fn class_id(&self) -> NodeClassId {
         self.class_id
+    }
+
+    /// Whether the wrappable is an event target that is no node, which DOM::EventTarget says in the embedder flags of
+    /// its cell as it constructs the target. A node says that it is one with its class id.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be one of a live wrappable that C++ constructed, or whose prefix Rust made.
+    #[inline(always)]
+    pub(crate) unsafe fn is_event_target_that_is_no_node(&self) -> bool {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { self.preservation_flags.read()[0] & WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE != 0 }
+    }
+
+    /// The start of the wrapper that Bindings::Wrappable::m_main_world_wrapper, a GC::Weak<JS::HostObject>, holds, or
+    /// none while it holds none.
+    ///
+    /// # Safety
+    ///
+    /// The prefix must be one of a live wrappable that C++ constructed, or whose prefix Rust made.
+    #[inline(always)]
+    pub(crate) unsafe fn main_world_wrapper(&self) -> Option<NonNull<c_void>> {
+        // SAFETY: Guaranteed by the caller: the member is a GC::Weak, which holds the address of a live GC::WeakImpl,
+        //         the shared null impl while it holds no wrapper.
+        unsafe {
+            let weak_impl = (*self.main_world_wrapper.0.get()).assume_init_read()[0];
+            let weak_impl = core::ptr::with_exposed_provenance_mut(weak_impl as usize);
+            libgc_api::WeakImpl::cell_of_raw(NonNull::new_unchecked(weak_impl))
+        }
     }
 }
 
@@ -727,7 +773,7 @@ const _: () = assert!(size_of::<AttrPrefix>() == 120 && offset_of!(AttrPrefix, c
 const _: () = assert!(size_of::<DocumentFragmentPrefix>() == 120 && offset_of!(DocumentFragmentPrefix, core) == 112);
 const _: () = assert!(size_of::<ShadowRootPrefix>() == 168 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 216
+    size_of::<DocumentPrefix>() == 224
         && offset_of!(DocumentPrefix, global_event_handlers_vtable) == 112
         && offset_of!(DocumentPrefix, core) == 120
 );

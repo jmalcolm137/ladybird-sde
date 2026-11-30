@@ -11,6 +11,13 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/EngineCommand.h>
+#include <LibFetch/Fetch/Engine/EngineCommandSink.h>
+#include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
+#include <LibFetch/Fetch/Engine/InlineFetchExecutor.h>
+#include <LibFetch/Fetch/Fetching/FetchEngine.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Function.h>
 #include <LibGC/Root.h>
 #include <LibIPC/File.h>
@@ -18,17 +25,10 @@
 #include <LibRequests/RequestClient.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Fetch/Engine/EngineCommand.h>
-#include <LibWeb/Fetch/Engine/EngineCommandSink.h>
-#include <LibWeb/Fetch/Engine/FetchEngineRecord.h>
-#include <LibWeb/Fetch/Engine/InlineFetchExecutor.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -288,6 +288,7 @@ struct FetchHarness {
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), move(engine));
     }
@@ -301,6 +302,7 @@ struct FetchHarness {
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         auto recording_engine = make<CommandRecordingEngine>(commands, NonnullRefPtr { *agent.fetch_executor }, records_gone, handed_over);
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), move(recording_engine));
@@ -327,6 +329,7 @@ struct FetchHarness {
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         agent.fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<StartRecordingEngine>(started, move(destination)));
         return started;

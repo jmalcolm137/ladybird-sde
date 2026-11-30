@@ -32,6 +32,7 @@
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
+#include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/Editing/WritingSuggestionController.h>
 #include <LibWeb/HTML/CloseWatcherManager.h>
 #include <LibWeb/HTML/DragDataStore.h>
@@ -505,6 +506,10 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
     }
     auto pressed_on_chrome = chrome_widget || target->is_scrollbar || scrollbar_is_in_this_document;
 
+    auto press_goes_to_nested_navigable = !next_pointer_event_is_captured() && local_nested_navigable_at(*target_layout_node, node);
+    if (!pressed_on_chrome && !scrollbar_dragged_by_compositor.has_value() && !press_goes_to_nested_navigable)
+        m_navigable->page().stop_dimming_for_find_in_page();
+
     if (button == UIEvents::MouseButton::Primary) {
         clear_mousedown_tracking();
         m_navigable->page().set_mouse_event_tracking_navigable({}, *m_navigable);
@@ -617,7 +622,7 @@ EventResult EventHandler::handle_mousedown(CSSPixelPoint visual_viewport_positio
         return EventResult::Cancelled;
 
     if (!is_context_menu_trigger)
-        m_mousedown_target_is_drag_candidate = button == UIEvents::MouseButton::Primary;
+        m_mousedown_target_is_drag_candidate = button == UIEvents::MouseButton::Primary && !((modifiers & UIEvents::KeyModifier::Mod_Alt) && node->enclosing_link_element());
 
     // NB: Dispatching an event may have disturbed the world.
     if (m_navigable->active_document() != document)
@@ -2408,6 +2413,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             FIRE(fire_text_input_event(m_navigable, "\n"_utf16));
             if (target->handle_return_key(input_type) != EventResult::Handled)
                 target->handle_insert(input_type, Utf16String::from_code_point(code_point));
+            Editing::replace_word_after_typing(*document, *target, '\n');
 
             return EventResult::Handled;
         }
@@ -2417,6 +2423,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
             FIRE(input_event(UIEvents::EventNames::beforeinput, UIEvents::InputTypes::insertText, m_navigable, code_point));
             FIRE(fire_text_input_event(m_navigable, Utf16String::from_code_point(code_point)));
             target->handle_insert(UIEvents::InputTypes::insertText, Utf16String::from_code_point(code_point));
+            Editing::replace_word_after_typing(*document, *target, code_point);
             return EventResult::Handled;
         }
     } else if (auto selection = document->get_selection(); selection && !selection->is_collapsed()) {
@@ -2627,11 +2634,13 @@ EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPi
     if (!target_layout_node)
         return EventResult::Dropped;
 
-    auto dispath_result = dispatch_event_to_nested_navigable(*this, *target_layout_node, node, visual_viewport_position, nullptr, [&](EventHandler& event_handler, CSSPixelPoint position) {
-        return event_handler.handle_drag_and_drop_event(type, position, screen_position, button, buttons, modifiers, move(files), move(text), move(urls));
-    });
-    if (dispath_result.has_value())
-        return *dispath_result;
+    if (!m_drag_and_drop_event_handler->has_ongoing_drag_and_drop_operation()) {
+        auto dispath_result = dispatch_event_to_nested_navigable(*this, *target_layout_node, node, visual_viewport_position, nullptr, [&](EventHandler& event_handler, CSSPixelPoint position) {
+            return event_handler.handle_drag_and_drop_event(type, position, screen_position, button, buttons, modifiers, move(files), move(text), move(urls));
+        });
+        if (dispath_result.has_value())
+            return *dispath_result;
+    }
 
     auto page_offset = compute_mouse_event_page_offset(viewport_position);
     auto offset = Painting::mouse_event_offset(*target_layout_node, viewport_position);
@@ -2643,7 +2652,8 @@ EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPi
     };
     switch (type) {
     case DragEvent::Type::DragStart: {
-        auto result = m_drag_and_drop_event_handler->handle_drag_start(HTML::relevant_global_object(document), m_mousedown_target.ptr(), screen_position, page_offset, viewport_position, offset, button, buttons, modifiers, move(files), move(text), move(urls));
+        auto drag_origin = m_mousedown_visual_viewport_position.has_value() ? document.visual_viewport()->map_to_layout_viewport(*m_mousedown_visual_viewport_position) : viewport_position;
+        auto result = m_drag_and_drop_event_handler->handle_drag_start(HTML::relevant_global_object(document), m_mousedown_target.ptr(), screen_position, page_offset, viewport_position, offset, drag_origin, button, buttons, modifiers, move(files), move(text), move(urls));
         if (result == EventResult::Handled && m_drag_and_drop_event_handler->has_ongoing_drag_and_drop_operation())
             m_navigable->page().client().page_did_start_drag(m_drag_and_drop_event_handler->drag_data());
         return result;
@@ -3243,8 +3253,8 @@ static GC::Ptr<DOM::Element> keyboard_activation_target(DOM::Node& target, UIEve
         }
     }
 
-    if (auto* summary = as_if<HTML::HTMLSummaryElement>(*element))
-        return summary->is_summary_for_its_parent_details() ? element : nullptr;
+    if (is<HTML::HTMLSummaryElement>(*element))
+        return DOM::RustFFI::rust_html_summary_is_summary_for_its_parent_details(element) ? element : nullptr;
 
     if (key == UIEvents::Key_Return && element->created_hyperlink())
         return element;
@@ -3682,6 +3692,16 @@ static bool is_inside_button(GC::Ptr<DOM::Node const> node)
     return false;
 }
 
+static bool is_inside_non_editable_draggable_element(GC::Ptr<DOM::Node> node)
+{
+    if (!node || node->is_editable_or_editing_host() || is<HTML::HTMLTextAreaElement>(*node))
+        return false;
+    if (auto const* input_element = as_if<HTML::HTMLInputElement>(*node); input_element && input_element->has_selectable_text())
+        return false;
+    auto draggable_element = DragAndDropEventHandler::first_draggable_inclusive_ancestor(*node);
+    return draggable_element && !draggable_element->is_editable_or_editing_host();
+}
+
 void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count)
 {
     // NB: A press that ends a middle button scroll has no default actions, whichever document gets it.
@@ -3742,7 +3762,10 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
 
     // NB: Pressing a button activates it, so a drag that starts on one does not select its label or the page around
     //     it.
-    if (auto hit = document.hit_test(read, visual_viewport_position); hit.has_value() && is_inside_button(hit->dom_node()))
+    auto hit = document.hit_test(read, visual_viewport_position);
+    if (hit.has_value() && is_inside_button(hit->dom_node()))
+        return;
+    if (hit.has_value() && !(modifiers & UIEvents::KeyModifier::Mod_Alt) && is_inside_non_editable_draggable_element(hit->dom_node()))
         return;
 
     // https://drafts.csswg.org/css-ui/#valdef-user-select-none
@@ -3752,10 +3775,12 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
     if (user_select == CSS::UserSelect::None)
         return;
 
-    if (click_count == 1 && !(modifiers & UIEvents::KeyModifier::Mod_Shift) && selection_contains_position(document, *caret_position)) {
+#if defined(AK_OS_MACOS)
+    if (m_mousedown_target_is_drag_candidate && click_count == 1 && !(modifiers & UIEvents::KeyModifier::Mod_Shift) && selection_contains_position(document, *caret_position)) {
         m_mousedown_preserved_selection = true;
         return;
     }
+#endif
 
     if (!fire_selectstart_event(read, document, visual_viewport_position, caret_position, user_select))
         return;

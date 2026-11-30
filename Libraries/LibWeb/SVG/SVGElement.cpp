@@ -9,8 +9,8 @@
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <LibGC/WeakHashSet.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/PropertyID.h>
+#include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
@@ -78,11 +78,6 @@ SVGElement::SVGElement(DOM::RustMadePrefix prefix)
 {
 }
 
-CSS::ElementBoxKind SVGElement::box_kind() const
-{
-    return CSS::ElementBoxKind::NoBox;
-}
-
 // https://svgwg.org/svg2-draft/render.html#TermNeverRenderedElement
 static bool is_never_rendered_element(SVGElement const& element)
 {
@@ -91,7 +86,7 @@ static bool is_never_rendered_element(SVGElement const& element)
     // ‘radialGradient’, ‘script’, ‘style’ and ‘title’; it also includes a ‘symbol’ element that is not the instance root
     // of a use-element shadow tree.
     if (is<SVGSymbolElement>(element))
-        return element.box_kind() == CSS::ElementBoxKind::NoBox;
+        return !as<SVGSymbolElement>(element).is_direct_child_of_use_shadow_tree();
 
     // https://drafts.csswg.org/filter-effects-1/#FilterElement
     // filter elements are never rendered directly; their only usage is as something that can be referenced using the
@@ -399,23 +394,7 @@ void SVGElement::update_presentation_attribute_style(Utf16FlyString const& name,
 void SVGElement::publish_presentation_attribute_style()
 {
     document().flush_deferred_style_change_event();
-
-    Vector<CSS::StyleProperty> properties;
-    Base::apply_presentational_hints(properties);
-    ReadonlySpan<CSS::StyleProperty> hints = *m_presentation_attribute_style;
-    if (!properties.is_empty()) {
-        properties.extend(*m_presentation_attribute_style);
-        HashTable<CSS::PropertyID> seen_properties;
-        for (size_t i = properties.size(); i > 0; --i) {
-            if (seen_properties.set(properties[i - 1].property_id) != AK::HashSetResult::InsertedNewEntry)
-                properties.remove(i - 1);
-        }
-        hints = properties;
-    }
-
-    if (presentational_hint_properties_need_publication(hints)
-        && CSS::record_element_presentational_hint_properties(*this, hints))
-        did_publish_presentational_hint_properties(hints);
+    (void)CSS::StyleComputer::collect_presentational_hint_properties({ *this });
 }
 
 bool SVGElement::should_include_in_accessibility_tree() const
@@ -683,8 +662,7 @@ void SVGElement::remove_from_use_element_that_reference_this()
     for (auto& use_element : document().svg_use_elements()) {
         // Use elements that are part of the same subtree removal may still be registered, since removal hooks run
         // after the subtree has been detached. They are no longer reachable from the document and should not be
-        // notified. NB: This must check the tree structure, not Node::is_connected(), because the connected flag of
-        // nodes later in tree order has not been updated yet when we get here.
+        // notified.
         if (!use_element.root().is_document())
             continue;
         use_element.svg_element_removed(*this);

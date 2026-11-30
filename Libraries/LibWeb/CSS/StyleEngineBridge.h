@@ -129,7 +129,7 @@ class FontComputer;
 class StyleComputer;
 class StyleUpdateInputs;
 class RustDeclarationBlock;
-struct StyleProperty;
+struct PresentationalHint;
 
 // A style sheet's resource context as a rule's cascaded values read it, keyed by its native
 // sheet: an imported sheet has its own.
@@ -194,7 +194,7 @@ public:
     // specified values and their authored aliases, and whether the inventory has complete
     // continuation semantics.
     void set_element_inline_style_properties(StyleNodeID node, Parser::ValueParserFFI::DeclarationBlock const*);
-    void set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind, ReadonlySpan<StyleProperty>);
+    void set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind, ReadonlySpan<PresentationalHint>);
     // Install the record of a style the host made outside the engine, such as a layout node's, which holds every
     // computed group. Nothing holds the record until the caller pins it.
     [[nodiscard]] StyleRecordID install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store);
@@ -313,13 +313,14 @@ public:
     void record_element_arrivals(ReadonlySpan<StyleEngineFFI::FfiArrivingElement>);
     void record_element_arrival_rows(ReadonlySpan<StyleEngineFFI::FfiElementArrivalRow>, ReadonlySpan<u32> custom_states, bool fold_ids_and_classes);
     void record_local_feature_delta(StyleEngineFFI::FfiLocalFeatureDelta const&);
-    // An identified element's ID, classes, or the value of one of its attributes changed: the engine reads the new ID
-    // and classes from the element, and stages them as facts where `is_published` says its initial features are,
-    // which they say what it is until. An attribute name nothing reads is withheld instead.
-    void record_element_id_change(DOM::Element const&, bool is_published);
-    void record_element_class_change(DOM::Element const&, bool is_published, ReadonlySpan<Utf16FlyString> old_classes);
+    // The value of one of an identified element's attributes changed: the engine stages it as a fact where
+    // `is_published` says the element's initial features are, which they say what it is until. An attribute name
+    // nothing reads is withheld instead.
+    // NB: libweb_rust stages a change of an element's ID or classes itself, see Rust/src/dom/attributes.rs.
     void record_element_attribute_change(DOM::Element const&, bool is_published, Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& value);
     void record_state_delta(StyleEngineFFI::FfiStateDelta const&);
+    // Requests a frame for the first input libweb_rust staged since the last barrier, unless an arrival does.
+    void note_staged_first_input();
     // The hover moves to `target`, or off the document for none, as the events of a mouse move hover it, once the rest
     // of the recorded input is in place.
     void record_hover(Optional<StyleNodeID> target);

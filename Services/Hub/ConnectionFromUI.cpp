@@ -168,10 +168,10 @@ void ConnectionFromUI::view_answer_passkey_choice(u64 view_id, u64 answer_id, Op
         view->did_get_passkey_choice(answer_id, index);
 }
 
-void ConnectionFromUI::view_answer_security_key_pin(u64 view_id, u64 answer_id, Optional<String> pin)
+void ConnectionFromUI::view_answer_pin(u64 view_id, u64 answer_id, Optional<String> pin)
 {
     if (auto* view = find_view(view_id))
-        view->did_get_security_key_pin(answer_id, move(pin));
+        view->did_get_pin(answer_id, move(pin));
 }
 
 void ConnectionFromUI::active_view_changed(Optional<u64> view_id)
@@ -372,6 +372,12 @@ void ConnectionFromUI::spell_checker_suggested(u64 request_id, Optional<Web::Wri
 {
     if (auto* spell_checker = SpellCheckerInUI::the())
         spell_checker->did_suggest(request_id, move(suggestion));
+}
+
+void ConnectionFromUI::spell_checker_found_text_replacement(u64 request_id, Optional<Web::TextReplacement> replacement)
+{
+    if (auto* spell_checker = SpellCheckerInUI::the())
+        spell_checker->did_find_text_replacement(request_id, move(replacement));
 }
 
 void ConnectionFromUI::system_time_zone_changed()
@@ -1015,10 +1021,10 @@ void ConnectionFromUI::view_load_html(u64 view_id, ByteString html)
     }
 }
 
-void ConnectionFromUI::view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity, bool highlight_all_matches)
+void ConnectionFromUI::view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity)
 {
     if (auto* view = find_view(view_id)) {
-        view->find_in_page(query, case_sensitivity, highlight_all_matches);
+        view->find_in_page(query, case_sensitivity);
         view->push_state_to_ui();
     }
 }

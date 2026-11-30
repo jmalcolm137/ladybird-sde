@@ -13,6 +13,9 @@
 //! DOM/NodeClassSteps.cpp fails to compile where the file lists a class under a class it does not derive from. Every
 //! event target keeps the id in its WrappablePrefix, and one that is no node has NodeClassId::NotANode.
 
+use core::cell::UnsafeCell;
+
+use super::element_steps;
 use super::prefix::WrappablePrefix;
 
 super::trace::fields_without_cells!(NodeClassId);
@@ -42,9 +45,27 @@ impl NodeClassId {
         self.0 as usize
     }
 
-    /// The NODE_CLASS_HAS_* bits of the class, which say which steps it has.
+    /// The id whose index into tables by class is `index`.
+    pub(super) const fn from_index(index: usize) -> Self {
+        assert!(index < NODE_CLASS_ID_COUNT);
+        Self(index as u16)
+    }
+
+    /// The id of the last class that descends from this one, or this one where none does.
+    pub(super) const fn last_descendant(self) -> Self {
+        Self(LAST_DESCENDANT_IDS[self.0 as usize])
+    }
+
+    /// The NODE_CLASS_HAS_* bits of the class, which say which steps it has, in C++ or in Rust.
     #[inline(always)]
-    pub fn steps(self) -> u8 {
+    pub fn steps(self) -> u16 {
+        // SAFETY: Nothing writes the table after the first node exists, see ClassSteps.
+        unsafe { (*CLASS_STEPS.0.get())[self.index()] }
+    }
+
+    /// The NODE_CLASS_HAS_* bits of the C++ class, which say which steps it has in C++.
+    #[inline(always)]
+    pub(super) fn cxx_steps(self) -> u16 {
         ladybird_dom_node_class_steps[self.index()]
     }
 
@@ -67,45 +88,56 @@ impl NodeClassId {
 }
 
 // The steps of a class of nodes, a bit each in the class's entry of ladybird_dom_node_class_steps, which say whether
-// the class has steps beyond those of DOM::Node, DOM::Element and HTML::HTMLElement, which libweb_rust knows to do
+// the C++ class has steps beyond those of DOM::Node, DOM::Element and HTML::HTMLElement, which libweb_rust knows to do
 // nothing for some nodes, or knows otherwise. DOM/NodeClassSteps.cpp works them out from the overrides of each class
 // as it compiles. A form-associated class has the steps of a form-associated element, which HTML::HTMLElement runs.
+//
+// CLASS_STEPS holds the same bits for the steps a class has in C++ or in Rust, the latter from the steps Rust runs for
+// the class, see element_steps.rs. Where a step does nothing for a class without one, a single test of its bit there
+// tells, whichever language would run the step.
 
 /// Whether the class has insertion steps of its own, or is form-associated.
 /// https://dom.spec.whatwg.org/#concept-node-insert-ext
-pub const NODE_CLASS_HAS_INSERTION_STEPS: u8 = 1 << 0;
+pub const NODE_CLASS_HAS_INSERTION_STEPS: u16 = 1 << 0;
 /// Whether the class has removing steps of its own, or is form-associated.
 /// https://dom.spec.whatwg.org/#concept-node-remove-ext
-pub const NODE_CLASS_HAS_REMOVING_STEPS: u8 = 1 << 1;
+pub const NODE_CLASS_HAS_REMOVING_STEPS: u16 = 1 << 1;
 /// Whether the class has moving steps of its own, is form-associated, or is a body or frameset element, whose moving
 /// steps DOM::Node runs.
 /// https://dom.spec.whatwg.org/#concept-node-move-ext
-pub const NODE_CLASS_HAS_MOVING_STEPS: u8 = 1 << 2;
+pub const NODE_CLASS_HAS_MOVING_STEPS: u16 = 1 << 2;
 /// Whether the class has post-connection steps, which only a class that overrides post_connection() has.
 /// https://dom.spec.whatwg.org/#concept-node-post-connection-ext
-pub const NODE_CLASS_HAS_POST_CONNECTION_STEPS: u8 = 1 << 3;
+pub const NODE_CLASS_HAS_POST_CONNECTION_STEPS: u16 = 1 << 3;
 /// Whether the class has attribute change steps beyond those of every element and every HTML element, whose names
 /// attributes.rs knows, or is form-associated.
 /// https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-pub const NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS: u8 = 1 << 4;
+pub const NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS: u16 = 1 << 4;
 /// Whether the class overrides has_activation_behavior(), which only then can answer true.
 /// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
-pub const NODE_CLASS_HAS_ACTIVATION_BEHAVIOR: u8 = 1 << 5;
+pub const NODE_CLASS_HAS_ACTIVATION_BEHAVIOR: u16 = 1 << 5;
 /// Whether the class has children changed steps beyond those of every element, which steps.rs knows.
 /// https://dom.spec.whatwg.org/#concept-node-children-changed-ext
-pub const NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS: u8 = 1 << 6;
+pub const NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS: u16 = 1 << 6;
+/// Whether the C++ class has presentational hints beyond those of every element, which C++ maps as it collects them,
+/// see element_steps.rs.
+/// https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
+pub const NODE_CLASS_HAS_PRESENTATIONAL_HINTS: u16 = 1 << 7;
+/// Whether the C++ class works out the box its elements ask for, which C++ does as layout asks for it, see
+/// element_steps.rs.
+pub const NODE_CLASS_HAS_BOX_KIND: u16 = 1 << 8;
 
 #[cfg(not(test))]
 #[allow(non_upper_case_globals, reason = "the table is named as in C++")]
 unsafe extern "C" {
     /// The NODE_CLASS_HAS_* bits of each class of nodes, by class id, which DOM/NodeClassSteps.cpp defines.
-    safe static ladybird_dom_node_class_steps: [u8; NODE_CLASS_ID_COUNT];
+    safe static ladybird_dom_node_class_steps: [u16; NODE_CLASS_ID_COUNT];
 }
 
 /// The unit tests take an input element to have the steps it has in C++, and every other class to have none.
 #[cfg(test)]
 #[allow(non_upper_case_globals, reason = "the table is named as in C++")]
-static ladybird_dom_node_class_steps: [u8; NODE_CLASS_ID_COUNT] = {
+static ladybird_dom_node_class_steps: [u16; NODE_CLASS_ID_COUNT] = {
     let mut steps = [0; NODE_CLASS_ID_COUNT];
     steps[NodeClassId::HTMLInputElement.index()] = NODE_CLASS_HAS_INSERTION_STEPS
         | NODE_CLASS_HAS_REMOVING_STEPS
@@ -114,6 +146,48 @@ static ladybird_dom_node_class_steps: [u8; NODE_CLASS_ID_COUNT] = {
         | NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
     steps
 };
+
+/// The NODE_CLASS_HAS_* bits of each class of nodes, by class id, for the steps it has in C++ or in Rust: those of the
+/// steps Rust runs for it, to which add_cxx_class_steps() adds those of its C++ class as C++ registers its hooks,
+/// before any node exists, and which never change after that.
+#[repr(transparent)]
+struct ClassSteps(UnsafeCell<[u16; NODE_CLASS_ID_COUNT]>);
+
+// SAFETY: The table is written once, before any node exists, and only the main thread, which made every node since,
+//         reads it. The unit tests never write it.
+unsafe impl Sync for ClassSteps {}
+
+#[cfg(not(test))]
+static CLASS_STEPS: ClassSteps = ClassSteps(UnsafeCell::new(element_steps::RUST_CLASS_STEPS));
+
+#[cfg(test)]
+static CLASS_STEPS: ClassSteps = ClassSteps(UnsafeCell::new({
+    let mut steps = element_steps::RUST_CLASS_STEPS;
+    let mut index = 0;
+    while index < NODE_CLASS_ID_COUNT {
+        steps[index] |= ladybird_dom_node_class_steps[index];
+        index += 1;
+    }
+    steps
+}));
+
+/// Adds the NODE_CLASS_HAS_* bits of each C++ class to CLASS_STEPS.
+///
+/// # Safety
+///
+/// No node may exist yet, and the call must be made on the main thread, before any other thread starts.
+#[cfg(not(test))]
+pub(super) unsafe fn add_cxx_class_steps() {
+    // SAFETY: Guaranteed by the caller.
+    let steps = unsafe { &mut *CLASS_STEPS.0.get() };
+    for (index, steps) in steps.iter_mut().enumerate() {
+        *steps |= ladybird_dom_node_class_steps[index];
+    }
+}
+
+/// The unit tests' table holds the bits of their C++ classes from the start.
+#[cfg(test)]
+pub(super) unsafe fn add_cxx_class_steps() {}
 
 /// What Rust needs to know of a class of nodes, whose objects it defines, which C++ works out from the class as it
 /// compiles, see DOM/NodeObjects.cpp. Rust lays out an object of the class as the object of its layout class, which

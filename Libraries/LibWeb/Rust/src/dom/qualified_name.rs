@@ -80,6 +80,18 @@ impl QualifiedNameImpl {
         &self.as_string
     }
 
+    /// The qualified name, ASCII uppercased, which the parts keep once it is first asked for, as
+    /// DOM::QualifiedName::ascii_uppercased_as_string() does.
+    pub(super) fn ascii_uppercased_as_string(&self) -> ak::Utf16FlyString {
+        if let Some(uppercased) = self.ascii_uppercased_as_string.get() {
+            return uppercased.to_fly_string();
+        }
+        let uppercased = ak::Utf16FlyString::from_utf16_string(&ascii_uppercased(self.as_string.units()));
+        // SAFETY: Nothing borrows the field, which holds no string yet.
+        drop(unsafe { self.ascii_uppercased_as_string.replace(Some(uppercased.clone())) });
+        uppercased
+    }
+
     /// The raw words of the local name, the prefix and the namespace, which name the parts in the table.
     #[inline(always)]
     fn key(&self) -> Key {
@@ -113,6 +125,23 @@ impl Drop for QualifiedNameImpl {
             drop(self.as_string.replace(ak::Utf16FlyString::default()));
             drop(self.ascii_uppercased_as_string.replace(None));
         }
+    }
+}
+
+/// The string with the code units `units`, ASCII uppercased.
+fn ascii_uppercased(units: Utf16StringUnits<'_>) -> ak::Utf16String {
+    match units {
+        Utf16StringUnits::Ascii(units) => ak::Utf16String::from_ascii(&units.to_ascii_uppercase()),
+        Utf16StringUnits::Latin1(units) => ak::Utf16String::from_latin1(&units.to_ascii_uppercase()),
+        Utf16StringUnits::Utf16(units) => ak::Utf16String::from_utf16(
+            &units
+                .iter()
+                .map(|&code_unit| match u8::try_from(code_unit) {
+                    Ok(byte) => u16::from(byte.to_ascii_uppercase()),
+                    Err(_) => code_unit,
+                })
+                .collect::<Vec<u16>>(),
+        ),
     }
 }
 
@@ -413,6 +442,46 @@ pub fn is_valid_element_local_name(name: Utf16StringUnits<'_>) -> bool {
     })
 }
 
+/// https://www.w3.org/TR/xml/#NT-NameStartChar
+#[inline(always)]
+fn is_name_start_character(code_point: u32) -> bool {
+    matches!(
+        code_point,
+        0x3A | 0x41..=0x5A
+            | 0x5F
+            | 0x61..=0x7A
+            | 0xC0..=0xD6
+            | 0xD8..=0xF6
+            | 0xF8..=0x2FF
+            | 0x370..=0x37D
+            | 0x37F..=0x1FFF
+            | 0x200C..=0x200D
+            | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF
+            | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD
+            | 0x10000..=0xEFFFF
+    )
+}
+
+/// https://www.w3.org/TR/xml/#NT-NameChar
+#[inline(always)]
+fn is_name_character(code_point: u32) -> bool {
+    is_name_start_character(code_point)
+        || matches!(code_point, 0x2D | 0x2E | 0x30..=0x39 | 0xB7 | 0x300..=0x36F | 0x203F..=0x2040)
+}
+
+/// Whether `name` matches the Name production of XML. https://www.w3.org/TR/xml/#NT-Name
+pub fn is_valid_name(name: Utf16StringUnits<'_>) -> bool {
+    // NB: A lone surrogate is no character, and matches no production.
+    let mut code_points = char::decode_utf16(code_units(&name)).map(|code_point| code_point.map(u32::from));
+    let Some(Ok(first)) = code_points.next() else {
+        return false;
+    };
+    is_name_start_character(first) && code_points.all(|code_point| code_point.is_ok_and(is_name_character))
+}
+
 /// What validating and extracting a namespace and a qualified name answers is valid for.
 /// https://dom.spec.whatwg.org/#validate-and-extract
 #[repr(u8)]
@@ -457,7 +526,7 @@ impl ExtractedName {
 }
 
 /// https://infra.spec.whatwg.org/#xml-namespace
-const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+pub(super) const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 /// https://infra.spec.whatwg.org/#xmlns-namespace
 const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
@@ -613,22 +682,6 @@ unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize)
     }
 }
 
-/// Whether the string C++ passes as a view, see units_of_view(), is a valid attribute local name.
-/// https://dom.spec.whatwg.org/#valid-attribute-local-name
-///
-/// # Safety
-///
-/// The code units must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_valid_attribute_local_name(
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    is_valid_attribute_local_name(unsafe { units_of_view(latin1, utf16, length) })
-}
-
 /// Whether the string C++ passes as a view, see units_of_view(), is a valid element local name.
 /// https://dom.spec.whatwg.org/#valid-element-local-name
 ///
@@ -643,6 +696,18 @@ pub unsafe extern "C" fn rust_dom_is_valid_element_local_name(
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
     is_valid_element_local_name(unsafe { units_of_view(latin1, utf16, length) })
+}
+
+/// Whether the string C++ passes as a view, see units_of_view(), matches the Name production of XML.
+/// https://www.w3.org/TR/xml/#NT-Name
+///
+/// # Safety
+///
+/// The code units must be live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_is_valid_name(latin1: *const u8, utf16: *const u16, length: usize) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    is_valid_name(unsafe { units_of_view(latin1, utf16, length) })
 }
 
 /// A field that holds a qualified name, laid out as C++'s DOM::QualifiedName, which is what C++ sees it as: a reference

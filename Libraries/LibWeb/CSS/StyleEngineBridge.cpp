@@ -189,15 +189,15 @@ void StyleEngine::set_element_inline_style_properties(StyleNodeID node, Parser::
         note_css_transitions_may_observe_style_changes();
 }
 
-void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind kind, ReadonlySpan<StyleProperty> properties)
+void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, StyleEngineFFI::FfiElementDeclarationKind kind, ReadonlySpan<PresentationalHint> hints)
 {
     Vector<Parser::ValueParserFFI::FfiDeclaredProperty> declarations;
-    declarations.ensure_capacity(properties.size());
-    for (auto const& property : properties) {
+    declarations.ensure_capacity(hints.size());
+    for (auto const& hint : hints) {
         declarations.unchecked_append({
-            .property_id = to_underlying(property.property_id),
-            .important = property.important == Important::Yes,
-            .value = property.value->rust_style_value_data(),
+            .property_id = to_underlying(hint.property_id),
+            .important = false,
+            .value = hint.value.data(),
             .name = {},
         });
     }
@@ -459,23 +459,16 @@ void StyleEngine::record_local_feature_delta(StyleEngineFFI::FfiLocalFeatureDelt
     StyleEngineFFI::style_engine_stage_local_feature_delta(host(), &delta);
 }
 
-void StyleEngine::record_element_id_change(DOM::Element const& element, bool is_published)
-{
-    auto staged_first_input = StyleEngineFFI::style_engine_stage_element_id_change(host(), &element, element.style_node_id().value(), is_published, element.document().in_quirks_mode());
-    request_frame_for_staged_first_input(*this, m_style_computer, staged_first_input);
-}
-
-void StyleEngine::record_element_class_change(DOM::Element const& element, bool is_published, ReadonlySpan<Utf16FlyString> old_classes)
-{
-    auto staged_first_input = StyleEngineFFI::style_engine_stage_element_class_change(host(), &element, element.style_node_id().value(), is_published, element.document().in_quirks_mode(), old_classes);
-    request_frame_for_staged_first_input(*this, m_style_computer, staged_first_input);
-}
-
 void StyleEngine::record_element_attribute_change(DOM::Element const& element, bool is_published, Utf16FlyString const& local_name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& value)
 {
     auto namespace_identity = namespace_uri.has_value() && !namespace_uri->is_empty() ? namespace_uri->raw_identity() : 0;
     auto staged_first_input = StyleEngineFFI::style_engine_stage_element_attribute_change(host(), element.style_node_id().value(), is_published, local_name.raw_identity(), namespace_identity, value.has_value() ? &*value : nullptr);
     request_frame_for_staged_first_input(*this, m_style_computer, staged_first_input);
+}
+
+void StyleEngine::note_staged_first_input()
+{
+    request_frame_for_staged_first_input(*this, m_style_computer, true);
 }
 
 void StyleEngine::record_state_delta(StyleEngineFFI::FfiStateDelta const& delta)

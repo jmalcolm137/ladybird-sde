@@ -75,6 +75,7 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_prototype::NativeFunctionSourceSyntax;
+use crate::runtime::indexed_properties::IndexedDictionary;
 use crate::runtime::job_callback::{JobCallback, call_job_callback, make_job_callback};
 use crate::runtime::json_object::JsonStringifyCache;
 use crate::runtime::json_text_parser::JsonParseCache;
@@ -82,7 +83,7 @@ use crate::runtime::module::{Module, finish_loading_imported_module};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{FunctionIndexedDictionary, IntrinsicAccessor};
+use crate::runtime::object::IntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
 use crate::runtime::property_key::PropertyKey;
@@ -587,9 +588,9 @@ pub struct Vm {
     native_function_indices: RefCell<HashMap<(usize, u32), u32>>,
     /// The indexed property dictionaries of the ECMAScript function objects that have one. Those objects have no
     /// pointer to their indexed elements (see `EcmascriptFunctionFields`), and hardly any of them has indexed
-    /// properties. The objects trace their dictionaries, which go away with their entries.
+    /// properties. The objects trace their dictionary cells.
     pub(crate) function_indexed_dictionaries:
-        RefCell<HashMap<Gc<Object>, FunctionIndexedDictionary, foldhash::fast::RandomState>>,
+        RefCell<HashMap<Gc<Object>, Gc<IndexedDictionary>, foldhash::fast::RandomState>>,
     roots: RootSet,
 
     pub names: CommonPropertyNames,
@@ -961,6 +962,7 @@ impl Vm {
         &self.head.interpreter_stack
     }
 
+    #[inline]
     pub fn running_execution_context(&self) -> Option<NonNull<ExecutionContext>> {
         NonNull::new(self.head.running_execution_context.get())
     }
@@ -1501,7 +1503,7 @@ impl Vm {
         }
     }
 
-    /// Frees the indexed dictionaries of functions that died in this collection. The map is keyed by the identity of
+    /// Forgets the indexed dictionaries of functions that died in this collection. The map is keyed by the identity of
     /// the functions, which moves do not change, and a collection that moves a function rewrites its key.
     fn remove_dead_functions_from_indexed_dictionaries(&self, sweep: &Sweep<'_>) {
         let mut dictionaries = self.function_indexed_dictionaries.borrow_mut();
@@ -2379,6 +2381,7 @@ impl Vm {
         unsafe { &*capi::gc_cell_heap_context(core::ptr::from_ref(cell).cast()).cast::<Vm>() }
     }
 
+    #[inline]
     pub(crate) fn running_execution_context_ref(&self) -> &ExecutionContext {
         self.running_execution_context_if_any()
             .expect("there is a running execution context")
@@ -2388,6 +2391,7 @@ impl Vm {
     ///
     /// NB: Callers that deallocate the running frame keep using running_execution_context(), since the reference
     ///     would outlive the frame.
+    #[inline]
     pub(crate) fn running_execution_context_if_any(&self) -> Option<&ExecutionContext> {
         // SAFETY: The running execution context is live while it runs, which outlasts any use of this reference by
         // the code running in it.
@@ -2396,14 +2400,17 @@ impl Vm {
     }
 
     /// The number of arguments the running execution context has slots for.
+    #[inline]
     pub fn argument_count(&self) -> usize {
         self.running_execution_context_ref().argument_count.get() as usize
     }
 
+    #[inline]
     pub fn argument(&self, index: usize) -> Value {
         self.running_execution_context_ref().argument(index)
     }
 
+    #[inline]
     pub fn this_value(&self) -> Value {
         let this_value = self.running_execution_context_ref().this_value.get();
         assert!(!this_value.is_empty(), "the running execution context has a this value");
