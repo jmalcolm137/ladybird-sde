@@ -67,35 +67,14 @@ for _ in $(seq 1 150); do
     sleep 0.1
 done
 # The window maps before the renderer has prepared the location bar and its
-# default bookmarks; give it the extra time so the clicks below are reliable.
+# default bookmarks; give it the extra time so the completion provider is ready.
 sleep 5
 
-WIN_X=100
-WIN_Y=100
-POSITION="$(grep -o "placed new window 'New Tab - Ladybird' at [0-9]*,[0-9]*" "$RUNTIME/compositor.log" | tail -1)"
-if [[ -n "$POSITION" ]]; then
-    X="${POSITION##* at }"
-    WIN_Y="${X##*,}"
-    WIN_X="${X%%,*}"
-fi
-
-# Click the location bar and clear its about:newtab text, then type "lady".
+# Ctrl+L focuses and selects the address bar, so typing replaces its
+# about:newtab text. Driving it from the keyboard keeps the test independent of
+# where the chrome happens to lay the bar out.
 env WAYLAND_DISPLAY="$SOCK" "$VI" --extent 1280 720 \
-    --move "$((WIN_X + 600))" "$((WIN_Y + 81))" --sleep 200 --button 0x110 press --sleep 60 --button 0x110 release --sleep 300 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 25 \
-    --key 14 press --sleep 25 --key 14 release --sleep 200 \
+    --key 29 press --sleep 40 --key 38 press --sleep 40 --key 38 release --sleep 40 --key 29 release --sleep 300 \
     --key 38 press --sleep 30 --key 38 release --sleep 60 \
     --key 30 press --sleep 30 --key 30 release --sleep 60 \
     --key 32 press --sleep 30 --key 32 release --sleep 60 \

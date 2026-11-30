@@ -96,11 +96,11 @@ class Client:
         line, self.buffer = self.buffer.split(b"\n", 1)
         return json.loads(line)
 
-    def wait_for(self, type_name, timeout=30):
+    def wait_for(self, type_name, timeout=30, predicate=None):
         end = time.time() + timeout
         while time.time() < end:
             event = self.read_line(max(0.1, end - time.time()))
-            if event.get("type") == type_name:
+            if event.get("type") == type_name and (predicate is None or predicate(event)):
                 return event
         raise TimeoutError(f"timed out waiting for {type_name}")
 
@@ -190,7 +190,9 @@ Native stack (binary build ID, object address):
         assert modes.get("current") == "chrome", modes
         assert [m["value"] for m in modes.get("modes", [])] == ["chrome", "gecko", "webkit"], modes
         preferences = client.wait_for("view_preferences")
-        assert preferences.get("color_scheme") == "auto", preferences
+        # The initial color scheme follows the desktop's appearance, so accept
+        # any of the three values here; the test below sets it explicitly.
+        assert preferences.get("color_scheme") in ("auto", "light", "dark"), preferences
         assert preferences.get("contrast") == "auto", preferences
         assert preferences.get("motion") == "auto", preferences
         print("ok: protocol 19, spoofing choices and view preferences")
@@ -221,7 +223,11 @@ Native stack (binary build ID, object address):
         client.send({"type": "request_processes"})
         processes = client.wait_for("processes")
         types = {item.get("type") for item in processes.get("items", [])}
-        assert "Browser" in types and "WebContent" in types, types
+        # Upstream names the processes after their executables: ladybird,
+        # ladybird-render, ladybird-net, ... Older builds used Browser and
+        # WebContent.
+        assert types & {"ladybird", "Browser"}, types
+        assert types & {"ladybird-render", "WebContent"}, types
         print("ok: process manager data")
 
         client.send({"type": "set_user_agent", "value": default_user_agent})
@@ -236,14 +242,16 @@ Native stack (binary build ID, object address):
         assert "NAV vendor= appVersion=5.0 (X11) productSub=20100101" in log_text, log_text[-2000:]
         print("ok: navigator compatibility mode")
 
+        # A view_preferences event may already be buffered from an earlier
+        # change; wait for the value this step just set.
         client.send({"type": "set_website_color_scheme", "value": "dark"})
-        preferences = client.wait_for("view_preferences")
+        preferences = client.wait_for("view_preferences", predicate=lambda e: e.get("color_scheme") == "dark")
         assert preferences.get("color_scheme") == "dark", preferences
         client.send({"type": "set_preferred_contrast", "value": "more"})
-        preferences = client.wait_for("view_preferences")
+        preferences = client.wait_for("view_preferences", predicate=lambda e: e.get("contrast") == "more")
         assert preferences.get("contrast") == "more", preferences
         client.send({"type": "set_preferred_motion", "value": "reduce"})
-        preferences = client.wait_for("view_preferences")
+        preferences = client.wait_for("view_preferences", predicate=lambda e: e.get("motion") == "reduce")
         assert preferences.get("motion") == "reduce", preferences
         prefs_tab = create_tab(client, f"http://127.0.0.1:{port}/prefs", 5)
         time.sleep(1.5)
@@ -304,7 +312,7 @@ Native stack (binary build ID, object address):
         menu = client.wait_for("context_menu")
         assert menu.get("tab") == menu_tab, menu
         items = menu.get("items", [])
-        copy_link = next((item for item in items if item.get("text") == "Copy Link Address"), None)
+        copy_link = next((item for item in items if item.get("text") == "Copy Link"), None)
         assert copy_link is not None, items
         client.send({"type": "context_menu_action", "tab": menu_tab, "action": copy_link["action"]})
         clipboard = client.wait_for("clipboard_write")

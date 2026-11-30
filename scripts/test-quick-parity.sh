@@ -83,33 +83,33 @@ if ! grep -q 'focus location' "$RUNTIME/chrome.log"; then
 fi
 echo "  ok: Ctrl+L focuses the location bar"
 
-if ! grep -q "create_window.*title='Open File'" "$RUNTIME/chrome.log"; then
+if ! grep -q 'open file picker' "$RUNTIME/chrome.log"; then
     echo "  FAIL: Ctrl+O did not open the file picker"
     tail -40 "$RUNTIME/chrome.log"
     exit 1
 fi
 echo "  ok: Ctrl+O opens the file picker"
 
-# View -> Always on Top, using the window's actual position.
+# View -> Always on Top. Drive the menu from the keyboard: where its items land
+# on screen depends on the compositor's window placement and output scaling.
+# Alt+V opens the View menu on Home; eleven Down presses reach Always on Top
+# (Home, Reload, Reload Bypassing Cache, Stop, View Source, Zoom In, Zoom Out,
+# Reset Zoom, Focus Location, Toggle Fullscreen, Always on Top).
 sleep 0.5
-POSITION="$(grep -o "placed new window 'New Tab - Ladybird' at [0-9]*,[0-9]*" "$RUNTIME/compositor.log" | tail -1)"
-if [[ -n "$POSITION" ]]; then
-    X="${POSITION##* at }"
-    Y="${X##*,}"
-    X="${X%%,*}"
-    VIEW_X=$((X + 90))
-    VIEW_Y=$((Y + 33))
-    AOT_X=$((X + 100))
-    AOT_Y=$((Y + 317))
-    send_keys --move "$VIEW_X" "$VIEW_Y" --sleep 200 --button 0x110 press --sleep 60 --button 0x110 release --sleep 400 \
-        --move "$AOT_X" "$AOT_Y" --sleep 200 --button 0x110 press --sleep 60 --button 0x110 release --sleep 600
-    if ! grep -q 'always on top: true' "$RUNTIME/chrome.log" || ! grep -q 'always-on-top=true' "$RUNTIME/compositor.log"; then
-        echo "  FAIL: Always on Top did not reach the compositor"
-        tail -20 "$RUNTIME/chrome.log"
-        exit 1
-    fi
-    echo "  ok: Always on Top reaches the compositor"
+VIEW_MENU_ARGS=(--move 640 400 --sleep 200 --button 0x110 press --sleep 60 --button 0x110 release --sleep 300
+    --key 56 press --sleep 60 --key 47 press --sleep 60 --key 47 release --sleep 60 --key 56 release --sleep 600)
+for _ in $(seq 1 11); do
+    VIEW_MENU_ARGS+=(--key 108 press --sleep 40 --key 108 release --sleep 60)
+done
+VIEW_MENU_ARGS+=(--key 28 press --sleep 60 --key 28 release --sleep 800)
+send_keys "${VIEW_MENU_ARGS[@]}"
+
+if ! grep -q 'always on top: true' "$RUNTIME/chrome.log" || ! grep -q 'always-on-top=true' "$RUNTIME/compositor.log"; then
+    echo "  FAIL: Always on Top did not reach the compositor"
+    tail -20 "$RUNTIME/chrome.log"
+    exit 1
 fi
+echo "  ok: Always on Top reaches the compositor"
 
 if grep -qiE "VERIFICATION FAILED|ASSERTION FAILED|Segmentation fault|SIGSEGV" "$RUNTIME/chrome.log"; then
     echo "  FAIL: the browser faulted"

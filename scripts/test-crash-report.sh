@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Crash-report submission UI regression test.
+# Crash-report UI regression test.
 #
 # Places a synthetic crash report in a disposable profile, opens the crash
-# notification and review window under the SDE headless compositor, sends the
-# report to a local service, and asserts the service received the challenge and
-# the report.
+# notification and review window under the SDE headless compositor, and asserts
+# that the review dialog opens a prefilled GitHub issue in a new tab.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,7 +13,6 @@ SERENITY="${SERENITY:-$LIBGUI_WAYLAND_ROOT/serenity}"
 LAGOM="${LAGOM:-$LIBGUI_WAYLAND_ROOT/build/lagom}"
 COMP="$SDE_ROOT/build/WindowServer/WindowServer"
 VI="$SDE_ROOT/build/input-test/virtual-input-test"
-PORT="${LADYBIRD_CRASH_TEST_PORT:-8131}"
 
 [[ -x "$ROOT/build/chrome/Ladybird" && -x "$ROOT/Build/release/libexec/LadybirdEngine" ]] || {
     echo "error: build the frontend and engine first" >&2
@@ -45,41 +43,10 @@ Native stack (binary build ID, object address):
 #0 abcdef 0x1234 Web::Page::crash()
 EOF
 
-cat > "$RUNTIME/server.py" <<'PY'
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import sys
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        self.rfile.read(length)
-        print(self.path, flush=True)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        if self.path == "/api/v1/challenges":
-            self.wfile.write(b'{"algorithm":"sha256-seed-nonce-le-v1","token":"test-token","expected_work":1}')
-        else:
-            self.wfile.write(b'{"receipt":"test-receipt"}')
-
-ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
-PY
-
-python3 "$RUNTIME/server.py" "$PORT" >"$RUNTIME/server.log" 2>&1 &
-HTTP_PID=$!
-for _ in $(seq 1 50); do
-    curl -fsS -X POST "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && break
-    sleep 0.1
-done
-: > "$RUNTIME/server.log"
-
 SOCK="ladybird-crash-test-$$"
 cleanup() {
-    kill "${HTTP_PID:-}" "${CHROME_PID:-}" "${COMP_PID:-}" 2>/dev/null || true
-    wait "${HTTP_PID:-}" "${CHROME_PID:-}" "${COMP_PID:-}" 2>/dev/null || true
+    kill "${CHROME_PID:-}" "${COMP_PID:-}" 2>/dev/null || true
+    wait "${CHROME_PID:-}" "${COMP_PID:-}" 2>/dev/null || true
     rm -rf "$RUNTIME"
 }
 trap cleanup EXIT
@@ -104,7 +71,7 @@ env -u LD_LIBRARY_PATH WAYLAND_DISPLAY="$SOCK" \
     LADYBIRD_ENGINE_HOST="$ROOT/Build/release/libexec/LadybirdEngine" \
     LADYBIRD_SDE_PROFILE="crash-test-$$" \
     LADYBIRD_SDE_DISABLE_SESSION_RESTORE=1 \
-    LADYBIRD_REPORTS_ENDPOINT="http://127.0.0.1:$PORT" \
+    LADYBIRD_SDE_TEST_LOG_NAVIGATION=1 \
     "$ROOT/build/chrome/Ladybird" about:newtab >"$RUNTIME/chrome.log" 2>&1 &
 CHROME_PID=$!
 
@@ -131,19 +98,23 @@ type_text() {
     WAYLAND_DISPLAY="$SOCK" "$VI" "${args[@]}" >/dev/null 2>&1
 }
 
-# Review report -> describe the crash -> send.
+# Review report -> describe the crash -> open the prefilled GitHub issue.
 click 520 287
 sleep 1
 click 400 570
 type_text "test crash"
 click 812 702
-sleep 6
 
-if grep -q '^/api/v1/challenges$' "$RUNTIME/server.log" && grep -q '^/api/v1/reports$' "$RUNTIME/server.log"; then
-    echo "  ok: the crash report was submitted"
+# Reports are filed on the GitHub issue tracker, not posted to the service: the
+# dialog opens a prefilled issue in a new tab and the user submits it there.
+for _ in $(seq 1 100); do
+    grep -q 'url event tab=.*github\.com' "$RUNTIME/chrome.log" 2>/dev/null && break
+    sleep 0.2
+done
+if grep -q 'url event tab=.*github\.com' "$RUNTIME/chrome.log"; then
+    echo "  ok: Open GitHub Issue opens a prefilled crash-report tab"
 else
-    echo "  FAIL: the crash report service did not receive the submission"
-    echo "--- server ---"; cat "$RUNTIME/server.log"
+    echo "  FAIL: no GitHub issue tab was opened for the crash report"
     echo "--- chrome ---"; tail -60 "$RUNTIME/chrome.log"
     exit 1
 fi

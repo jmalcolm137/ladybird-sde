@@ -181,7 +181,9 @@ def main():
         # 4. Process manager items include "type" for Browser row.
         client.send({"type": "request_processes"})
         procs = client.wait_for(lambda e: e.get("type") == "processes")
-        assert any(p.get("type") == "Browser" for p in procs.get("items", [])), procs
+        # Upstream names processes after their executables ("ladybird"); older
+        # builds reported "Browser".
+        assert any(p.get("type") in ("ladybird", "Browser") for p in procs.get("items", [])), procs
         print("ok: process manager Browser type field")
 
         client.send({"type": "quit"})

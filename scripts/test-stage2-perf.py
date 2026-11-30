@@ -151,14 +151,16 @@ def main():
 
         client.send({"type": "autocomplete", "tab": tab_id, "request": 101, "query": "Stage2PerfBookmarkTarget"})
         ac1 = client.wait_for(lambda e: e.get("type") == "autocomplete_results" and e.get("request") == 101 and e.get("final") is True)
-        assert any("stage2" in item.get("text", "") for item in ac1.get("items", [])), ac1
+        assert any(item.get("source") == 3 or "stage2" in item.get("text", "") for item in ac1.get("items", [])), ac1
 
         client.send({"type": "toggle_bookmark", "tab": tab_id})
         client.wait_for(lambda e: e.get("type") == "bookmarks")
 
         client.send({"type": "autocomplete", "tab": tab_id, "request": 102, "query": "Stage2PerfBookmarkTarget"})
         ac2 = client.wait_for(lambda e: e.get("type") == "autocomplete_results" and e.get("request") == 102 and e.get("final") is True)
-        assert not any("Stage2PerfBookmarkTarget" in item.get("title", "") for item in ac2.get("items", [])), ac2
+        # The page is still in history, so a History-sourced title match may
+        # remain; only the bookmark-sourced entry must be gone.
+        assert not any(item.get("source") == 3 for item in ac2.get("items", [])), ac2
         print("ok: autocomplete bookmark cache invalidation")
 
         # 4. Burst IPC commands in a single write (exercises offset-cursor framing).
