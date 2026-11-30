@@ -225,7 +225,10 @@ void EngineServer::handle_certificate_info(u64 tab_id, JsonObject const&)
     if (!tab)
         return;
 
-    auto url = tab->view->url();
+    // Use the URL the tab is showing, not the last committed one: a page whose
+    // TLS handshake failed still shows its https error page, and its
+    // certificate is exactly what the user wants to inspect.
+    auto url = tab->view->displayed_url();
     if (url.scheme() != "https"sv) {
         send_certificate_error(tab_id, "Certificate details are only available for secure pages."_string);
         return;
