@@ -1354,7 +1354,10 @@ void BrowserTab::move_autocomplete_selection(int delta)
 
 void BrowserTab::set_title(String const& title)
 {
-    m_title = title.is_empty() ? "Untitled"_string : title;
+    auto normalized = title.is_empty() ? "Untitled"_string : title;
+    if (normalized == m_title)
+        return;
+    m_title = move(normalized);
     if (on_title_change)
         on_title_change(m_title);
 }

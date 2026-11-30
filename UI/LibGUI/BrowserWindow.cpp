@@ -1098,15 +1098,23 @@ void BrowserWindow::activate_tab(BrowserTab& tab)
 void BrowserWindow::update_window_title()
 {
     auto* tab = active_tab();
+    ByteString title;
     if (!tab) {
-        m_window->set_title(m_private ? "Ladybird (Private)"sv : "Ladybird"sv);
-        return;
+        title = m_private ? "Ladybird (Private)"sv : "Ladybird"sv;
+    } else {
+        auto tab_title = tab->display_title();
+        if (tab_title.is_empty())
+            tab_title = "New Tab"_string;
+        title = m_private ? ByteString::formatted("{} - Ladybird (Private)", tab_title.bytes_as_string_view()) : ByteString::formatted("{} - Ladybird", tab_title.bytes_as_string_view());
     }
 
-    auto title = tab->display_title();
-    if (title.is_empty())
-        title = "New Tab"_string;
-    m_window->set_title(m_private ? ByteString::formatted("{} - Ladybird (Private)", title.bytes_as_string_view()) : ByteString::formatted("{} - Ladybird", title.bytes_as_string_view()));
+    // Title events repeat (a URL and a title event for the same page). Only
+    // tell the compositor when the title actually changes; each update redraws
+    // the window decorations.
+    if (title == m_last_window_title)
+        return;
+    m_last_window_title = title;
+    m_window->set_title(title);
 }
 
 void BrowserWindow::update_action_state()

@@ -158,6 +158,7 @@ private:
     u64 m_id { 0 };
     u64 m_session_window_id { 0 };
     RefPtr<GUI::Window> m_window;
+    ByteString m_last_window_title;
     RefPtr<GUI::Widget> m_chrome_host;
     RefPtr<GUI::TabWidget> m_tab_widget;
 
