@@ -80,8 +80,15 @@ void WebContentView::paint_event(GUI::PaintEvent& event)
     if (m_frame) {
         if (m_frame->size() == size()) {
             auto clip = event.rect().intersected(m_frame->rect());
-            if (!clip.is_empty())
+            if (!clip.is_empty()) {
+                auto blit_start = perf_enabled ? perf_now_us() : 0;
                 painter.blit(clip.location(), *m_frame, clip);
+                if (blit_start != 0) {
+                    auto blit_us = perf_now_us() - blit_start;
+                    if (blit_us > 4000)
+                        warnln("perf: slow blit {} us ({}x{} alpha={})", blit_us, clip.width(), clip.height(), m_frame->has_alpha_channel());
+                }
+            }
         } else {
             // A frame can briefly be a different size while the engine catches up
             // with a window resize. Scaling it to fit makes the page text grow and
@@ -117,7 +124,7 @@ void WebContentView::paint_event(GUI::PaintEvent& event)
         auto elapsed = perf_now_us() - perf_start;
         static int perf_paints = 0;
         if (elapsed > 8000)
-            warnln("perf: slow paint #{} {} us ({}x{})", ++perf_paints, elapsed, event.rect().width(), event.rect().height());
+            warnln("perf: slow paint #{} {} us ({}x{} frame {}x{} widget {}x{})", ++perf_paints, elapsed, event.rect().width(), event.rect().height(), m_frame ? m_frame->width() : 0, m_frame ? m_frame->height() : 0, width(), height());
     }
 }
 

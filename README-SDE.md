@@ -216,6 +216,12 @@ TABS=40 scripts/perf-tabs.sh      # startup with N tabs: window time, rebuild co
 scripts/perf-session.sh           # heavy local page: tab switching and scrolling
 ```
 
+Frames from the engine are opaque, so they are wrapped as `BGRx8888`. As BGRA,
+every frame took `Painter::blit`'s per-pixel alpha-blending path: ~10 ms for a
+632x241 frame. As BGRx the same blit is a straight copy, and the frontend's CPU
+on a fully animated page (4,000 animated elements) dropped from ~54% of a core
+to ~7%, leaving the UI thread free for input and chrome work.
+
 Reference numbers on this machine (headless compositor, 40 tabs): the window
 maps in ~250 ms and the Tabs-menu rebuilds cost ~20 ms in total, with no single
 rebuild over a few milliseconds. Before the action-reuse and lazy-menu changes

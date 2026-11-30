@@ -505,7 +505,11 @@ void EngineClient::handle_frame(JsonObject const& event)
 
     if (!bitmap || bitmap->size() != size || bitmap->scale() != scale || bitmap->pitch() != *stride) {
         auto* pixels = static_cast<u8*>(buffer->data) + (static_cast<size_t>(*slot) * buffer->slot_size);
-        auto created = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, size, scale, *stride, pixels);
+        // The engine composites the page onto an opaque background. Wrapping the
+        // frame as BGRx (not BGRA) keeps Painter::blit on its straight-copy path;
+        // as BGRA every frame was alpha-blended pixel by pixel (~10 ms per frame
+        // at 632x241 in the perf run).
+        auto created = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRx8888, size, scale, *stride, pixels);
         if (created.is_error()) {
             warnln("Ladybird: could not wrap frame: {}", created.error());
             return;
@@ -531,6 +535,21 @@ void EngineClient::handle_frame(JsonObject const& event)
 
     if (on_frame)
         on_frame(*tab_id, bitmap.ptr(), sequence, damage, full);
+
+    static bool const perf_enabled = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    if (perf_enabled) {
+        static long window_start = 0;
+        static u64 frame_count = 0;
+        auto now = perf_now_us();
+        if (window_start == 0)
+            window_start = now;
+        ++frame_count;
+        if (now - window_start >= 1000000) {
+            warnln("perf: frames/s {}", frame_count);
+            frame_count = 0;
+            window_start = now;
+        }
+    }
 }
 
 void EngineClient::send(JsonObject const& event)
