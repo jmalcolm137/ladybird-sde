@@ -138,7 +138,7 @@ private:
     void toggle_pin_tab(BrowserTab&);
     void move_tab_to_new_window(BrowserTab&);
     void rebuild_tab_order();
-    void rebuild_tabs_menu();
+    void rebuild_tabs_menu(bool structure_changed = false);
     void rebuild_history_menu();
     void show_bookmark_dialog(bool edit_current);
     String bookmark_id_for_url(StringView) const;
@@ -216,6 +216,9 @@ private:
     RefPtr<GUI::Menu> m_tab_context_menu;
     RefPtr<GUI::Menu> m_bookmarks_menu;
     RefPtr<GUI::Menu> m_tabs_menu;
+    // One action per tab, kept between rebuilds: a title change updates the
+    // action (one menu-item update per menu) instead of rebuilding both menus.
+    Vector<NonnullRefPtr<GUI::Action>> m_tabs_menu_actions;
     RefPtr<GUI::Menu> m_tabs_popup_menu;
     RefPtr<GUI::Menu> m_history_menu;
     RefPtr<GUI::Window> m_history_results_window;

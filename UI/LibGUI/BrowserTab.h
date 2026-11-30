@@ -163,6 +163,7 @@ private:
     void add_select_dropdown_items(GUI::Menu&, JsonArray const&, bool in_group = false);
     void add_bookmark_menu_items(GUI::Menu&, Vector<BookmarkEntry> const&);
     void update_site_button();
+    void rebuild_site_menu();
     void request_autocomplete();
     void apply_inline_completion_for_row(size_t row);
     void apply_inline_completion(String const& completion);
@@ -247,6 +248,7 @@ private:
     u64 m_session_window_id { 0 };
     u64 m_request_id { 0 };
     String m_initial_url;
+    String m_site_button_url;
     String m_pending_navigation;
     String m_requested_url;
     String m_title;

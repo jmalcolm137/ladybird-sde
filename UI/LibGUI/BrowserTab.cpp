@@ -239,6 +239,7 @@ BrowserTab::BrowserTab(EngineClient& engine, GUI::Window& window, GUI::Action& b
     site_button.set_icon(m_site_settings_icon);
     site_button.set_tooltip("Site settings"_string);
     site_button.on_menu_request = [this, &site_button] {
+        rebuild_site_menu();
         if (m_site_menu)
             m_site_menu->popup(site_button.screen_relative_rect().bottom_left(), {}, site_button.rect());
     };
@@ -933,6 +934,10 @@ void BrowserTab::update_site_button()
         return;
 
     auto url = current_url();
+    if (url == m_site_button_url)
+        return;
+    m_site_button_url = url;
+
     auto identity = url.is_empty()
         ? SiteIdentity { "No page loaded"_string, {}, {} }
         : site_identity_for_url(url);
@@ -960,7 +965,17 @@ void BrowserTab::update_site_button()
         m_site_button->set_fixed_width(26);
         m_site_button->set_visible(true);
     }
+}
 
+void BrowserTab::rebuild_site_menu()
+{
+    auto url = current_url();
+    auto identity = url.is_empty()
+        ? SiteIdentity { "No page loaded"_string, {}, {} }
+        : site_identity_for_url(url);
+
+    // Built when the button is clicked, not on every URL change: mirroring the
+    // menu to the compositor for each URL event was pure overhead.
     auto menu = GUI::Menu::construct("Site"_string);
     auto add_information = [&](String const& text) {
         auto action = GUI::Action::create(text.bytes_as_string_view(), [](auto&) {});
@@ -1002,8 +1017,10 @@ void BrowserTab::update_site_button()
                     m_forget_permissions_handler(origin);
                 // Rebuilding the menu while it is being activated destroys the popup out of order.
                 Core::deferred_invoke([weak_this = make_weak_ptr()] {
-                    if (auto* tab = weak_this.ptr())
+                    if (auto* tab = weak_this.ptr()) {
+                        tab->m_site_button_url = {};
                         tab->update_site_button();
+                    }
                 });
             }));
         }

@@ -192,6 +192,36 @@ review flow, and the Process Manager.
 `scripts/test-install.sh` installs into a disposable prefix with no `sudo` and
 asserts the frontend, engine, resources, app file, icon, and desktop entry.
 
+## Performance
+
+The chrome must never stall on work the user did not ask for. Two rules the
+frontend follows:
+
+* Menus that mirror browser state are updated, not rebuilt. The Tabs menu keeps
+  one `GUI::Action` per tab and changes only that action's text when a title
+  changes, so a title update reaches the compositor as one menu-item update
+  instead of a full menu rebuild (which mirrored every tab, twice).
+* State-dependent menus that are only read on demand are built when they are
+  opened. The site/settings menu is constructed when its toolbar button is
+  clicked, not on every URL change.
+
+Set `LADYBIRD_SDE_PERF=1` to have the frontend log work that could be felt as a
+stall: engine events taking more than 20 ms, engine writes blocked more than
+5 ms, paints over 8 ms, and the duration of every Tabs-menu rebuild.
+
+Two benchmarks exercise the paths that matter:
+
+```sh
+TABS=40 scripts/perf-tabs.sh      # startup with N tabs: window time, rebuild cost
+scripts/perf-session.sh           # heavy local page: tab switching and scrolling
+```
+
+Reference numbers on this machine (headless compositor, 40 tabs): the window
+maps in ~250 ms and the Tabs-menu rebuilds cost ~20 ms in total, with no single
+rebuild over a few milliseconds. Before the action-reuse and lazy-menu changes
+the same run took ~1.2-1.5 s to show the window and one rebuild blocked the UI
+for a full second while the compositor caught up.
+
 ## Implemented in this milestone
 
 * A real SDE LibGUI window with Serenity window decorations, menus, toolbar,

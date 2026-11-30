@@ -910,7 +910,7 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
             m_engine->request_certificate_info(tab_pointer->tab_id());
     };
     tab->on_tabs_menu_request = [this](GUI::Widget& anchor) {
-        rebuild_tabs_menu();
+        rebuild_tabs_menu(true);
         if (m_tabs_popup_menu)
             m_tabs_popup_menu->popup(anchor.screen_relative_rect().bottom_left(), {}, anchor.rect());
     };
@@ -943,7 +943,7 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
     sync_active_tab_chrome();
     update_action_state();
     update_window_title();
-    rebuild_tabs_menu();
+    rebuild_tabs_menu(true);
     return *tab_pointer;
 }
 
@@ -982,7 +982,7 @@ void BrowserWindow::remove_tab(BrowserTab& tab)
     sync_active_tab_chrome();
     update_action_state();
     update_window_title();
-    rebuild_tabs_menu();
+    rebuild_tabs_menu(true);
 }
 
 GUI::Widget* BrowserWindow::focused_widget() const
@@ -1756,7 +1756,7 @@ void BrowserWindow::rebuild_tab_order()
     if (active && tab_is_live(active))
         m_tab_widget->set_active_widget(active->root().ptr());
     m_reordering_tabs = false;
-    rebuild_tabs_menu();
+    rebuild_tabs_menu(true);
 }
 
 Gfx::Bitmap const* BrowserWindow::tab_icon_for(BrowserTab const& tab) const
@@ -1776,37 +1776,75 @@ void BrowserWindow::update_tab_icon(BrowserTab& tab)
         m_tab_widget->set_tab_icon(*tab.root(), tab_icon_for(tab));
 }
 
-void BrowserWindow::rebuild_tabs_menu()
+static long perf_now_us()
 {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
+}
+
+void BrowserWindow::rebuild_tabs_menu(bool structure_changed)
+{
+    auto perf_start = perf_now_us();
     if (!m_tabs_menu || m_tabs_menu->is_visible()
         || (m_tabs_popup_menu && m_tabs_popup_menu->is_visible()))
         return;
 
-    auto populate = [this](GUI::Menu& menu) {
-        menu.remove_all_actions();
-        for (size_t i = 0; i < m_tabs.size(); ++i) {
-            auto* tab = m_tabs[i].ptr();
-            auto title = tab->display_title();
-            if (title.is_empty())
-                title = tab->current_url();
-            if (title.is_empty())
-                title = "New Tab"_string;
-            auto raw_label = String::formatted("{}  {}", i + 1, title).release_value();
-            auto label = escape_menu_ampersands(raw_label.bytes_as_string_view());
-            menu.add_action(GUI::Action::create(label.bytes_as_string_view(), [this, tab](auto&) {
+    auto label_for = [this](size_t index) -> ByteString {
+        auto* tab = m_tabs[index].ptr();
+        auto title = tab->display_title();
+        if (title.is_empty())
+            title = tab->current_url();
+        if (title.is_empty())
+            title = "New Tab"_string;
+        auto raw_label = String::formatted("{}  {}", index + 1, title).release_value();
+        return escape_menu_ampersands(raw_label.bytes_as_string_view()).to_byte_string();
+    };
+
+    // Reordering and closing shift tabs between indexes, so the actions (which
+    // capture their tab) are recreated then. A title change only updates the
+    // text, which reaches the compositor as one menu-item update per menu.
+    if (structure_changed)
+        m_tabs_menu_actions.clear();
+
+    bool items_changed = structure_changed || m_tabs_menu_actions.size() != m_tabs.size();
+    while (m_tabs_menu_actions.size() > m_tabs.size())
+        m_tabs_menu_actions.take_last();
+
+    for (size_t index = 0; index < m_tabs.size(); ++index) {
+        auto label = label_for(index);
+        if (index == m_tabs_menu_actions.size()) {
+            auto* tab = m_tabs[index].ptr();
+            m_tabs_menu_actions.append(GUI::Action::create(label, [this, tab](auto&) {
                 if (!tab_is_live(tab))
                     return;
                 m_tab_widget->set_active_widget(tab->root().ptr());
                 activate_tab(*tab);
             }));
+            items_changed = true;
+        } else if (m_tabs_menu_actions[index]->text() != label) {
+            m_tabs_menu_actions[index]->set_text(label);
         }
-        menu.add_action(*m_new_tab_action);
-        menu.add_action(*m_close_tab_action);
-    };
-    populate(*m_tabs_menu);
-    if (m_tabs_popup_menu)
-        populate(*m_tabs_popup_menu);
+    }
 
+    if (items_changed) {
+        auto fill = [this](GUI::Menu& menu) {
+            menu.remove_all_actions();
+            for (auto& action : m_tabs_menu_actions)
+                menu.add_action(action);
+            menu.add_action(*m_new_tab_action);
+            menu.add_action(*m_close_tab_action);
+        };
+        fill(*m_tabs_menu);
+        if (m_tabs_popup_menu)
+            fill(*m_tabs_popup_menu);
+    }
+
+    static bool const perf_enabled = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    if (perf_enabled) {
+        static int perf_calls = 0;
+        warnln("perf: rebuild_tabs_menu #{} {} us ({} tabs, structure={} items={})", ++perf_calls, perf_now_us() - perf_start, m_tabs.size(), structure_changed, items_changed);
+    }
 }
 
 void BrowserWindow::close_other_tabs(BrowserTab& keep)

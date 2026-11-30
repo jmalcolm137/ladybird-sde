@@ -15,6 +15,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Palette.h>
 #include <string.h>
+#include <time.h>
 
 namespace LadybirdSDE {
 
@@ -62,8 +63,17 @@ RefPtr<Gfx::Bitmap> WebContentView::snapshot() const
     return cloned.release_value();
 }
 
+static long perf_now_us()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
+}
+
 void WebContentView::paint_event(GUI::PaintEvent& event)
 {
+    static bool const perf_enabled = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    auto perf_start = perf_enabled ? perf_now_us() : 0;
     GUI::Painter painter(*this);
     painter.add_clip_rect(event.rect());
 
@@ -102,6 +112,13 @@ void WebContentView::paint_event(GUI::PaintEvent& event)
     }
 
     m_frame_was_painted = m_frame != nullptr;
+
+    if (perf_start != 0) {
+        auto elapsed = perf_now_us() - perf_start;
+        static int perf_paints = 0;
+        if (elapsed > 8000)
+            warnln("perf: slow paint #{} {} us ({}x{})", ++perf_paints, elapsed, event.rect().width(), event.rect().height());
+    }
 }
 
 void WebContentView::drag_enter_event(GUI::DragEvent& event)

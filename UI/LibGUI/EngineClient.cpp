@@ -40,6 +40,13 @@ static constexpr i64 max_frame_dimension = 16384;
 static constexpr i64 max_frame_slots = 8;
 static constexpr size_t max_frame_mapping_bytes = 256 * MiB;
 
+static long perf_now_us()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
+}
+
 EngineClient::EngineClient(ByteString runtime_directory, ByteString socket_path)
     : m_runtime_directory(move(runtime_directory))
     , m_socket_path(move(socket_path))
@@ -301,6 +308,8 @@ void EngineClient::schedule_disconnect()
 
 void EngineClient::dispatch_line(StringView line)
 {
+    static bool const perf_enabled = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    auto perf_start = perf_enabled ? perf_now_us() : 0;
     auto parsed = JsonParser { line }.parse();
     if (parsed.is_error()) {
         warnln("Ladybird: could not parse engine event: {}", parsed.error());
@@ -342,6 +351,12 @@ void EngineClient::dispatch_line(StringView line)
 
     if (on_event)
         on_event(event);
+
+    if (perf_start != 0) {
+        auto elapsed = perf_now_us() - perf_start;
+        if (elapsed > 20000)
+            warnln("perf: slow engine event {} us ({})", elapsed, *type);
+    }
 }
 
 EngineClient::FrameBuffer* EngineClient::frame_buffer_for_tab(u64 tab_id)
@@ -542,6 +557,8 @@ void EngineClient::flush_writes()
         return;
     }
 
+    static bool const perf_enabled = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    auto perf_start = perf_enabled ? perf_now_us() : 0;
     while (m_write_offset < m_write_buffer.size()) {
         auto result = m_socket->write_some(m_write_buffer.span().slice(m_write_offset));
         if (result.is_error()) {
@@ -577,6 +594,12 @@ void EngineClient::flush_writes()
 
     if (m_write_notifier)
         m_write_notifier->set_enabled(false);
+
+    if (perf_start != 0) {
+        auto elapsed = perf_now_us() - perf_start;
+        if (elapsed > 5000)
+            warnln("perf: slow engine write {} us ({} bytes)", elapsed, m_write_buffer.size());
+    }
 }
 
 void EngineClient::close_socket()
