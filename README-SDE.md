@@ -212,6 +212,9 @@ frontend follows:
 * Each tab's bookmarks bar is built only when that tab can show it. A bookmarks
   update used to create one button and one overflow-menu entry per bookmark for
   every open tab, even though only the active tab's chrome is in the window.
+* Text boxes do not read the clipboard while being constructed. The paste
+  action starts enabled for editable editors and follows clipboard change
+  notifications, so opening tabs never waits on a slow clipboard owner.
 
 Set `LADYBIRD_SDE_PERF=1` to have the frontend log work that could be felt as a
 stall: engine events taking more than 20 ms, engine writes blocked more than

@@ -11,7 +11,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCES="${FLATPAK_SOURCES:-$ROOT/Meta/CMake/flatpak/sources}"
 LIBGUI_REPO="${LIBGUI_REPO:-https://github.com/jmalcolm137/libgui-wayland.git}"
-LIBGUI_COMMIT="${LIBGUI_COMMIT:-bdcfc26451f95713a5f1f154062c1313f149427f}"
+LIBGUI_COMMIT="${LIBGUI_COMMIT:-a04452309a7618a3354b6b30770a06ceaa6fba4d}"
 
 LIBGUI_DIR="$SOURCES/libgui-wayland"
 SERENITY_DIR="$LIBGUI_DIR/serenity"
