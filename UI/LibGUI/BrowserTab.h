@@ -111,6 +111,8 @@ public:
     void set_favicon(StringView path);
     void set_cursor(StringView name);
     void refresh_bookmarks_bar_visibility();
+    void rebuild_bookmarks_bar();
+    void invalidate_bookmarks_bar_layout();
     void set_status(StringView);
     void set_crashed(bool crashed);
     void set_unresponsive(bool unresponsive);
@@ -262,6 +264,8 @@ private:
     String m_bookmarks_bar_mode { "never"_string };
     bool m_bookmarks_bar_hovered { false };
     bool m_has_bookmarks { false };
+    Vector<BookmarkEntry> m_bookmarks;
+    bool m_bookmarks_dirty { false };
     bool m_private { false };
 };
 

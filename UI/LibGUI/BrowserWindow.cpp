@@ -45,6 +45,8 @@
 
 namespace LadybirdSDE {
 
+static long perf_now_us();
+
 class BrowserTabWidget final : public GUI::TabWidget {
     C_OBJECT(BrowserTabWidget)
 public:
@@ -852,7 +854,10 @@ void BrowserWindow::open_startup_urls(Vector<String> const& urls, bool lazy_load
 
 BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool request_engine_tab, bool lazy, u64 session_tab_id)
 {
+    bool const perf = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    auto started = perf ? perf_now_us() : 0;
     auto tab = make<BrowserTab>(*m_engine, *m_window, *m_back_action, *m_forward_action, *m_reload_action, *m_stop_action, *m_bookmark_action, *m_home_action, *m_new_tab_action, *m_downloads_action);
+    auto after_construct = perf ? perf_now_us() : 0;
     auto* tab_pointer = tab.ptr();
     tab->set_window_id(m_id);
     tab->set_initial_url(url);
@@ -920,7 +925,6 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
     m_tabs.append(move(tab));
     tab_pointer->set_bookmarks(m_bookmarks);
     tab_pointer->set_bookmarks_bar_mode(m_session.bookmarks_bar_mode());
-
     // A restored tab that has not loaded yet shows its URL until the page
     // provides a title, matching the reference frontend.
     auto tab_title = lazy && !url.is_empty() ? url : "New Tab"_string;
@@ -946,6 +950,9 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
     update_action_state();
     update_window_title();
     rebuild_tabs_menu(true);
+    if (perf && perf_now_us() - started > 20000)
+        warnln("perf: add_tab lazy={} took {} ms (constructor {} ms)", lazy,
+            (perf_now_us() - started) / 1000, (after_construct - started) / 1000);
     return *tab_pointer;
 }
 
@@ -1073,6 +1080,11 @@ void BrowserWindow::sync_active_tab_chrome()
     if (wanted && !already_attached)
         m_chrome_host->add_child(*wanted);
 
+    // The bookmarks bar is built lazily while a tab is hidden; now that this
+    // tab's chrome is in the window, it can populate itself.
+    if (active)
+        active->refresh_bookmarks_bar_visibility();
+
     m_chrome_host->invalidate_layout();
     if (auto* main_widget = m_window ? m_window->main_widget() : nullptr) {
         main_widget->invalidate_layout();
@@ -1183,14 +1195,19 @@ bool BrowserWindow::tabs_are_provisional() const
 
 void BrowserWindow::apply_restored_tabs(Vector<InitialTab> const& tabs, Optional<size_t> active_tab)
 {
+    bool const perf = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
+    auto started = perf ? perf_now_us() : 0;
     Vector<BrowserTab*> existing;
     existing.ensure_capacity(m_tabs.size());
     for (auto& tab : m_tabs)
         existing.append(tab.ptr());
     for (auto* tab : existing)
         remove_tab(*tab);
+    auto removed = perf ? perf_now_us() : 0;
 
     create_initial_tabs(tabs, active_tab, true);
+    if (perf)
+        warnln("perf: restored {} tabs in {} us (remove {} us)", tabs.size(), perf_now_us() - started, removed - started);
 }
 
 void BrowserWindow::ensure_tab_loaded(BrowserTab& tab)

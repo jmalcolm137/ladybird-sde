@@ -776,6 +776,18 @@ static int bookmark_button_width(String const& title, bool is_folder)
 
 void BrowserTab::set_bookmarks(Vector<BookmarkEntry> const& bookmarks)
 {
+    // Keep the list so the bar can be built when it can actually be seen.
+    // Copying the entries is cheap (their strings are reference counted), while
+    // building a button and an overflow menu entry per bookmark for every tab
+    // is not: with many bookmarks and tabs that is a multi-frame stall.
+    m_bookmarks = bookmarks;
+    m_has_bookmarks = !bookmarks.is_empty();
+    m_bookmarks_dirty = true;
+    refresh_bookmarks_bar_visibility();
+}
+
+void BrowserTab::rebuild_bookmarks_bar()
+{
     Vector<NonnullRefPtr<GUI::Widget>> children;
     m_bookmarks_bar->for_each_child_widget([&](GUI::Widget& child) {
         children.append(child);
@@ -784,21 +796,19 @@ void BrowserTab::set_bookmarks(Vector<BookmarkEntry> const& bookmarks)
     for (auto& child : children)
         m_bookmarks_bar->remove_child(*child);
 
-    if (!bookmarks.is_empty()) {
-        // A stable overflow entry at the leading edge keeps every bookmark
-        // reachable when the bar is narrower than its contents.
-        auto& overflow = m_bookmarks_bar->add<MenuButton>("»"_string);
-        overflow.set_button_style(Gfx::ButtonStyle::Coolbar);
-        overflow.set_fixed_height(22);
-        overflow.set_fixed_width(28);
-        auto overflow_menu = GUI::Menu::construct("Bookmarks"_string);
-        add_bookmark_menu_items(*overflow_menu, bookmarks);
-        overflow.on_menu_request = [&overflow, menu = move(overflow_menu)] {
-            menu->popup(overflow.screen_relative_rect().bottom_left(), {}, overflow.rect());
-        };
-    }
+    // A stable overflow entry at the leading edge keeps every bookmark
+    // reachable when the bar is narrower than its contents.
+    auto& overflow = m_bookmarks_bar->add<MenuButton>("»"_string);
+    overflow.set_button_style(Gfx::ButtonStyle::Coolbar);
+    overflow.set_fixed_height(22);
+    overflow.set_fixed_width(28);
+    auto overflow_menu = GUI::Menu::construct("Bookmarks"_string);
+    add_bookmark_menu_items(*overflow_menu, m_bookmarks);
+    overflow.on_menu_request = [&overflow, menu = move(overflow_menu)] {
+        menu->popup(overflow.screen_relative_rect().bottom_left(), {}, overflow.rect());
+    };
 
-    for (auto const& bookmark : bookmarks) {
+    for (auto const& bookmark : m_bookmarks) {
         auto title = bookmark.title;
         if (bookmark.is_folder)
             title = String::formatted("{} ▸", title).release_value();
@@ -821,17 +831,6 @@ void BrowserTab::set_bookmarks(Vector<BookmarkEntry> const& bookmarks)
             };
         }
     }
-
-    m_has_bookmarks = !bookmarks.is_empty();
-    refresh_bookmarks_bar_visibility();
-    m_top_chrome->invalidate_layout();
-    if (auto* parent = m_top_chrome->parent_widget())
-        parent->invalidate_layout();
-    if (auto* window = m_top_chrome->window()) {
-        if (auto* main_widget = window->main_widget())
-            main_widget->do_layout();
-        window->update();
-    }
 }
 
 void BrowserTab::set_bookmarks_bar_mode(String const& mode)
@@ -852,9 +851,27 @@ void BrowserTab::refresh_bookmarks_bar_visibility()
 {
     bool visible = m_has_bookmarks
         && (m_bookmarks_bar_mode == "always" || (m_bookmarks_bar_mode == "onHover" && m_bookmarks_bar_hovered));
-    if (m_bookmarks_bar->is_visible() == visible)
+
+    // Only the active tab's chrome is attached to the window, so a background
+    // tab's bar is never painted. Defer building it until the tab is selected.
+    bool rebuilt = false;
+    if (visible && m_bookmarks_dirty && m_top_chrome->parent_widget()) {
+        rebuild_bookmarks_bar();
+        m_bookmarks_dirty = false;
+        rebuilt = true;
+    }
+
+    if (m_bookmarks_bar->is_visible() == visible) {
+        if (rebuilt)
+            invalidate_bookmarks_bar_layout();
         return;
+    }
     m_bookmarks_bar->set_visible(visible);
+    invalidate_bookmarks_bar_layout();
+}
+
+void BrowserTab::invalidate_bookmarks_bar_layout()
+{
     m_top_chrome->invalidate_layout();
     if (auto* parent = m_top_chrome->parent_widget())
         parent->invalidate_layout();
