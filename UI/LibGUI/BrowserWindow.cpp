@@ -966,18 +966,19 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
         tab_pointer->set_status("Not loaded"sv);
     }
 
-    if (activate) {
+    if (activate)
         m_tab_widget->set_active_widget(tab_pointer->root().ptr());
-        // A new tab is an address to type, not a page to read.
-        if (url.is_empty() && m_window && m_window->is_visible())
-            tab_pointer->focus_location();
-    }
 
     if (!m_suppress_tab_updates) {
         sync_active_tab_chrome();
         update_action_state();
         update_window_title();
         rebuild_tabs_menu(true);
+        // A new tab is an address to type, not a page to read. Focus only once
+        // the tab's chrome is in the window; focusing a detached address bar
+        // left the window's focus pointing at a widget outside the window.
+        if (activate && url.is_empty() && m_window && m_window->is_visible())
+            tab_pointer->focus_location();
     }
     if (perf && perf_now_us() - started > 20000)
         warnln("perf: add_tab lazy={} took {} ms (chrome build {} ms)", lazy,
@@ -1096,6 +1097,16 @@ void BrowserWindow::sync_active_tab_chrome()
     auto* active = active_tab();
     auto* wanted = active ? active->top_chrome().ptr() : nullptr;
 
+    // The address bar and toolbar live in the per-tab top chrome, which is
+    // detached when another tab becomes active. A window focus that still
+    // points into the old chrome would be outside the window tree on the next
+    // key event, so move it to the new tab's chrome.
+    bool focus_was_in_chrome = false;
+    if (m_window) {
+        if (auto* focused = m_window->focused_widget(); focused && m_chrome_host)
+            focus_was_in_chrome = m_chrome_host->is_ancestor_of(*focused);
+    }
+
     Vector<NonnullRefPtr<GUI::Widget>> existing;
     bool already_attached = false;
     m_chrome_host->for_each_child_widget([&](GUI::Widget& child) {
@@ -1123,6 +1134,11 @@ void BrowserWindow::sync_active_tab_chrome()
     }
     if (m_window)
         m_window->update();
+
+    // Only when the chrome actually changed: adding a background tab must not
+    // select the address text the user is editing.
+    if (focus_was_in_chrome && !already_attached && active)
+        active->focus_location();
 }
 
 void BrowserWindow::activate_tab(BrowserTab& tab)
