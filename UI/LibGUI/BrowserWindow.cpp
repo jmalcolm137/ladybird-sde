@@ -778,10 +778,22 @@ void BrowserWindow::create_initial_tabs(Vector<InitialTab> const& initial_tabs, 
     if (active_index >= initial_tabs.size())
         active_index = initial_tabs.size() - 1;
 
+    // Adding tabs one at a time re-laid out the window and rebuilt the tabs
+    // menu for every tab; doing it once at the end keeps a 40-tab restore from
+    // spending hundreds of milliseconds in layout work.
+    bool const was_suppressed = m_suppress_tab_updates;
+    m_suppress_tab_updates = true;
     for (size_t i = 0; i < initial_tabs.size(); ++i) {
         auto is_active = i == active_index;
         auto& tab = add_tab(initial_tabs[i].url, is_active, is_active || !lazy_load, lazy_load && !is_active, initial_tabs[i].session_tab_id);
         tab.set_pinned(initial_tabs[i].pinned);
+    }
+    m_suppress_tab_updates = was_suppressed;
+    if (!was_suppressed) {
+        sync_active_tab_chrome();
+        update_action_state();
+        update_window_title();
+        rebuild_tabs_menu(true);
     }
 }
 
@@ -848,8 +860,19 @@ void BrowserWindow::open_startup_urls(Vector<String> const& urls, bool lazy_load
     // restored window, as tabs after the restored ones. A lazy load keeps
     // restored tabs from all fetching at once, and leaves the tab the user was
     // already using in front.
+    if (urls.is_empty())
+        return;
+    bool const was_suppressed = m_suppress_tab_updates;
+    m_suppress_tab_updates = true;
     for (size_t i = 0; i < urls.size(); ++i)
         add_tab(urls[i], i == 0 && !lazy_load, true, lazy_load && i != 0);
+    m_suppress_tab_updates = was_suppressed;
+    if (!was_suppressed) {
+        sync_active_tab_chrome();
+        update_action_state();
+        update_window_title();
+        rebuild_tabs_menu(true);
+    }
 }
 
 BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool request_engine_tab, bool lazy, u64 session_tab_id)
@@ -857,7 +880,6 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
     bool const perf = Core::Environment::has("LADYBIRD_SDE_PERF"sv);
     auto started = perf ? perf_now_us() : 0;
     auto tab = make<BrowserTab>(*m_engine, *m_window, *m_back_action, *m_forward_action, *m_reload_action, *m_stop_action, *m_bookmark_action, *m_home_action, *m_new_tab_action, *m_downloads_action);
-    auto after_construct = perf ? perf_now_us() : 0;
     auto* tab_pointer = tab.ptr();
     tab->set_window_id(m_id);
     tab->set_initial_url(url);
@@ -925,6 +947,11 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
     m_tabs.append(move(tab));
     tab_pointer->set_bookmarks(m_bookmarks);
     tab_pointer->set_bookmarks_bar_mode(m_session.bookmarks_bar_mode());
+    // Lazy restored tabs keep only their tab-strip widget until selected; a
+    // tab that is about to load needs its chrome immediately.
+    if (!lazy)
+        tab_pointer->ensure_chrome_built();
+    auto after_chrome = perf ? perf_now_us() : 0;
     // A restored tab that has not loaded yet shows its URL until the page
     // provides a title, matching the reference frontend.
     auto tab_title = lazy && !url.is_empty() ? url : "New Tab"_string;
@@ -946,19 +973,23 @@ BrowserTab& BrowserWindow::add_tab(String const& url, bool activate, bool reques
             tab_pointer->focus_location();
     }
 
-    sync_active_tab_chrome();
-    update_action_state();
-    update_window_title();
-    rebuild_tabs_menu(true);
+    if (!m_suppress_tab_updates) {
+        sync_active_tab_chrome();
+        update_action_state();
+        update_window_title();
+        rebuild_tabs_menu(true);
+    }
     if (perf && perf_now_us() - started > 20000)
-        warnln("perf: add_tab lazy={} took {} ms (constructor {} ms)", lazy,
-            (perf_now_us() - started) / 1000, (after_construct - started) / 1000);
+        warnln("perf: add_tab lazy={} took {} ms (chrome build {} ms)", lazy,
+            (perf_now_us() - started) / 1000, (after_chrome - started) / 1000);
     return *tab_pointer;
 }
 
 void BrowserWindow::close_tab(BrowserTab& tab)
 {
     auto url = tab.current_url();
+    if (url.is_empty())
+        url = tab.initial_url();
     if (!url.is_empty())
         m_session.note_closed_tab(url, tab.display_title(), m_private);
 
@@ -1098,10 +1129,13 @@ void BrowserWindow::activate_tab(BrowserTab& tab)
 {
     if (m_reordering_tabs)
         return;
+    tab.ensure_chrome_built();
     ensure_tab_loaded(tab);
-    sync_active_tab_chrome();
     if (tab.is_attached())
         m_engine->activate_tab(tab.tab_id(), m_id);
+    if (m_suppress_tab_updates)
+        return;
+    sync_active_tab_chrome();
     // A background tab may have received only damage updates. Repaint the
     // complete last frame when it becomes visible again.
     tab.web_view().update();
@@ -1701,7 +1735,10 @@ void BrowserWindow::show_tab_context_menu(BrowserTab& tab, Gfx::IntPoint screen_
 
 void BrowserWindow::duplicate_tab(BrowserTab& tab)
 {
-    add_tab(tab.current_url(), true);
+    auto url = tab.current_url();
+    if (url.is_empty())
+        url = tab.initial_url();
+    add_tab(url, true);
 }
 
 void BrowserWindow::close_tabs_to_the_right(BrowserTab& tab)

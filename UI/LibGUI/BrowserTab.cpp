@@ -191,11 +191,31 @@ static SiteIdentity site_identity_for_url(String const& url)
 BrowserTab::BrowserTab(EngineClient& engine, GUI::Window& window, GUI::Action& back_action, GUI::Action& forward_action, GUI::Action& reload_action, GUI::Action& stop_action, GUI::Action& bookmark_action, GUI::Action& home_action, GUI::Action& new_tab_action, GUI::Action& downloads_action)
     : m_engine(engine)
     , m_root(GUI::Widget::construct())
-    , m_top_chrome(TopChromeWidget::construct())
+    , m_window(&window)
+    , m_back_action(&back_action)
+    , m_forward_action(&forward_action)
+    , m_reload_action(&reload_action)
+    , m_stop_action(&stop_action)
+    , m_bookmark_action(&bookmark_action)
+    , m_home_action(&home_action)
+    , m_new_tab_action(&new_tab_action)
+    , m_downloads_action(&downloads_action)
 {
     m_title = "New Tab"_string;
-
     m_root->set_layout<GUI::VerticalBoxLayout>(GUI::Margins { 0 }, 0);
+}
+
+void BrowserTab::ensure_chrome_built()
+{
+    if (m_chrome_built)
+        return;
+    m_chrome_built = true;
+    build_chrome();
+}
+
+void BrowserTab::build_chrome()
+{
+    m_top_chrome = TopChromeWidget::construct();
     m_top_chrome->set_fill_with_background_color(true);
     m_top_chrome->set_layout<GUI::VerticalBoxLayout>(GUI::Margins { 0 }, 0);
     m_top_chrome->set_preferred_height(GUI::SpecialDimension::Fit);
@@ -204,14 +224,14 @@ BrowserTab::BrowserTab(EngineClient& engine, GUI::Window& window, GUI::Action& b
     auto& toolbar_container = m_top_chrome->add<GUI::ToolbarContainer>();
     m_toolbar = toolbar_container.add<GUI::Toolbar>();
 
-    m_toolbar->add_action(back_action);
-    m_toolbar->add_action(forward_action);
-    m_toolbar->add_action(reload_action);
-    m_toolbar->add_action(stop_action);
-    m_toolbar->add_action(bookmark_action);
-    m_toolbar->add_action(home_action);
-    m_toolbar->add_action(new_tab_action);
-    m_toolbar->add_action(downloads_action);
+    m_toolbar->add_action(*m_back_action);
+    m_toolbar->add_action(*m_forward_action);
+    m_toolbar->add_action(*m_reload_action);
+    m_toolbar->add_action(*m_stop_action);
+    m_toolbar->add_action(*m_bookmark_action);
+    m_toolbar->add_action(*m_home_action);
+    m_toolbar->add_action(*m_new_tab_action);
+    m_toolbar->add_action(*m_downloads_action);
     m_toolbar->add_separator();
 
     // Toolbar rule: the site indicator is always immediately left of the
@@ -532,7 +552,7 @@ BrowserTab::BrowserTab(EngineClient& engine, GUI::Window& window, GUI::Action& b
     // applications when the browser is minimized or covered. Attaching it to
     // the window's main widget and removing it from layout lets it float over
     // the bookmark bar, tab strip, and page.
-    if (auto* overlay_parent = window.main_widget()) {
+    if (auto* overlay_parent = m_window ? m_window->main_widget() : nullptr) {
         overlay_parent->add_child(*m_autocomplete_overlay);
         if (overlay_parent->layout())
             overlay_parent->layout()->remove_widget(*m_autocomplete_overlay);
@@ -544,6 +564,20 @@ BrowserTab::BrowserTab(EngineClient& engine, GUI::Window& window, GUI::Action& b
 
     set_zoom_level(1.0);
     update_site_button();
+
+    if (!m_pending_status.is_empty())
+        m_statusbar->set_text(m_pending_status);
+
+    // A restored tab can be selected before the engine reports its URL; show
+    // the address it was saved with rather than an empty bar.
+    auto location_text = m_current_url.is_empty() ? m_initial_url : m_current_url;
+    if (!location_text.is_empty()) {
+        m_location_box->set_text(location_text.bytes_as_string_view(), GUI::AllowCallback::No);
+        m_last_location_text = location_text;
+        m_inline_base_query = location_text;
+    }
+
+    refresh_bookmarks_bar_visibility();
 }
 
 BrowserTab::~BrowserTab()
@@ -556,8 +590,10 @@ BrowserTab::~BrowserTab()
         if (auto* parent = m_autocomplete_overlay->parent_widget())
             parent->remove_child(*m_autocomplete_overlay);
     }
-    if (auto* parent = m_top_chrome->parent_widget())
-        parent->remove_child(*m_top_chrome);
+    if (m_top_chrome) {
+        if (auto* parent = m_top_chrome->parent_widget())
+            parent->remove_child(*m_top_chrome);
+    }
     auto close_aux_window = [](RefPtr<GUI::Window>& aux) {
         if (!aux)
             return;
@@ -591,6 +627,8 @@ StringView BrowserTab::button_name(GUI::MouseButton button)
 
 Gfx::IntSize BrowserTab::content_size() const
 {
+    if (!m_web_view)
+        return { 1024, 768 };
     auto size = m_web_view->size();
     if (size.is_empty())
         return { 1024, 768 };
@@ -613,6 +651,7 @@ Gfx::IntSize BrowserTab::device_pixel_content_size() const
 
 void BrowserTab::create_engine_tab(u64 request_id, String const& url, bool private_tab)
 {
+    ensure_chrome_built();
     m_request_id = request_id;
     m_initial_url = url;
     m_requested_url = url;
@@ -623,6 +662,7 @@ void BrowserTab::create_engine_tab(u64 request_id, String const& url, bool priva
 
 void BrowserTab::attach_tab_id(u64 tab_id)
 {
+    ensure_chrome_built();
     m_tab_id = tab_id;
     m_engine_tab_requested = true;
     m_lazy = false;
@@ -719,6 +759,7 @@ void BrowserTab::go_forward()
 
 void BrowserTab::focus_location()
 {
+    ensure_chrome_built();
     if (Core::Environment::has("LADYBIRD_SDE_TEST_LOG_FOCUS"sv))
         warnln("focus location");
 
@@ -728,6 +769,7 @@ void BrowserTab::focus_location()
 
 void BrowserTab::show_find_bar()
 {
+    ensure_chrome_built();
     m_find_bar->set_visible(true);
     if (auto* parent = m_find_bar->parent_widget())
         parent->invalidate_layout();
@@ -740,6 +782,8 @@ void BrowserTab::show_find_bar()
 
 void BrowserTab::hide_find_bar()
 {
+    if (!m_chrome_built)
+        return;
     m_find_bar->set_visible(false);
     if (auto* parent = m_find_bar->parent_widget())
         parent->invalidate_layout();
@@ -849,6 +893,9 @@ void BrowserTab::set_bookmarks_bar_hovered(bool hovered)
 
 void BrowserTab::refresh_bookmarks_bar_visibility()
 {
+    if (!m_bookmarks_bar || !m_top_chrome)
+        return;
+
     bool visible = m_has_bookmarks
         && (m_bookmarks_bar_mode == "always" || (m_bookmarks_bar_mode == "onHover" && m_bookmarks_bar_hovered));
 
@@ -872,6 +919,8 @@ void BrowserTab::refresh_bookmarks_bar_visibility()
 
 void BrowserTab::invalidate_bookmarks_bar_layout()
 {
+    if (!m_top_chrome)
+        return;
     m_top_chrome->invalidate_layout();
     if (auto* parent = m_top_chrome->parent_widget())
         parent->invalidate_layout();
@@ -896,9 +945,11 @@ void BrowserTab::set_loading(bool loading)
     if (m_loading == loading)
         return;
     m_loading = loading;
-    if (loading)
-        m_web_view->set_crashed(false);
-    m_statusbar->set_text(loading ? "Loading..."_string : String {});
+    if (m_chrome_built) {
+        if (loading)
+            m_web_view->set_crashed(false);
+        m_statusbar->set_text(loading ? "Loading..."_string : String {});
+    }
     if (on_loading_change)
         on_loading_change(loading);
 }
@@ -911,6 +962,13 @@ void BrowserTab::set_history(bool can_go_back, bool can_go_forward)
 
 void BrowserTab::set_url(String const& url)
 {
+    // A lazy restored tab has no address bar yet; it is filled from the saved
+    // URL when the chrome is built.
+    if (!m_chrome_built) {
+        m_current_url = url;
+        return;
+    }
+
     // A loading page, a redirect or a restored tab must not replace the text
     // the user is typing, nor close the completion list they are using.
     if (m_location_box->is_focused() && m_location_edited) {
@@ -1080,6 +1138,8 @@ void BrowserTab::update_input_method_state(bool enabled, Optional<Gfx::IntRect> 
 
 void BrowserTab::refresh_text_input_state()
 {
+    if (!m_chrome_built)
+        return;
     auto& seat = LibWM::WaylandClient::the().seat();
     auto* window = m_root->window();
     auto* focused = window ? window->focused_widget() : nullptr;
@@ -1124,6 +1184,8 @@ void BrowserTab::refresh_text_input_state()
 void BrowserTab::set_autocomplete_results(u64 request_id, JsonArray const& items, bool)
 {
     if (request_id != m_autocomplete_request_id)
+        return;
+    if (!m_chrome_built)
         return;
 
     // A result that arrives after the location box lost focus must not reopen
@@ -1237,6 +1299,8 @@ static String inline_completion_for_suggestion(String const& query, StringView s
 
 void BrowserTab::apply_inline_completion(String const& completion)
 {
+    if (!m_location_box)
+        return;
     if (completion.bytes_as_string_view().length() <= m_inline_base_query.bytes_as_string_view().length())
         return;
 
@@ -1292,7 +1356,7 @@ void BrowserTab::clear_inline_completion()
 
 void BrowserTab::request_autocomplete()
 {
-    if (!is_attached())
+    if (!m_chrome_built || !is_attached())
         return;
 
     auto query = m_inline_completion_active
@@ -1331,6 +1395,8 @@ void BrowserTab::hide_autocomplete()
 
 void BrowserTab::accept_autocomplete()
 {
+    if (!m_chrome_built)
+        return;
     auto selection = m_autocomplete_table ? m_autocomplete_table->selection().first() : GUI::ModelIndex {};
     if (!selection.is_valid()) {
         hide_autocomplete();
@@ -1408,12 +1474,18 @@ void BrowserTab::set_favicon(StringView base64_png)
 
 void BrowserTab::set_cursor(StringView name)
 {
-    m_web_view->set_page_cursor(name);
+    if (m_web_view)
+        m_web_view->set_page_cursor(name);
 }
 
 void BrowserTab::set_status(StringView text)
 {
-    m_statusbar->set_override_text(text.is_empty() ? Optional<String> {} : String::from_utf8(text).release_value());
+    auto value = text.is_empty() ? String {} : String::from_utf8(text).release_value();
+    if (!m_statusbar) {
+        m_pending_status = move(value);
+        return;
+    }
+    m_statusbar->set_override_text(value.is_empty() ? Optional<String> {} : move(value));
 }
 
 
@@ -1424,14 +1496,16 @@ String BrowserTab::current_url() const
 
 void BrowserTab::set_crashed(bool crashed)
 {
-    m_web_view->set_crashed(crashed);
+    if (m_web_view)
+        m_web_view->set_crashed(crashed);
     if (crashed)
         set_status("The page crashed. Click the page to reload."sv);
 }
 
 void BrowserTab::set_unresponsive(bool unresponsive)
 {
-    m_web_view->set_unresponsive(unresponsive);
+    if (m_web_view)
+        m_web_view->set_unresponsive(unresponsive);
     set_status(unresponsive ? "The page is not responding. Click the banner to reload."sv : ""sv);
 }
 
@@ -1492,6 +1566,7 @@ void BrowserTab::add_context_menu_items(GUI::Menu& menu, JsonArray const& items)
 
 void BrowserTab::show_context_menu(JsonArray const& items, Gfx::IntPoint view_position)
 {
+    ensure_chrome_built();
     auto menu = GUI::Menu::construct("Context Menu"_string);
     add_context_menu_items(*menu, items);
 
@@ -1583,7 +1658,7 @@ void BrowserTab::run_drag(JsonArray const& items)
 
 void BrowserTab::request_find()
 {
-    if (!is_attached())
+    if (!m_chrome_built || !is_attached())
         return;
     if (!m_find_box || m_find_box->text().is_empty()) {
         m_engine.find_in_page(m_tab_id, String {});
@@ -1637,6 +1712,7 @@ void BrowserTab::add_select_dropdown_items(GUI::Menu& menu, JsonArray const& ite
 
 void BrowserTab::show_select_dropdown(Gfx::IntPoint position, i32 minimum_width, JsonArray const& items)
 {
+    ensure_chrome_built();
     auto menu = GUI::Menu::construct("Select Dropdown"_string);
     menu->set_minimum_width(minimum_width);
     add_select_dropdown_items(*menu, items);

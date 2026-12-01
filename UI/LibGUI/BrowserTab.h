@@ -57,8 +57,20 @@ public:
     ~BrowserTab();
 
     NonnullRefPtr<GUI::Widget> root() const { return m_root; }
-    NonnullRefPtr<GUI::Widget> top_chrome() const { return m_top_chrome; }
-    WebContentView& web_view() const { return *m_web_view; }
+    NonnullRefPtr<GUI::Widget> top_chrome()
+    {
+        ensure_chrome_built();
+        return *m_top_chrome;
+    }
+    WebContentView& web_view()
+    {
+        ensure_chrome_built();
+        return *m_web_view;
+    }
+    // Lazy restored tabs keep only their tab-strip widget until they are first
+    // selected; building the toolbar, address bar and page view for every
+    // restored tab made session restore stall.
+    void ensure_chrome_built();
 
     u64 tab_id() const { return m_tab_id; }
     u64 request_id() const { return m_request_id; }
@@ -177,9 +189,22 @@ private:
     void accept_autocomplete();
     void move_autocomplete_selection(int delta);
 
+    void build_chrome();
+
     EngineClient& m_engine;
     NonnullRefPtr<GUI::Widget> m_root;
-    NonnullRefPtr<GUI::Widget> m_top_chrome;
+    RefPtr<GUI::Widget> m_top_chrome;
+    GUI::Window* m_window { nullptr };
+    GUI::Action* m_back_action { nullptr };
+    GUI::Action* m_forward_action { nullptr };
+    GUI::Action* m_reload_action { nullptr };
+    GUI::Action* m_stop_action { nullptr };
+    GUI::Action* m_bookmark_action { nullptr };
+    GUI::Action* m_home_action { nullptr };
+    GUI::Action* m_new_tab_action { nullptr };
+    GUI::Action* m_downloads_action { nullptr };
+    bool m_chrome_built { false };
+    String m_pending_status;
     RefPtr<GUI::Toolbar> m_toolbar;
     RefPtr<GUI::Button> m_site_button;
     RefPtr<Gfx::Bitmap const> m_tabs_icon;

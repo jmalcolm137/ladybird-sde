@@ -260,6 +260,7 @@ private:
     };
     Vector<RecentHistoryEntry> m_recent_history;
     bool m_reordering_tabs { false };
+    bool m_suppress_tab_updates { false };
     bool m_always_on_top { false };
     HashMap<u64, BrowserTab*> m_pending_session_tab_requests;
     String m_bookmarks_bar_mode { "never"_string };
