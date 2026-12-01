@@ -204,10 +204,19 @@ frontend follows:
 * State-dependent menus that are only read on demand are built when they are
   opened. The site/settings menu is constructed when its toolbar button is
   clicked, not on every URL change.
+* Restored tabs are built lazily. A background tab in a restored session keeps
+  only its tab-strip widget; its toolbar, address bar, find bar and page view are
+  created the first time it is selected. Adding a batch of tabs also defers the
+  window layout and Tabs-menu rebuild to the end, so restoring 40 tabs builds
+  them in about 7 ms instead of a few hundred milliseconds.
+* Each tab's bookmarks bar is built only when that tab can show it. A bookmarks
+  update used to create one button and one overflow-menu entry per bookmark for
+  every open tab, even though only the active tab's chrome is in the window.
 
 Set `LADYBIRD_SDE_PERF=1` to have the frontend log work that could be felt as a
 stall: engine events taking more than 20 ms, engine writes blocked more than
-5 ms, paints over 8 ms, and the duration of every Tabs-menu rebuild.
+5 ms, paints over 8 ms, slow tab additions, the duration of every Tabs-menu
+rebuild, and the time to build a restored session.
 
 Two benchmarks exercise the paths that matter:
 
@@ -223,11 +232,12 @@ on a fully animated page (4,000 animated elements) dropped from ~54% of a core
 to ~7%, leaving the UI thread free for input and chrome work.
 
 Reference numbers on this machine (headless compositor, 40 tabs): the window
-maps in a few hundred milliseconds (0.2-1.0 s depending on machine load, median
-~0.45 s) and the Tabs-menu rebuilds cost ~20-30 ms in total, with no single
-rebuild over a few milliseconds. Before the action-reuse and lazy-menu changes
-the same run took ~1.2-1.5 s to show the window and one rebuild blocked the UI
-for a full second while the compositor caught up.
+maps in about 0.3 s, the Tabs-menu rebuilds cost ~12 ms in total, and restoring
+a 40-tab session builds the tabs in ~7 ms. Before the action-reuse and
+lazy-menu changes the same startup took ~1.2-1.5 s to show the window and one
+rebuild blocked the UI for a full second while the compositor caught up; before
+lazy tab chrome a restore spent a few hundred milliseconds building every tab
+(several seconds when a platform text box's clipboard fetch stalled).
 
 ## Implemented in this milestone
 
