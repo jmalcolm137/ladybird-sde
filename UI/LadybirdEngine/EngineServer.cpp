@@ -1866,6 +1866,8 @@ static StringView bookmarks_bar_to_string(WebView::ShowBookmarksBar value)
         return "never"sv;
     case WebView::ShowBookmarksBar::OnHover:
         return "onHover"sv;
+    case WebView::ShowBookmarksBar::OnNewTabPage:
+        return "onNewTabPage"sv;
     }
     VERIFY_NOT_REACHED();
 }
@@ -1990,6 +1992,8 @@ void EngineServer::handle_set_show_bookmarks_bar(JsonObject const& command)
         mode = WebView::ShowBookmarksBar::Never;
     else if (*value == "onHover"sv)
         mode = WebView::ShowBookmarksBar::OnHover;
+    else if (*value == "onNewTabPage"sv)
+        mode = WebView::ShowBookmarksBar::OnNewTabPage;
     else
         return;
 

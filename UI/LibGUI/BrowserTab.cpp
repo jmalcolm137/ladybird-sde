@@ -696,6 +696,7 @@ void BrowserTab::navigate(String const& url)
     m_inline_base_query = url;
     m_last_location_text = url;
     hide_autocomplete();
+    refresh_bookmarks_bar_visibility();
 
     if (is_attached()) {
         m_engine.navigate(m_tab_id, url, true);
@@ -896,8 +897,12 @@ void BrowserTab::refresh_bookmarks_bar_visibility()
     if (!m_bookmarks_bar || !m_top_chrome)
         return;
 
+    auto bar_url = m_current_url.is_empty() ? m_initial_url : m_current_url;
+    bool on_new_tab_page = bar_url == "about:newtab"sv;
     bool visible = m_has_bookmarks
-        && (m_bookmarks_bar_mode == "always" || (m_bookmarks_bar_mode == "onHover" && m_bookmarks_bar_hovered));
+        && (m_bookmarks_bar_mode == "always"
+            || (m_bookmarks_bar_mode == "onHover" && m_bookmarks_bar_hovered)
+            || (m_bookmarks_bar_mode == "onNewTabPage" && on_new_tab_page));
 
     // Only the active tab's chrome is attached to the window, so a background
     // tab's bar is never painted. Defer building it until the tab is selected.
@@ -974,12 +979,14 @@ void BrowserTab::set_url(String const& url)
     if (m_location_box->is_focused() && m_location_edited) {
         m_current_url = url;
         update_site_button();
+        refresh_bookmarks_bar_visibility();
         return;
     }
 
     hide_autocomplete();
     m_location_edited = false;
     m_current_url = url;
+    refresh_bookmarks_bar_visibility();
 
     if (m_location_box->text() != url.to_byte_string()) {
         // Programmatic update: do not treat it as a user edit.

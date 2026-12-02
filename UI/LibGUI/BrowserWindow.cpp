@@ -436,6 +436,7 @@ void BrowserWindow::create_actions()
     add_bookmarks_bar_mode("&Always"sv, "always"sv);
     add_bookmarks_bar_mode("&Never"sv, "never"sv);
     add_bookmarks_bar_mode("On &Hover"sv, "onHover"sv);
+    add_bookmarks_bar_mode("Only on the &New Tab Page"sv, "onNewTabPage"sv);
 
     m_close_tab_action = GUI::Action::create("&Close Tab"sv, { Mod_Ctrl, Key_W }, close_tab_icon, [this](auto&) {
         if (auto* tab = active_tab())
