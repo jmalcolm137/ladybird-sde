@@ -84,6 +84,10 @@ not_in_log() {
     ! grep -q "GET $1" "$WORK/server.log" 2>/dev/null
 }
 
+not_in_frontend_log() {
+    ! grep -qE "url event tab=[0-9]+: $1" "$WORK/frontend.log" 2>/dev/null
+}
+
 click() {
     WAYLAND_DISPLAY="$SOCK" XDG_RUNTIME_DIR="$RUNTIME_DIR" "$VI" \
         --move "$1" "$2" --sleep 120 --button 0x110 press --sleep 40 --button 0x110 release --sleep 300 >/dev/null 2>&1
@@ -275,9 +279,11 @@ done
 start_frontend session-regression-a || exit 1
 sleep 2
 click 500 500
-wait_for_log /d.html 10
-check "restored active tab loads the last URL" $?
-not_in_log /a.html; check "restored background tab stays lazy" $?
+# A restored page comes from the session snapshot; it need not hit the network
+# again, so the frontend's URL event is the oracle.
+wait_for_url "$URL/d.html" 10
+check "restored active tab restores the last URL" $?
+not_in_frontend_log "$URL/a.html"; check "restored background tab stays lazy" $?
 sleep 1
 chord 56 105   # Alt+Left
 HISTORY_OK=0
@@ -293,11 +299,11 @@ chord 29 117   # Ctrl+PageDown: next tab
 wait_for_log /a.html 5 && LAZY_OK=1
 if [[ "$LAZY_OK" == 0 ]]; then
     chord 29 15   # Ctrl+Tab fallback
-    wait_for_log /a.html 5 && LAZY_OK=1
+    wait_for_url "$URL/a.html" 5 && LAZY_OK=1
 fi
 if [[ "$LAZY_OK" == 0 ]]; then
     click 320 310
-    wait_for_log /a.html 8 && LAZY_OK=1
+    wait_for_url "$URL/a.html" 8 && LAZY_OK=1
 fi
 [[ "$LAZY_OK" == 1 ]]; check "activating a lazy tab loads it" $?
 # Guard against a shutdown crash in the frame-buffer teardown.
@@ -334,7 +340,7 @@ WINDOW_COUNT_CHECK="$(sql "$DB" "select count(*) from Sessions where kind=0;")"
 : > "$WORK/server.log"
 start_frontend session-regression-b || exit 1
 sleep 2
-wait_for_log /a.html 10
+wait_for_url "$URL/a.html" 10
 A_LOADED=$?
 # The second window restores its own (new-tab) page; only the first window hits the test server.
 [ "$A_LOADED" = 0 ]; check "both windows restore and load" $?
