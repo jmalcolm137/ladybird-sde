@@ -180,7 +180,7 @@ public:
     bool can_view_source() const { return m_state.can_view_source; }
     void report_website_issue() { HubConnection::the().async_view_report_website_issue(view_id()); }
     void request_accessibility_tree() { HubConnection::the().async_view_request_accessibility_tree(view_id()); }
-    void perform_accessibility_action(i64 node_id, String action) { HubConnection::the().async_view_perform_accessibility_action(view_id(), node_id, move(action)); }
+    void perform_accessibility_action(i64 node_id, String action, Optional<double> value = {}) { HubConnection::the().async_view_perform_accessibility_action(view_id(), node_id, move(action), value); }
     void clear_node_picker() { HubConnection::the().async_view_clear_node_picker(view_id()); }
     bool is_node_picker_active() const { return m_state.is_node_picker_active; }
     void node_picker_hover(Web::DevicePixelPoint device_pixel_point) { HubConnection::the().async_view_node_picker_hover(view_id(), move(device_pixel_point)); }
@@ -246,6 +246,10 @@ public:
     Optional<u64> keep_state_for_discarding();
     void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
     void decline_discard() { HubConnection::the().async_view_decline_discard(view_id()); }
+    // If the user may unload the tab, the views of the other tabs they unload along with it, so that its process can
+    // exit.
+    Optional<Vector<u64>> other_tabs_to_unload_with();
+    void unload_by_user() { HubConnection::the().async_view_unload_by_user(view_id()); }
     // NB: A tab may go away after the connection to the Hub, which takes the state along with it then.
     static void forget_state_of_discarded_tab(u64 discarded_tab_state_id)
     {
@@ -414,6 +418,7 @@ public:
     decltype(Hub::View::on_cancel_permission_prompt) on_cancel_permission_prompt;
     decltype(Hub::View::on_request_passkey_choice) on_request_passkey_choice;
     decltype(Hub::View::on_request_security_key_prompt) on_request_security_key_prompt;
+    decltype(Hub::View::on_update_phone_prompt) on_update_phone_prompt;
     decltype(Hub::View::on_dismiss_passkey_prompt) on_dismiss_passkey_prompt;
     decltype(Hub::View::on_request_pin) on_request_pin;
     decltype(Hub::View::on_show_passkey_message) on_show_passkey_message;

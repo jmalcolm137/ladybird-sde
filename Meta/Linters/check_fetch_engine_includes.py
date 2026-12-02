@@ -26,14 +26,17 @@ GENERATED_HEADERS = {
     "AK/Debug.h",
     "LibCore/BrowserVersion.h",
     "LibCore/Export.h",
+    "LibFetch/ContentBlockerRustFFI.h",
     "LibHTTP/Cookie/CookieCodecs.h",
     "LibTextCodec/Export.h",
     "LibURL/RustFFI.h",
     "LibFetch/Export.h",
+    "LibWebCommon/Bindings/PerformanceNavigationTiming.h",
     "LibWebCommon/Bindings/SecurityPolicyViolationEvent.h",
     "LibWebCommon/Export.h",
     "LibWebCommon/MixedContent/ProhibitsMixedSecurityContextsCodecs.h",
     "LibWebCommon/UpgradeInsecureRequests/InsecureRequestsPolicyCodecs.h",
+    "LibWebCommon/WebDriver/BiDiCodecs.h",
 }
 
 CHECKED_SUFFIXES = {".cpp", ".h"}

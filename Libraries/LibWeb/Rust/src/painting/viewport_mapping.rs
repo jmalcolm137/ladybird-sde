@@ -13,8 +13,8 @@ use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_read::PaintRead;
 use crate::painting::style_queries;
 use crate::painting::visual_context::{
-    ClipBehavior, ContextRef, IncludeVisualViewportTransform, SpatialNodeIndex, VISUAL_VIEWPORT_NODE_INDEX,
-    VisualContextTree, WorldTransforms,
+    ClipBehavior, ContextRef, IncludeVisualViewportTransform, SpatialNodeIndex, SpatialNodeTransforms,
+    VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms,
 };
 use crate::painting::visual_context::{basic_shapes, node_values};
 use crate::render_state::DocumentHost;
@@ -150,14 +150,24 @@ impl<'a> ViewportMapping<'a> {
         space: ViewportSpace,
     ) -> Option<CssPixelRect> {
         let overflow_clip = node_values::overflow_clip_rect(arena, node);
-        let clip_path_bounds =
-            basic_shapes::compute_basic_shape_clip_path_data(arena, node, 1.0).map(|(_, bounds, _)| {
+        let clip_path_bounds = basic_shapes::compute_basic_shape_clip_path_data(arena, node, 1.0)
+            .map(|(_, bounds, _)| {
                 CssPixelRect::new(
                     CssPixels::from_integer(bounds.x.into()),
                     CssPixels::from_integer(bounds.y.into()),
                     CssPixels::from_integer(bounds.width.into()),
                     CssPixels::from_integer(bounds.height.into()),
                 )
+            })
+            .or_else(|| {
+                let style = arena.node_style_if_live(node)?;
+                if !style_queries::clip_path_is_url(style.mask()) {
+                    return None;
+                }
+                let area = crate::painting::svg_masking::css_box_clip_path_mask_area(arena, node)?;
+                Some(area.translated_by(
+                    crate::painting::paintable_geometry::absolute_border_box_rect(arena, node).location(),
+                ))
             });
         let clip = match (overflow_clip, clip_path_bounds) {
             (Some(overflow_clip), Some(clip_path_bounds)) => overflow_clip.intersected(clip_path_bounds),
@@ -218,7 +228,7 @@ impl<'a> ViewportMapping<'a> {
             y: point.y.to_float() * pixel_ratio,
         };
         if space == ViewportSpace::LayoutViewport {
-            let visual_viewport_transform = transforms.world_transforms.local[VISUAL_VIEWPORT_NODE_INDEX.0 as usize];
+            let visual_viewport_transform = transforms.world_transforms.local_matrix(VISUAL_VIEWPORT_NODE_INDEX);
             screen_point = visual_viewport_transform.extract_2d_affine().map_point(screen_point);
         }
         let local = transforms.tree.transform_point_for_hit_test(

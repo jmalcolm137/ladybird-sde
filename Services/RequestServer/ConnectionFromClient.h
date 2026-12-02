@@ -28,6 +28,7 @@
 #include <RequestServer/IsPrivate.h>
 #include <RequestServer/RequestClientEndpoint.h>
 #include <RequestServer/RequestServerEndpoint.h>
+#include <RequestServer/RequestType.h>
 #include <RequestServer/SiteBinding.h>
 
 namespace RequestServer {
@@ -85,7 +86,7 @@ public:
 private:
     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, IsPrivate, SiteBinding, ConnectionMap&, RequestTransferLeaseMap&, Optional<HTTP::DiskCache&>);
 
-    bool may_use_network_isolation_key(HTTP::NetworkIsolationKey const&, URL::URL const* request_url = nullptr) const;
+    bool may_use_network_isolation_key(HTTP::NetworkIsolationKey const&) const;
 
     virtual Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString) override;
     virtual Messages::RequestServer::GetClientIdResponse get_client_id() override;
@@ -99,7 +100,7 @@ private:
     virtual void resolve_host(u64 lookup_id, ByteString host) override;
     virtual void look_up_known_hsts_host(u64 lookup_id, String host) override;
 
-    virtual void websocket_connect(u64 websocket_id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, u64 originating_page_id, HTTP::Cookie::SameSiteContext) override;
+    virtual void websocket_connect(u64 websocket_id, URL::URL, Optional<HTTP::NetworkIsolationKey>, ByteString, Vector<ByteString>, Vector<ByteString>, Vector<HTTP::Header>, u64 originating_page_id, HTTP::Cookie::SameSiteContext, HTTP::Cookie::IncludeCredentials) override;
     virtual void websocket_send(u64 websocket_id, bool, ByteBuffer) override;
     virtual void websocket_send_shared(u64 websocket_id, bool, Core::AnonymousBuffer) override;
     virtual void websocket_close(u64 websocket_id, u16, ByteString) override;
@@ -108,6 +109,7 @@ private:
     static int on_timeout_callback(void*, long timeout_ms, void* user_data);
     bool is_live_request_id(u64 request_id) const;
     void cancel_owned_work();
+    void remove_completed_request_later(u64 request_id, RequestType);
     void check_active_requests();
     void complete_aia_fetch(void* easy_handle, int result_code);
     void fail_websocket(u64 websocket_id, Requests::WebSocket::Error);

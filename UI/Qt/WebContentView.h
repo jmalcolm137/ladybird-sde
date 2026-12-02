@@ -305,6 +305,8 @@ private:
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
     void deregister_accessibility_interfaces();
     QHash<i64, AccessibilityInterface*> m_accessibility_elements;
+    i64 m_caret_node_id { -1 };
+    int m_caret_offset { -1 };
     friend class WebContentViewAccessible;
 #endif
 
@@ -370,6 +372,11 @@ private:
     NativeGestureState m_native_gesture_state { NativeGestureState::None };
 
 #ifdef AK_OS_MACOS
+    void track_scroll_gesture_as_swipe(Web::MouseEvent const&, u64 appkit_gesture);
+    void show_swipe_indicator(bool swipes_back, qreal progress);
+    void confirm_swipe_indicator();
+    void hide_swipe_indicator(bool swipes_back);
+
     NativeTextEditingBindings m_native_text_editing_bindings;
 
     // The end of a flick's fingers, held back while the momentum AppKit said would follow it has yet to begin.
@@ -399,6 +406,13 @@ private:
 
     void* m_iosurface_layer { nullptr };
     void* m_page_dim_layer { nullptr };
+    void* m_swipe_indicator_layer { nullptr };
+    enum class SwipeIndicatorState : u8 {
+        Hidden,
+        Shown,
+        Activated,
+    };
+    SwipeIndicatorState m_swipe_indicator_state { SwipeIndicatorState::Hidden };
 
     // The Compositor commits the page's frames into a remote layer, which this layer shows by the ID of its context.
     static bool can_host_remote_layers();

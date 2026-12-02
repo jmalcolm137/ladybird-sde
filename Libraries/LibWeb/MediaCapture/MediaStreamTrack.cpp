@@ -57,10 +57,12 @@ static Optional<Gfx::IntSize> h264_byte_stream_size(ReadonlyBytes data)
     return {};
 }
 
-// Used to size replacement black frames when a track with an encoded source is disabled.
-static Optional<Gfx::IntSize> key_frame_size(Media::CodecID codec_id, ReadonlyBytes data)
+Optional<Gfx::IntSize> key_frame_size(EncodedVideoFrame const& frame)
 {
-    switch (codec_id) {
+    if (!frame.is_key_frame)
+        return {};
+    auto data = frame.data;
+    switch (frame.codec_id) {
     case Media::CodecID::VP8: {
         // RFC 6386, 9.1: A key frame's 3-byte frame tag, whose lowest bit is 0, is followed by the start code
         // 0x9d 0x01 0x2a and by the width and the height, each the lower 14 bits of a 16-bit little-endian field.
@@ -381,6 +383,7 @@ GC::Ref<MediaStreamTrack> MediaStreamTrack::clone() const
     track_clone->m_constraints = m_constraints;
     // 7. Set trackClone's [[Settings]] to a clone of track's [[Settings]].
     track_clone->m_settings = m_settings;
+    track_clone->m_platform_device_id = m_platform_device_id;
 
     // Initialize the remaining internal slots to match the source track.
     track_clone->m_enabled = m_enabled;
@@ -414,8 +417,9 @@ GC::Ref<MediaStreamTrack> MediaStreamTrack::clone() const
     return track_clone;
 }
 
-void MediaStreamTrack::set_media_devices(Badge<MediaDevices>, MediaDevices& media_devices)
+void MediaStreamTrack::set_media_devices(Badge<MediaDevices>, MediaDevices& media_devices, Utf16String platform_device_id)
 {
+    m_platform_device_id = move(platform_device_id);
     m_media_devices = media_devices;
 }
 
@@ -431,7 +435,7 @@ bool MediaStreamTrack::is_video() const
 
 Optional<Utf16String> MediaStreamTrack::device_id() const
 {
-    return m_settings.device_id;
+    return m_platform_device_id;
 }
 
 u32 MediaStreamTrack::sample_rate_hz() const
@@ -514,10 +518,9 @@ void MediaStreamTrack::remove_detached_video_sinks()
 void MediaStreamTrack::deliver_video_frame(EncodedVideoFrame const& frame)
 {
     remove_detached_video_sinks();
-    if (frame.is_key_frame) {
-        if (auto size = key_frame_size(frame.codec_id, frame.data); size.has_value())
-            m_encoded_video_size = size;
-    }
+    // NB: This sizes the black frames that stand in for the source's while the track is disabled.
+    if (auto size = key_frame_size(frame); size.has_value())
+        m_encoded_video_size = size;
     m_last_encoded_video_timestamp = frame.timestamp;
     m_last_encoded_video_time = MonotonicTime::now();
 

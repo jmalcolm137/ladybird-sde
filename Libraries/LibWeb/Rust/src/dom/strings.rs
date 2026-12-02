@@ -83,7 +83,7 @@ impl FlyStringField {
     ///
     /// The field must be one that holds a live AK::Utf16FlyString, and nothing may borrow its code units.
     #[inline(always)]
-    pub(super) unsafe fn replace(&self, value: ak::Utf16FlyString) -> ak::Utf16FlyString {
+    pub(crate) unsafe fn replace(&self, value: ak::Utf16FlyString) -> ak::Utf16FlyString {
         // SAFETY: Guaranteed by the caller: the field holds a reference to a live string, which passes to the caller,
         //         and takes over the reference of `value`.
         unsafe { ak::Utf16FlyString::from_raw_owned(core::ptr::replace(self.0.get(), value.into_raw())) }
@@ -207,7 +207,7 @@ impl StringField {
     ///
     /// The field must be one C++ holds a live AK::Utf16String in, and nothing may borrow its code units.
     #[inline(always)]
-    pub(super) unsafe fn replace(&self, value: ak::Utf16String) -> ak::Utf16String {
+    pub(crate) unsafe fn replace(&self, value: ak::Utf16String) -> ak::Utf16String {
         // SAFETY: Guaranteed by the caller: the field holds a reference to a live string, which passes to the caller,
         //         and takes over the reference of `value`.
         unsafe { ak::Utf16String::from_raw_owned(core::ptr::replace(self.0.get(), value.into_raw())) }
@@ -413,7 +413,7 @@ pub fn units_hash(units: &Utf16StringUnits<'_>) -> u32 {
 
 /// The number of code units of a string, and the code units.
 #[inline(always)]
-fn code_units(units: Utf16StringUnits<'_>) -> (usize, impl Iterator<Item = u16> + '_) {
+pub(super) fn code_units(units: Utf16StringUnits<'_>) -> (usize, impl Iterator<Item = u16> + '_) {
     let (narrow, wide): (&[u8], &[u16]) = match units {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => (units, &[]),
         Utf16StringUnits::Utf16(units) => (&[], units),
@@ -423,7 +423,7 @@ fn code_units(units: Utf16StringUnits<'_>) -> (usize, impl Iterator<Item = u16> 
 }
 
 /// The code units of `units` from `start`, up to but not including `end`, which are clamped to its length.
-pub(super) fn units_slice(units: Utf16StringUnits<'_>, start: usize, end: usize) -> Utf16StringUnits<'_> {
+pub(crate) fn units_slice(units: Utf16StringUnits<'_>, start: usize, end: usize) -> Utf16StringUnits<'_> {
     let clamp = |length: usize| (start.min(length), end.min(length).max(start.min(length)));
     match units {
         Utf16StringUnits::Ascii(units) => {
@@ -432,7 +432,14 @@ pub(super) fn units_slice(units: Utf16StringUnits<'_>, start: usize, end: usize)
         }
         Utf16StringUnits::Latin1(units) => {
             let (start, end) = clamp(units.len());
-            Utf16StringUnits::Latin1(&units[start..end])
+            let units = &units[start..end];
+            // NB: Part of a string with non-ASCII code units may hold none of them, and ASCII code units are never
+            //     Latin-1 units.
+            if units.is_ascii() {
+                Utf16StringUnits::Ascii(units)
+            } else {
+                Utf16StringUnits::Latin1(units)
+            }
         }
         Utf16StringUnits::Utf16(units) => {
             let (start, end) = clamp(units.len());

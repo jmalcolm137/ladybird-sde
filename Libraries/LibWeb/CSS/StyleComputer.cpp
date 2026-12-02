@@ -35,13 +35,11 @@
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/CSSStyleRule.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
-#include <LibWeb/CSS/ContainerQuery.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
 #include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/FontFace.h>
 #include <LibWeb/CSS/FontFaceState.h>
-#include <LibWeb/CSS/HypotheticalElement.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
@@ -359,7 +357,7 @@ void StyleComputer::record_transition_stabilization_baseline(DOM::AbstractElemen
 // passes.
 void StyleComputer::record_transition_baseline_for_later_passes(DOM::AbstractElement abstract_element, InstalledStyle const& before_change_style) const
 {
-    if (abstract_element.style_scope().rule_cache().has_size_container_queries || document().is_in_style_stabilization_feedback_epoch())
+    if (abstract_element.style_scope().rule_cache().has_size_container_queries() || document().is_in_style_stabilization_feedback_epoch())
         record_transition_stabilization_baseline(abstract_element, before_change_style);
 }
 
@@ -817,7 +815,7 @@ static Optional<double> collect_dimension_attribute(Vector<PresentationalHint>& 
     if (!attribute.has_value())
         return {};
 
-    double unclamped_value;
+    double unclamped_value = 0;
     auto parsed_value = HTML::parse_dimension_value(*attribute, unclamped_value);
     if (!parsed_value)
         return {};
@@ -1112,10 +1110,24 @@ Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties
         if (is<HTML::HTMLImageElement>(element) || is<HTML::HTMLVideoElement>(element) || is<HTML::HTMLInputElement>(element))
             collect_aspect_ratio_from_dimension_values(properties, width, height);
     }
-    HashTable<CSS::PropertyID> seen_properties;
-    for (size_t i = properties.size(); i > 0; --i) {
-        if (seen_properties.set(properties[i - 1].property_id) != AK::HashSetResult::InsertedNewEntry)
-            properties.remove(i - 1);
+    if (properties.size() > 1) {
+        if (properties.size() <= 16) {
+            for (size_t i = properties.size(); i > 0; --i) {
+                auto property_id = properties[i - 1].property_id;
+                for (size_t j = i; j < properties.size(); ++j) {
+                    if (properties[j].property_id == property_id) {
+                        properties.remove(i - 1);
+                        break;
+                    }
+                }
+            }
+        } else {
+            HashTable<CSS::PropertyID> seen_properties;
+            for (size_t i = properties.size(); i > 0; --i) {
+                if (seen_properties.set(properties[i - 1].property_id) != AK::HashSetResult::InsertedNewEntry)
+                    properties.remove(i - 1);
+            }
+        }
     }
     // Which properties a hint decides is a fact about the element, and this is the one place that
     // knows it: mapping the attributes needs the element fully built, and for a table cell it needs
@@ -1421,7 +1433,7 @@ StyleRecordID StyleComputer::install_computed_style_inputs(Layout::BegunRead con
 
 RefPtr<ComputedValues const> StyleComputer::engine_transient_pseudo_element_style(Layout::BegunRead const& read, DOM::Element const& element, StyleEngine::DemandedPseudoElement pseudo_element, StyleAtomID highlight_name)
 {
-    auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(m_style_engine.host(), &read, element.style_node_id().value(), StyleEngine::PseudoElementRecordDemand::ReadOnly, pseudo_element, highlight_name.value());
+    auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(m_style_engine.host(), &read, element.style_node_id().value(), to_underlying(StyleEngine::PseudoElementRecordDemand::ReadOnly), to_underlying(pseudo_element), highlight_name.value());
     InstalledStyle const style { answer.record.host_record };
     if (!style)
         return {};

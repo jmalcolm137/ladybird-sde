@@ -16,7 +16,9 @@
 use crate::display_list::commands::SpatialNodeIndex;
 use crate::host::FfiVisualAnimationTargetKind;
 use crate::ipc_types::Compositing_DisplayListWindow;
-use crate::visual_context::{ScrollData, SpatialData, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms};
+use crate::visual_context::{
+    ScrollData, SpatialData, SpatialNodeTransforms, VISUAL_VIEWPORT_NODE_INDEX, VisualContextTree, WorldTransforms,
+};
 use libgfx_rust::{AffineTransform, FloatPoint, FloatRect, FloatSize, IntSize, multiply_affine};
 use std::sync::Arc;
 
@@ -220,7 +222,8 @@ impl<'a> PlacedSpaces<'a> {
             }
         }
         let mut moves_without_a_recording = vec![false; tree.spatial_nodes.len()];
-        for index in 0..tree.spatial_nodes.len() {
+        // A node that took a freed slot can sit below its parent's slot, so the slots are not in the order of the tree.
+        tree.visit_spatial_nodes_parents_first(|index| {
             let node = &tree.spatial_nodes[index];
             let parent_moves = index != VISUAL_VIEWPORT_NODE_INDEX.0 as usize
                 && moves_without_a_recording
@@ -235,7 +238,7 @@ impl<'a> PlacedSpaces<'a> {
                 SpatialData::Scroll(_) | SpatialData::BackfaceVisibility(_) | SpatialData::Dead => false,
             };
             moves_without_a_recording[index] = parent_moves || moves_on_its_own;
-        }
+        });
         Self {
             tree,
             world,

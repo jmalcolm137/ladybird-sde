@@ -15,6 +15,9 @@
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/GeneratedPagesLoader.h>
+#include <LibFetch/Loader/LocalResources.h>
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/HSTSPreloadData.h>
@@ -23,8 +26,6 @@
 #include <LibURL/Parser.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
-#include <LibWeb/Loader/ContentBlocker.h>
-#include <LibWeb/Loader/GeneratedPagesLoader.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -419,69 +420,31 @@ void ResourceLoader::handle_about_load_request(Fetch::Engine::NetworkLoadRequest
 
     dbgln_if(SPAM_DEBUG, "Loading about: URL {}", url);
 
-    auto response_headers = HTTP::HeaderList::create({
-        { "Content-Type"sv, "text/html; charset=UTF-8"sv },
-    });
-
     // FIXME: Implement timing info for about requests.
     Requests::RequestTimingInfo timing_info {};
 
-    auto serialized_path = URL::percent_decode(url.serialize_path());
-    auto target_file = ByteString::formatted("{}.html", serialized_path);
-
-    auto about_directory = MUST(Core::Resource::load_from_uri("resource://ladybird/about-pages"_string));
-    if (about_directory->children().contains_slow(target_file.view())) {
-        auto resource = Core::Resource::load_from_uri(ByteString::formatted("resource://ladybird/about-pages/{}", target_file));
-        if (!resource.is_error()) {
-            auto const& buffer = resource.value()->data();
-            ReadonlyBytes data(buffer.data(), buffer.size());
-            on_resource(data, timing_info, response_headers);
-            return;
-        }
+    auto page = load_about_page(url);
+    if (page.is_error()) {
+        on_error(page.release_error());
+        return;
     }
-
-    on_error(ByteString::formatted("No such about page: {}", serialized_path));
+    on_resource(page.value().data.bytes(), timing_info, *page.value().response_headers);
 }
 
 template<typename ResourceHandler, typename ErrorHandler>
 void ResourceLoader::handle_resource_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error)
 {
-    auto const& url = request.url().value();
-
-    auto resource = Core::Resource::load_from_uri(url.serialize());
+    auto resource = load_resource(request.url().value());
     if (resource.is_error()) {
-        on_error(ByteString::formatted("{}", resource.error()));
-        return;
-    }
-
-    auto resource_value = resource.release_value();
-
-    // When resource URI is a directory use file directory loader to generate response
-    if (resource_value->is_directory()) {
-        auto directory_url = URL::Parser::basic_parse(resource_value->file_url());
-        VERIFY(directory_url.has_value());
-
-        auto maybe_response = load_file_directory_page(directory_url.release_value());
-        if (maybe_response.is_error()) {
-            on_error(ByteString::formatted("{}", maybe_response.error()));
-            return;
-        }
-
-        FileLoadResult load_result {
-            .data = maybe_response.value().bytes(),
-            .response_headers = HTTP::HeaderList::create({ { "Content-Type"sv, "text/html"sv } }),
-        };
-        on_resource(load_result);
+        on_error(resource.release_error());
         return;
     }
 
     // FIXME: Implement timing info for resource requests.
-    Requests::RequestTimingInfo timing_info {};
-
     FileLoadResult load_result {
-        .data = resource_value->data(),
-        .response_headers = response_headers_for_file(url.file_path(), resource_value->data().size(), resource_value->modified_time()),
-        .timing_info = timing_info,
+        .data = resource.value().data.bytes(),
+        .response_headers = resource.value().response_headers,
+        .timing_info = {},
     };
     on_resource(load_result);
 }
@@ -590,6 +553,7 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
 
         NetworkRequestEnd network_request_end {
             .request_id = network_transport->request_id(),
+            .transport_id = network_transport->id(),
             .total_size = total_size,
             .network_error = network_error,
         };
@@ -614,17 +578,6 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
     return network_transport;
 }
 
-static NonnullRefPtr<HTTP::HeaderList const> headers_with_normalized_values(HTTP::HeaderList const& headers)
-{
-    if (all_of(headers, [](auto const& header) { return HTTP::is_header_value(header.value); }))
-        return headers;
-
-    auto normalized_headers = HTTP::HeaderList::create();
-    for (auto const& header : headers)
-        normalized_headers->append_with_normalized_name({ header.name, HTTP::normalize_header_value(header.value) });
-    return normalized_headers;
-}
-
 RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::NetworkLoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
 {
     // FIXME: We could put this request in a queue until the client connection is re-established.
@@ -638,7 +591,7 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
         ? Requests::RequestClient::CacheMissNotification::Yes
         : Requests::RequestClient::CacheMissNotification::No;
     auto originating_page_id = request.originating_page_id().map([](auto page_id) { return page_id.value(); }).value_or(0);
-    auto headers = headers_with_normalized_values(request.headers());
+    auto headers = request.headers().with_normalized_values();
     auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key());
     if (!protocol_request) {
         log_failure(request, "Failed to initiate load"sv);

@@ -12,7 +12,6 @@ ladybird_test_suite(LibWeb)
 
 set(TEST_SOURCES
     TestBlobBytes.cpp
-    TestContentBlocker.cpp
     TestCSSDecodeBytes.cpp
     TestCSSIDSpeed.cpp
     TestCSSPropertyList.cpp
@@ -22,7 +21,6 @@ set(TEST_SOURCES
     TestFetchBodyStream.cpp
     TestFetchController.cpp
     TestFetchControllerRegistry.cpp
-    TestFetchManualRedirects.cpp
     TestFetchResponse.cpp
     TestFetchTaskDestination.cpp
     TestFetchURL.cpp

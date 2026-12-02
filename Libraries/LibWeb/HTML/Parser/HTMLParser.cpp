@@ -19,7 +19,6 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/DOM/Attr.h>
@@ -405,8 +404,7 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for_rust_parser(Utf16FlyString 
         if (html_element && html_element->is_form_associated_element() && !html_element->is_form_associated_custom_element()) {
             if ((!html_element->is_listed() || !html_element->has_attribute(HTML::AttributeNames::form))
                 && &intended_parent.root() == &form_element->root()) {
-                html_element->set_form(form_element.ptr());
-                html_element->set_parser_inserted({});
+                DOM::RustFFI::rust_html_associate_with_parser_form(html_element, form_element.ptr());
             }
         }
     }
@@ -1357,8 +1355,10 @@ GC::Ref<DOM::Element> HTMLParser::create_element_for(Utf16FlyString const& local
         if (html_element->is_form_associated_element() && !html_element->is_form_associated_custom_element()) {
             // 20. If element is a resettable element and not a form-associated custom element, then invoke its reset algorithm.
             //     (This initializes the element's value and checkedness based on the element's attributes.)
+            // NB: libweb_rust invokes the reset algorithm, which the class of the element defines in either language, see
+            //     Rust/src/html/form_controls.rs.
             if (html_element->is_resettable())
-                html_element->reset_algorithm();
+                DOM::RustFFI::rust_html_run_reset_algorithm(html_element);
         }
     }
 
@@ -1582,17 +1582,19 @@ public:
             case RustFfiHtmlFragmentOperationKind::OpenElement:
             case RustFfiHtmlFragmentOperationKind::AppendVoidElement: {
                 auto element = MUST(DOM::create_element(document, Utf16FlyString::from_raw(operation.tag_name), Namespace::HTML, {}, {}, false, registry));
-                element->ensure_attribute_capacity(operation.length);
-                for (auto const& attribute : attributes.slice(operation.start, operation.length)) {
-                    auto is_ascii = attribute.value_is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
-                    auto value = with_code_units(attribute.value_start, attribute.value_length, [&](auto code_units) {
-                        return utf16_string_from_span(code_units, is_ascii);
-                    });
-                    element->append_attribute(DOM::QualifiedName { attribute_name(attribute), {}, {} }, move(value));
+                if (operation.length > 0) {
+                    element->ensure_attribute_capacity(operation.length);
+                    for (auto const& attribute : attributes.slice(operation.start, operation.length)) {
+                        auto is_ascii = attribute.value_is_ascii ? IsKnownToBeASCII::Yes : IsKnownToBeASCII::No;
+                        auto value = with_code_units(attribute.value_start, attribute.value_length, [&](auto code_units) {
+                            return utf16_string_from_span(code_units, is_ascii);
+                        });
+                        element->append_attribute(DOM::QualifiedName { attribute_name(attribute), {}, {} }, move(value));
+                    }
                 }
                 auto& html_element = as<HTMLElement>(*element);
                 if (html_element.is_form_associated_element() && html_element.is_resettable())
-                    html_element.reset_algorithm();
+                    DOM::RustFFI::rust_html_run_reset_algorithm(&html_element);
                 append(element);
                 if (operation.kind == RustFfiHtmlFragmentOperationKind::OpenElement)
                     parents.append(element);
@@ -1968,629 +1970,51 @@ GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& documen
     return document.relevant_settings_object().realm().create<HTMLParser>(document, scripting_mode, input, encoding, EncodingConfidence::Irrelevant);
 }
 
-enum class AttributeMode {
-    No,
-    Yes,
-};
-
-template<OneOf<Utf8View, Utf16View> ViewType>
-static Utf16String escape_string(ViewType const& string, AttributeMode attribute_mode)
-{
-    // https://html.spec.whatwg.org/multipage/parsing.html#escapingString
-    Utf16StringBuilder builder;
-    for (auto code_point : string) {
-        // 1. Replace any occurrence of the "&" character by the string "&amp;".
-        if (code_point == '&')
-            builder.append_ascii("&amp;"sv);
-        // 2. Replace any occurrences of the U+00A0 NO-BREAK SPACE character by the string "&nbsp;".
-        else if (code_point == 0xA0)
-            builder.append_ascii("&nbsp;"sv);
-        // 3. Replace any occurrences of the "<" character by the string "&lt;".
-        else if (code_point == '<')
-            builder.append_ascii("&lt;"sv);
-        // 4. Replace any occurrences of the ">" character by the string "&gt;".
-        else if (code_point == '>')
-            builder.append_ascii("&gt;"sv);
-        // 5. If the algorithm was invoked in the attribute mode, then replace any occurrences of the """ character by the string "&quot;".
-        else if (code_point == '"' && attribute_mode == AttributeMode::Yes)
-            builder.append_ascii("&quot;"sv);
-        else
-            builder.append_code_point(code_point);
-    }
-    return builder.to_string();
-}
-
 // https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+// NB: libweb_rust runs the algorithm, see Rust/src/dom/html_serialization.rs.
 Utf16String HTMLParser::serialize_html_fragment(DOM::Node const& node, SerializableShadowRoots serializable_shadow_roots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>> shadow_roots, DOM::FragmentSerializationMode fragment_serialization_mode)
 {
-    // NOTE: Steps in this function are jumbled a bit to accommodate the Element.outerHTML API.
-    //       When called with FragmentSerializationMode::Outer, we will serialize the element itself,
-    //       not just its children.
-
-    // 2. Let s be a string, and initialize it to the empty string.
-    Utf16StringBuilder builder;
-
-    auto serialize_element = [&](DOM::Element const& element) {
-        // If current node is an element in the HTML namespace, the MathML namespace, or the SVG namespace, then let tagname be current node's local name.
-        // Otherwise, let tagname be current node's qualified name.
-        Utf16FlyString tag_name;
-
-        if (element.namespace_uri().has_value() && element.namespace_uri()->is_one_of(Namespace::HTML, Namespace::MathML, Namespace::SVG))
-            tag_name = element.local_name();
-        else
-            tag_name = element.qualified_name();
-
-        // Append a U+003C LESS-THAN SIGN character (<), followed by tagname.
-        builder.append_ascii('<');
-        builder.append(tag_name.view());
-
-        // If current node's is value is not null, and the element does not have an is attribute in its attribute list,
-        // then append the string " is="",
-        // followed by current node's is value escaped as described below in attribute mode,
-        // followed by a U+0022 QUOTATION MARK character (").
-        if (element.is_value().has_value() && !element.has_attribute(AttributeNames::is)) {
-            builder.append_ascii(" is=\""sv);
-            builder.append(escape_string(element.is_value()->view(), AttributeMode::Yes));
-            builder.append_ascii('"');
-        }
-
-        // For each attribute that the element has,
-        // append a U+0020 SPACE character,
-        // the attribute's serialized name as described below,
-        // a U+003D EQUALS SIGN character (=),
-        // a U+0022 QUOTATION MARK character ("),
-        // the attribute's value, escaped as described below in attribute mode,
-        // and a second U+0022 QUOTATION MARK character (").
-        element.for_each_attribute([&](DOM::Attr const& attribute) {
-            builder.append_ascii(' ');
-
-            // An attribute's serialized name for the purposes of the previous paragraph must be determined as follows:
-            // -> If the attribute has no namespace:
-            if (!attribute.namespace_uri().has_value()) {
-                // The attribute's serialized name is the attribute's local name.
-                builder.append(attribute.local_name().view());
-            }
-            // -> If the attribute is in the XML namespace:
-            else if (attribute.namespace_uri() == Namespace::XML) {
-                // The attribute's serialized name is the string "xml:" followed by the attribute's local name.
-                builder.append_ascii("xml:"sv);
-                builder.append(attribute.local_name().view());
-            }
-            // -> If the attribute is in the XMLNS namespace and the attribute's local name is xmlns:
-            else if (attribute.namespace_uri() == Namespace::XMLNS && attribute.local_name() == u"xmlns"sv) {
-                // The attribute's serialized name is the string "xmlns".
-                builder.append_ascii("xmlns"sv);
-            }
-            // -> If the attribute is in the XMLNS namespace and the attribute's local name is not xmlns:
-            else if (attribute.namespace_uri() == Namespace::XMLNS) {
-                // The attribute's serialized name is the string "xmlns:" followed by the attribute's local name.
-                builder.append_ascii("xmlns:"sv);
-                builder.append(attribute.local_name().view());
-            }
-            // -> If the attribute is in the XLink namespace:
-            else if (attribute.namespace_uri() == Namespace::XLink) {
-                // The attribute's serialized name is the string "xlink:" followed by the attribute's local name.
-                builder.append_ascii("xlink:"sv);
-                builder.append(attribute.local_name().view());
-            }
-            // -> If the attribute is in some other namespace:
-            else {
-                // The attribute's serialized name is the attribute's qualified name.
-                builder.append(attribute.name().view());
-            }
-
-            builder.append_ascii("=\""sv);
-            auto attribute_value = attribute.value();
-            builder.append(escape_string(attribute_value.utf16_view(), AttributeMode::Yes));
-            builder.append_ascii('"');
-        });
-
-        // Append a U+003E GREATER-THAN SIGN character (>).
-        builder.append_ascii('>');
-
-        // If current node serializes as void, then continue on to the next child node at this point.
-        if (element.serializes_as_void())
-            return IterationDecision::Continue;
-
-        // Append the value of running the HTML fragment serialization algorithm with current node,
-        // serializableShadowRoots, and shadowRoots (thus recursing into this algorithm for that node),
-        // followed by a U+003C LESS-THAN SIGN character (<),
-        // a U+002F SOLIDUS character (/),
-        // tagname again,
-        // and finally a U+003E GREATER-THAN SIGN character (>).
-        builder.append(serialize_html_fragment(element, serializable_shadow_roots, shadow_roots));
-        builder.append_ascii("</"sv);
-        builder.append(tag_name.view());
-        builder.append_ascii('>');
-
-        return IterationDecision::Continue;
-    };
-
-    if (fragment_serialization_mode == DOM::FragmentSerializationMode::Outer) {
-        serialize_element(as<DOM::Element>(node));
-        return builder.to_string();
-    }
-
-    // The algorithm takes as input a DOM Element, Document, or DocumentFragment referred to as the node.
-    VERIFY(node.is_element() || node.is_document() || node.is_document_fragment());
-    GC::Ref<DOM::Node const> actual_node = node;
-
-    if (is<DOM::Element>(node)) {
-        auto const& element = as<DOM::Element>(node);
-
-        // 1. If the node serializes as void, then return the empty string.
-        //    (NOTE: serializes as void is defined only on elements in the spec)
-        if (element.serializes_as_void())
-            return {};
-
-        // 3. If the node is a template element, then let the node instead be the template element's template contents (a DocumentFragment node).
-        //    (NOTE: This is out of order of the spec to avoid another dynamic cast. The second step just creates a string builder, so it shouldn't matter)
-        if (is<HTML::HTMLTemplateElement>(element))
-            actual_node = as<HTML::HTMLTemplateElement>(element).content();
-
-        // 4. If current node is a shadow host, then:
-        if (element.is_shadow_host()) {
-            // 1. Let shadow be current node's shadow root.
-            auto shadow = element.shadow_root();
-
-            // 2. If one of the following is true:
-            //    - serializableShadowRoots is true and shadow's serializable is true; or
-            //    - shadowRoots contains shadow,
-            if ((serializable_shadow_roots == SerializableShadowRoots::Yes && shadow->serializable())
-                || any_of(shadow_roots, [&](auto& entry) { return entry == shadow; })) {
-                // then:
-                // 1. Append "<template shadowrootmode="".
-                builder.append_ascii("<template shadowrootmode=\""sv);
-
-                // 2. If shadow's mode is "open", then append "open". Otherwise, append "closed".
-                builder.append_ascii(shadow->mode() == Web::DOM::ShadowRootMode::Open ? "open"sv : "closed"sv);
-
-                // 3. Append """.
-                builder.append_ascii('"');
-
-                // 4. If shadow's delegates focus is set, then append " shadowrootdelegatesfocus=""".
-                if (shadow->delegates_focus())
-                    builder.append_ascii(" shadowrootdelegatesfocus=\"\""sv);
-
-                // 5. If shadow's serializable is set, then append " shadowrootserializable=""".
-                if (shadow->serializable())
-                    builder.append_ascii(" shadowrootserializable=\"\""sv);
-
-                // 6. If shadow's slot assignment is "manual", then append " shadowrootslotassignment="manual"".
-                if (shadow->slot_assignment() == Web::DOM::SlotAssignmentMode::Manual)
-                    builder.append(" shadowrootslotassignment=\"manual\""sv);
-
-                // 7. If shadow's clonable is set, then append " shadowrootclonable=""".
-                if (shadow->clonable())
-                    builder.append_ascii(" shadowrootclonable=\"\""sv);
-
-                // 7. Let shouldAppendRegistryAttribute be the result of running these steps:
-                auto should_append_registry_attribute = [&] {
-                    // 1. Let documentRegistry be shadow's node document's custom element registry.
-                    auto document_registry = shadow->document().custom_element_registry();
-
-                    // 2. Let shadowRegistry be shadow's custom element registry.
-                    auto shadow_registry = shadow->custom_element_registry();
-
-                    // 3. If documentRegistry is null and shadowRegistry is null, then return false.
-                    if (!document_registry && !shadow_registry)
-                        return false;
-
-                    // 4. If documentRegistry is a global custom element registry and shadowRegistry is a global custom
-                    //    element registry, then return false.
-                    if (is_a_global_custom_element_registry(document_registry) && is_a_global_custom_element_registry(shadow_registry))
-                        return false;
-
-                    // 5. Return true.
-                    return true;
-                }();
-
-                // 8. If shouldAppendRegistryAttribute is true, then append " shadowrootcustomelementregistry=""".
-                if (should_append_registry_attribute)
-                    builder.append_ascii(" shadowrootcustomelementregistry=\"\""sv);
-
-                // 9. Append ">".
-                builder.append_ascii('>');
-
-                // 10. Append the value of running the HTML fragment serialization algorithm with shadow,
-                //    serializableShadowRoots, and shadowRoots (thus recursing into this algorithm for that element).
-                builder.append(serialize_html_fragment(*shadow, serializable_shadow_roots, shadow_roots));
-
-                // 11. Append "</template>".
-                builder.append_ascii("</template>"sv);
-            }
-        }
-    }
-
-    // 5. For each child node of the node, in tree order, run the following steps:
-    actual_node->for_each_child([&](DOM::Node& current_node) {
-        // 1. Let current node be the child node being processed.
-
-        // 2. Append the appropriate string from the following list to s:
-
-        if (is<DOM::Element>(current_node)) {
-            // -> If current node is an Element
-            auto& element = as<DOM::Element>(current_node);
-            serialize_element(element);
-            return IterationDecision::Continue;
-        }
-
-        if (is<DOM::Text>(current_node)) {
-            // -> If current node is a Text node
-            auto& text_node = as<DOM::Text>(current_node);
-            auto* parent = current_node.parent();
-
-            if (is<HTML::HTMLElement>(parent)) {
-                auto& parent_element = as<HTML::HTMLElement>(*parent);
-
-                // If the parent of current node is a style, script, xmp, iframe, noembed, noframes, or plaintext element,
-                // or if the parent of current node is a noscript element and scripting is enabled for the node, then append the value of current node's data IDL attribute literally.
-                if (parent_element.local_name().is_one_of(HTML::TagNames::style, HTML::TagNames::script, HTML::TagNames::xmp, HTML::TagNames::iframe, HTML::TagNames::noembed, HTML::TagNames::noframes, HTML::TagNames::plaintext)
-                    || (parent_element.local_name() == HTML::TagNames::noscript && !parent_element.is_scripting_disabled())) {
-                    builder.append(text_node.data().utf16_view());
-                    return IterationDecision::Continue;
-                }
-            }
-
-            // Otherwise, append the value of current node's data IDL attribute, escaped as described below.
-            builder.append(escape_string(text_node.data().utf16_view(), AttributeMode::No));
-        }
-
-        if (is<DOM::Comment>(current_node)) {
-            // -> If current node is a Comment
-            auto& comment_node = as<DOM::Comment>(current_node);
-
-            // Append the literal string "<!--" (U+003C LESS-THAN SIGN, U+0021 EXCLAMATION MARK, U+002D HYPHEN-MINUS, U+002D HYPHEN-MINUS),
-            // followed by the value of current node's data IDL attribute, followed by the literal string "-->" (U+002D HYPHEN-MINUS, U+002D HYPHEN-MINUS, U+003E GREATER-THAN SIGN).
-            builder.append_ascii("<!--"sv);
-            builder.append(comment_node.data().utf16_view());
-            builder.append_ascii("-->"sv);
-            return IterationDecision::Continue;
-        }
-
-        if (is<DOM::ProcessingInstruction>(current_node)) {
-            // -> If current node is a ProcessingInstruction
-            auto& processing_instruction_node = as<DOM::ProcessingInstruction>(current_node);
-
-            // Append "<?", followed by the value of current node's target, U+0020 SPACE, the value of
-            // current node's data, and "?>".
-            // FIXME: Use "?>" as the processing instruction terminator.
-            builder.append_ascii("<?"sv);
-            builder.append(processing_instruction_node.target().view());
-            builder.append_ascii(' ');
-            builder.append(processing_instruction_node.data().utf16_view());
-            builder.append_ascii('>');
-            return IterationDecision::Continue;
-        }
-
-        if (is<DOM::DocumentType>(current_node)) {
-            // -> If current node is a DocumentType
-            auto& document_type_node = as<DOM::DocumentType>(current_node);
-
-            // Append the literal string "<!DOCTYPE" (U+003C LESS-THAN SIGN, U+0021 EXCLAMATION MARK, U+0044 LATIN CAPITAL LETTER D, U+004F LATIN CAPITAL LETTER O,
-            // U+0043 LATIN CAPITAL LETTER C, U+0054 LATIN CAPITAL LETTER T, U+0059 LATIN CAPITAL LETTER Y, U+0050 LATIN CAPITAL LETTER P, U+0045 LATIN CAPITAL LETTER E),
-            // followed by a space (U+0020 SPACE), followed by the value of current node's name IDL attribute, followed by the literal string ">" (U+003E GREATER-THAN SIGN).
-            builder.append_ascii("<!DOCTYPE "sv);
-            builder.append(document_type_node.name().view());
-            builder.append_ascii('>');
-            return IterationDecision::Continue;
-        }
-
-        return IterationDecision::Continue;
-    });
-
-    // 6. Return s.
-    return builder.to_string();
+    static_assert(sizeof(GC::Ref<DOM::ShadowRoot>) == sizeof(DOM::Node*));
+    auto markup = DOM::RustFFI::rust_dom_html_fragment_serialization(&node, serializable_shadow_roots == SerializableShadowRoots::Yes,
+        const_cast<DOM::Node const**>(reinterpret_cast<DOM::Node const* const*>(shadow_roots.data())), shadow_roots.size(), fragment_serialization_mode == DOM::FragmentSerializationMode::Outer);
+    return Utf16String::adopt_raw(markup);
 }
 
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#current-dimension-value
-static size_t code_unit_length(Utf16View string)
+template<typename Callback>
+static decltype(auto) with_view_code_units(Utf16View string, Callback callback)
 {
-    return string.length_in_code_units();
-}
-
-static u32 code_unit_at(Utf16View string, size_t index)
-{
-    return string.code_unit_at(index);
-}
-
-template<typename StringType>
-static bool is_eof(StringType string, size_t position)
-{
-    return position >= code_unit_length(string);
-}
-
-static RefPtr<CSS::StyleValue const> parse_current_dimension_value(double value, Utf16View input, size_t position)
-{
-    // 1. If position is past the end of input, then return value as a length.
-    if (is_eof(input, position))
-        return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
-
-    // 2. If the code point at position within input is U+0025 (%), then return value as a percentage.
-    if (code_unit_at(input, position) == '%')
-        return CSS::PercentageStyleValue::create(CSS::Percentage(value));
-
-    // 3. Return value as a length.
-    return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
+    if (string.has_latin1_storage())
+        return callback(string.latin1_span().data(), nullptr, string.length_in_code_units());
+    return callback(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
-RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input)
-{
-    double unclamped_value;
-    return parse_dimension_value(input, unclamped_value);
-}
-
+// NB: libweb_rust runs the algorithm, see Rust/src/html/microsyntaxes.rs.
 RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input, double& unclamped_value)
 {
-    // 1. Let input be the string being parsed.
-    // 2. Let position be a position variable for input, initially pointing at the start of input.
-    size_t position = 0;
-
-    // 3. Skip ASCII whitespace within input given position.
-    while (!is_eof(input, position) && Infra::is_ascii_whitespace(code_unit_at(input, position)))
-        ++position;
-
-    // 4. If position is past the end of input or the code point at position within input is not an ASCII digit,
-    //    then return failure.
-    if (is_eof(input, position) || !is_ascii_digit(code_unit_at(input, position)))
+    bool is_percentage = false;
+    double value = 0;
+    auto parsed = with_view_code_units(input, [&](u8 const* latin1, u16 const* utf16, size_t length) {
+        return DOM::RustFFI::rust_html_parse_dimension_value(latin1, utf16, length, &is_percentage, &value, &unclamped_value);
+    });
+    if (!parsed)
         return nullptr;
-
-    // 5. Collect a sequence of code points that are ASCII digits from input given position,
-    //    and interpret the resulting sequence as a base-ten integer. Let value be that number.
-    double integer_value = 0;
-    while (!is_eof(input, position) && is_ascii_digit(code_unit_at(input, position))) {
-        integer_value = integer_value * 10 + (code_unit_at(input, position) - '0');
-        ++position;
-    }
-
-    unclamped_value = integer_value;
-    double value = min(integer_value, CSSPixels::max_dimension_value);
-
-    // 6. If position is past the end of input, then return value as a length.
-    if (is_eof(input, position))
-        return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
-
-    // 7. If the code point at position within input is U+002E (.), then:
-    if (code_unit_at(input, position) == '.') {
-        // 1. Advance position by 1.
-        ++position;
-
-        // 2. If position is past the end of input or the code point at position within input is not an ASCII digit,
-        //    then return the current dimension value with value, input, and position.
-        if (is_eof(input, position) || !is_ascii_digit(code_unit_at(input, position)))
-            return parse_current_dimension_value(value, input, position);
-
-        // 3. Let divisor have the value 1.
-        double divisor = 1;
-
-        // 4. While true:
-        while (true) {
-            // 1. Multiply divisor by ten.
-            divisor *= 10;
-
-            // 2. Add the value of the code point at position within input,
-            //    interpreted as a base-ten digit (0..9) and divided by divisor, to value.
-            auto fraction = (code_unit_at(input, position) - '0') / divisor;
-            value += fraction;
-            unclamped_value += fraction;
-
-            // 3. Advance position by 1.
-            ++position;
-
-            // 4. If position is past the end of input, then return value as a length.
-            if (is_eof(input, position))
-                return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
-
-            // 5. If the code point at position within input is not an ASCII digit, then break.
-            if (!is_ascii_digit(code_unit_at(input, position)))
-                break;
-        }
-    }
-
-    // 8. Return the current dimension value with value, input, and position.
-    return parse_current_dimension_value(value, input, position);
-}
-
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-non-zero-dimension-values
-RefPtr<CSS::StyleValue const> parse_nonzero_dimension_value(Utf16View string)
-{
-    // 1. Let input be the string being parsed.
-    // 2. Let value be the result of parsing input using the rules for parsing dimension values.
-    auto value = parse_dimension_value(string);
-
-    // 3. If value is an error, return an error.
-    if (!value)
-        return nullptr;
-
-    // 4. If value is zero, return an error.
-    if (value->is_length() && value->as_length().raw_value() == 0)
-        return nullptr;
-    if (value->is_percentage() && value->as_percentage().percentage().value() == 0)
-        return nullptr;
-
-    // 5. If value is a percentage, return value as a percentage.
-    // 6. Return value as a length.
-    return value;
+    if (is_percentage)
+        return CSS::PercentageStyleValue::create(CSS::Percentage(value));
+    return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-a-legacy-colour-value
+// NB: libweb_rust runs the algorithm, see Rust/src/html/microsyntaxes.rs.
 Optional<Color> parse_legacy_color_value(Utf16View string)
 {
-    // 1. If input is the empty string, then return failure.
-    if (string.is_empty())
+    u32 argb = 0;
+    auto parsed = with_view_code_units(string, [&](u8 const* latin1, u16 const* utf16, size_t length) {
+        return DOM::RustFFI::rust_html_parse_legacy_color_value(latin1, utf16, length, &argb);
+    });
+    if (!parsed)
         return {};
-
-    // 2. Strip leading and trailing ASCII whitespace from input.
-    auto input = Utf16String::from_utf16(string.trim(Infra::ASCII_WHITESPACE));
-
-    // 3. If input is an ASCII case-insensitive match for "transparent", then return failure.
-    if (input.equals_ignoring_ascii_case(u"transparent"sv))
-        return {};
-
-    // 4. If input is an ASCII case-insensitive match for one of the named colors, then return the CSS color corresponding to that keyword. [CSSCOLOR]
-    if (auto const color = Color::from_named_css_color_string(input.utf16_view()); color.has_value())
-        return color;
-
-    auto hex_nibble_to_u8 = [](u16 nibble) -> u8 {
-        if (nibble >= '0' && nibble <= '9')
-            return nibble - '0';
-        if (nibble >= 'a' && nibble <= 'f')
-            return nibble - 'a' + 10;
-        return nibble - 'A' + 10;
-    };
-
-    // 5. If input's code point length is four, and the first character in input is U+0023 (#), and the last three characters of input are all ASCII hex digits, then:
-    if (input.length_in_code_units() == 4
-        && input.code_unit_at(0) == '#'
-        && is_ascii_hex_digit(input.code_unit_at(1))
-        && is_ascii_hex_digit(input.code_unit_at(2))
-        && is_ascii_hex_digit(input.code_unit_at(3))) {
-        // 1. Let result be a CSS color.
-        Color result;
-        result.set_alpha(0xFF);
-
-        // 2. Interpret the second character of input as a hexadecimal digit; let the red component of result be the resulting number multiplied by 17.
-        result.set_red(hex_nibble_to_u8(input.code_unit_at(1)) * 17);
-
-        // 3. Interpret the third character of input as a hexadecimal digit; let the green component of result be the resulting number multiplied by 17.
-        result.set_green(hex_nibble_to_u8(input.code_unit_at(2)) * 17);
-
-        // 4. Interpret the fourth character of input as a hexadecimal digit; let the blue component of result be the resulting number multiplied by 17.
-        result.set_blue(hex_nibble_to_u8(input.code_unit_at(3)) * 17);
-
-        // 5. Return result.
-        return result;
-    }
-
-    // 6. Replace any code points greater than U+FFFF in input (i.e., any characters that are not in the basic multilingual plane) with "00".
-    auto replace_non_basic_multilingual_code_points = [](Utf16View string) -> Utf16String {
-        Utf16StringBuilder builder;
-        for (auto code_point : string) {
-            if (code_point > 0xFFFF)
-                builder.append(u"00"sv);
-            else
-                builder.append_code_point(code_point);
-        }
-        return builder.to_string();
-    };
-    input = replace_non_basic_multilingual_code_points(input);
-
-    // 7. If input's code point length is greater than 128, truncate input, leaving only the first 128 characters.
-    if (input.length_in_code_units() > 128)
-        input = Utf16String::from_utf16(input.utf16_view().substring_view(0, 128));
-
-    // 8. If the first character in input is U+0023 (#), then remove it.
-    if (!input.is_empty() && input.code_unit_at(0) == '#')
-        input = Utf16String::from_utf16(input.utf16_view().substring_view(1));
-
-    // 9. Replace any character in input that is not an ASCII hex digit with U+0030 (0).
-    auto replace_non_ascii_hex = [](Utf16View string) -> Utf16String {
-        Utf16StringBuilder builder;
-        for (auto code_point : string) {
-            if (is_ascii_hex_digit(code_point))
-                builder.append_code_point(code_point);
-            else
-                builder.append_code_point('0');
-        }
-        return builder.to_string();
-    };
-    input = replace_non_ascii_hex(input);
-
-    // 10. While input's code point length is zero or not a multiple of three, append U+0030 (0) to input.
-    Utf16StringBuilder builder;
-    builder.append(input);
-    while (builder.length_in_code_units() == 0 || (builder.length_in_code_units() % 3 != 0))
-        builder.append_code_point('0');
-    input = builder.to_string();
-
-    // 11. Split input into three strings of equal code point length, to obtain three components. Let length be the code point length that all of those components have (one third the code point length of input).
-    auto length = input.length_in_code_units() / 3;
-    auto first_component = input.utf16_view().substring_view(0, length);
-    auto second_component = input.utf16_view().substring_view(length, length);
-    auto third_component = input.utf16_view().substring_view(length * 2, length);
-
-    // 12. If length is greater than 8, then remove the leading length-8 characters in each component, and let length be 8.
-    if (length > 8) {
-        first_component = first_component.substring_view(length - 8);
-        second_component = second_component.substring_view(length - 8);
-        third_component = third_component.substring_view(length - 8);
-        length = 8;
-    }
-
-    // 13. While length is greater than two and the first character in each component is U+0030 (0), remove that character and reduce length by one.
-    while (length > 2
-        && first_component.code_unit_at(0) == '0'
-        && second_component.code_unit_at(0) == '0'
-        && third_component.code_unit_at(0) == '0') {
-        --length;
-        first_component = first_component.substring_view(1);
-        second_component = second_component.substring_view(1);
-        third_component = third_component.substring_view(1);
-    }
-
-    // 14. If length is still greater than two, truncate each component, leaving only the first two characters in each.
-    if (length > 2) {
-        first_component = first_component.substring_view(0, 2);
-        second_component = second_component.substring_view(0, 2);
-        third_component = third_component.substring_view(0, 2);
-    }
-
-    auto to_hex = [&](Utf16View string) -> u8 {
-        if (length == 1) {
-            return hex_nibble_to_u8(string.code_unit_at(0));
-        }
-        auto nib1 = hex_nibble_to_u8(string.code_unit_at(0));
-        auto nib2 = hex_nibble_to_u8(string.code_unit_at(1));
-        return nib1 << 4 | nib2;
-    };
-
-    // 15. Let result be a CSS color.
-    Color result;
-    result.set_alpha(0xFF);
-
-    // 16. Interpret the first component as a hexadecimal number; let the red component of result be the resulting number.
-    result.set_red(to_hex(first_component));
-
-    // 17. Interpret the second component as a hexadecimal number; let the green component of result be the resulting number.
-    result.set_green(to_hex(second_component));
-
-    // 18. Interpret the third component as a hexadecimal number; let the blue component of result be the resulting number.
-    result.set_blue(to_hex(third_component));
-
-    // 19. Return result.
-    return result;
-}
-
-// https://html.spec.whatwg.org/multipage/rendering.html#tables-2
-RefPtr<CSS::StyleValue const> parse_table_child_element_align_value(Utf16View string_view)
-{
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for either the string "center" or the string "middle", are expected to center text within
-    // themselves, as if they had their 'text-align' property set to 'center' in a presentational hint, and to align
-    // descendants to the center.
-    if (string_view.equals_ignoring_ascii_case(u"center"sv) || string_view.equals_ignoring_ascii_case(u"middle"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::WebkitCenter);
-
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for the string "left", are expected to left-align text within themselves, as if they had
-    // their 'text-align' property set to 'left' in a presentational hint, and to align descendants to the left.
-    if (string_view.equals_ignoring_ascii_case(u"left"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::WebkitLeft);
-
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for the string "right", are expected to right-align text within themselves, as if they
-    // had their 'text-align' property set to 'right' in a presentational hint, and to align descendants to the right.
-    if (string_view.equals_ignoring_ascii_case(u"right"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::WebkitRight);
-
-    // The thead, tbody, tfoot, tr, td, and th elements, when they have an align attribute whose value is an ASCII
-    // case-insensitive match for the string "justify", are expected to full-justify text within themselves, as if they
-    // had their 'text-align' property set to 'justify' in a presentational hint, and to align descendants to the left.
-    if (string_view.equals_ignoring_ascii_case(u"justify"sv))
-        return CSS::KeywordStyleValue::create(CSS::Keyword::Justify);
-
-    return nullptr;
+    return Color::from_bgra(argb);
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#start-the-speculative-html-parser
@@ -3003,7 +2427,7 @@ extern "C" void ladybird_html_parser_handle_element_popped(size_t element)
     // AD-HOC: The Rust tree builder flushes buffered text before invoking this hook, so the option's content is
     // up-to-date before cloning.
     if (auto* option_element = as_if<HTML::HTMLOptionElement>(node_from_html_parser_ffi(element)))
-        MUST(option_element->maybe_clone_into_selectedcontent());
+        DOM::RustFFI::rust_html_option_maybe_clone_into_selectedcontent(option_element);
 }
 
 extern "C" void ladybird_html_parser_set_script_source_line(void* parser, size_t element, size_t source_line_number)
@@ -3133,8 +2557,7 @@ extern "C" void ladybird_html_parser_move_all_children(size_t from, size_t to)
 
 extern "C" size_t ladybird_html_parser_template_content(size_t element)
 {
-    auto& template_element = as<HTMLTemplateElement>(node_from_html_parser_ffi(element));
-    return reinterpret_cast<size_t>(template_element.content().ptr());
+    return reinterpret_cast<size_t>(template_contents(as<HTMLTemplateElement>(node_from_html_parser_ffi(element))).ptr());
 }
 
 extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t host, RustFfiHtmlShadowRootMode mode, RustFfiHtmlSlotAssignmentMode slot_assignment, bool clonable, bool serializable, bool delegates_focus, bool keep_custom_element_registry_null)
@@ -3168,7 +2591,8 @@ extern "C" size_t ladybird_html_parser_attach_declarative_shadow_root(size_t hos
 
 extern "C" void ladybird_html_parser_set_template_content(size_t element, size_t content)
 {
-    as<HTMLTemplateElement>(node_from_html_parser_ffi(element)).set_template_contents(as<DOM::DocumentFragment>(node_from_html_parser_ffi(content)));
+    auto& template_element = as<HTMLTemplateElement>(node_from_html_parser_ffi(element));
+    DOM::RustFFI::rust_html_set_template_contents(&template_element, &as<DOM::DocumentFragment>(node_from_html_parser_ffi(content)));
 }
 
 extern "C" bool ladybird_html_parser_is_shadow_host(size_t node)

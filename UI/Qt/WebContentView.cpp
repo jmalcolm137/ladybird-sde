@@ -30,11 +30,13 @@
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
+#include <LibWebCommon/UIEvents/PhysicalKey.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebCompatReport.h>
 #include <LibWebView/WebContentClient.h>
+#include <UI/Qt/Actions.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
@@ -64,6 +66,7 @@
 #    include "AccessibilityInterface.h"
 #endif
 
+#include <QAction>
 #include <QApplication>
 #include <QCursor>
 #include <QEvent>
@@ -72,6 +75,8 @@
 #include <QInputDevice>
 #include <QKeySequence>
 #include <QLabel>
+#include <QMainWindow>
+#include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QNativeGestureEvent>
@@ -124,6 +129,17 @@ static QWidget* initial_web_content_view_parent([[maybe_unused]] QWidget* window
 
 static Core::AnonymousBuffer make_system_theme_from_qt_palette(QWidget&, WebContentView::PaletteMode);
 static Optional<RemoteView::ScreenRects> screen_rects_from_qt();
+
+#ifdef AK_OS_MACOS
+struct AppKitScrollGestureData : Web::BrowserInputData {
+    explicit AppKitScrollGestureData(u64 gesture)
+        : gesture(gesture)
+    {
+    }
+
+    u64 gesture { 0 };
+};
+#endif
 
 WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebContentViewInitialState initial_state)
     : WebContentViewBase(initial_web_content_view_parent(window))
@@ -363,6 +379,10 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 #ifdef AK_OS_MACOS
     on_request_dictionary_lookup = [this](auto const& lookup, auto position) {
         show_appkit_dictionary_lookup(*this, lookup, position);
+    };
+    on_finish_handling_mouse_event = [this](Web::MouseEvent const& event, Web::EventResult result) {
+        if (result == Web::EventResult::NothingToScroll && event.browser_data)
+            track_scroll_gesture_as_swipe(event, as<AppKitScrollGestureData>(*event.browser_data).gesture);
     };
 #endif
 
@@ -797,14 +817,33 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
     return Web::UIEvents::Key_Invalid;
 }
 
-static bool is_browser_reserved_shortcut(QKeyEvent const& event)
+static bool is_menu_bar_mnemonic(QKeyEvent const& event, QWidget const& window)
+{
+    if (event.modifiers() != Qt::AltModifier)
+        return false;
+
+    auto const* main_window = qobject_cast<QMainWindow const*>(&window);
+    auto const* menu_bar = main_window ? qobject_cast<QMenuBar const*>(main_window->menuWidget()) : nullptr;
+    if (!menu_bar || !menu_bar->isVisible() || menu_bar->isNativeMenuBar())
+        return false;
+
+    auto const shortcut = QKeySequence(event.keyCombination());
+
+    return any_of(menu_bar->actions(), [&](auto const* action) {
+        return action->isVisible() && action->isEnabled() && QKeySequence::mnemonic(action->text()) == shortcut;
+    });
+}
+
+static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& window)
 {
     // Browser chrome shortcuts that manage tabs, windows, focus, or chrome visibility should not wait for
     // WebContent to decide whether the page wants to suppress them.
     if (event.matches(QKeySequence::StandardKey::Close)
         || event.matches(QKeySequence::StandardKey::New)
-        || event.matches(QKeySequence::StandardKey::Quit))
+        || event.matches(QKeySequence::StandardKey::Quit)
+        || is_menu_bar_mnemonic(event, window)) {
         return true;
+    }
 
     auto const modifiers = event.modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
     auto const key = event.key();
@@ -2316,6 +2355,19 @@ void WebContentView::did_update_accessibility_tree([[maybe_unused]] Optional<Vec
         QAccessible::deleteAccessibleInterface(QAccessible::uniqueId(iface));
     }
 
+    auto const* focused = m_accessibility_manager->focused_node_from_content();
+    auto node_id = focused && focused->caret_offset >= 0 ? focused->id : -1;
+    auto offset = node_id >= 0 ? focused->caret_offset : -1;
+    bool caret_moved = node_id >= 0 && node_id == m_caret_node_id && offset != m_caret_offset;
+    m_caret_node_id = node_id;
+    m_caret_offset = offset;
+    if (caret_moved && isVisible() && hasFocus()) {
+        if (auto* iface = accessibility_interface_for_node(node_id); iface && iface->textInterface()) {
+            QAccessibleTextCursorEvent event(iface, offset);
+            QAccessible::updateAccessibility(&event);
+        }
+    }
+
     // An assistive technology that turned up mid-page found no tree to take the focus from: Tell it where the focus
     // is now that there's one — if the page has the keyboard focus at all.
     if (m_report_accessibility_focus_with_next_tree && m_accessibility_manager && !m_accessibility_manager->is_empty()) {
@@ -2664,7 +2716,7 @@ bool WebContentView::event(QEvent* event)
 
     if (event->type() == QEvent::ShortcutOverride) {
         auto* key_event = static_cast<QKeyEvent*>(event);
-        if (is_browser_reserved_shortcut(*key_event)) {
+        if (is_browser_reserved_shortcut(*key_event, *window())) {
             event->ignore();
             return false;
         }
@@ -2718,6 +2770,12 @@ bool WebContentView::handle_native_gesture_event(QNativeGestureEvent const& even
         enqueue_input_event(AK::move(pinch_event));
         return true;
     }
+    case Qt::SwipeNativeGesture:
+        if (event.value() == 180)
+            navigate_back_action().activate();
+        else if (event.value() == 0)
+            navigate_forward_action().activate();
+        return true;
     default:
         return false;
     }
@@ -2744,6 +2802,7 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, QSinglePoi
     double wheel_tick_120ths_y = 0;
     auto wheel_delta_precision = Web::WheelDeltaPrecision::Discrete;
     auto scroll_gesture_phase = Web::ScrollGesturePhase::None;
+    OwnPtr<Web::BrowserInputData> browser_data;
 
     if (type == Web::MouseEvent::Type::MouseWheel) {
         auto const& wheel_event = static_cast<QWheelEvent const&>(event);
@@ -2754,9 +2813,12 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, QSinglePoi
         wheel_tick_120ths_y = wheel_delta.tick_120ths.y();
         wheel_delta_precision = wheel_delta.precision;
         scroll_gesture_phase = scroll_gesture_phase_the_platform_reports.value_or(scroll_gesture_phase_from_qt_event(wheel_event));
+#ifdef AK_OS_MACOS
+        browser_data = make<AppKitScrollGestureData>(appkit_scroll_gesture_of(wheel_event));
+#endif
     }
 
-    enqueue_input_event(Web::MouseEvent { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, nullptr });
+    enqueue_input_event(Web::MouseEvent { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) });
 }
 
 struct DragData : Web::BrowserInputData {
@@ -2818,6 +2880,21 @@ struct KeyData : Web::BrowserInputData {
     NonnullOwnPtr<QKeyEvent> event;
 };
 
+static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const& event)
+{
+#if defined(AK_OS_MACOS)
+    return Web::UIEvents::physical_key_from_macos_virtual_key(event.nativeVirtualKey());
+#elif defined(AK_OS_WINDOWS)
+    return Web::UIEvents::physical_key_from_scan_code(event.nativeScanCode());
+#else
+    // NB: Qt reports an XKB keycode here, which is the evdev key code plus 8.
+    auto keycode = event.nativeScanCode();
+    if (keycode < 8)
+        return Web::UIEvents::KeyCode::Key_Invalid;
+    return Web::UIEvents::physical_key_from_scan_code(keycode - 8);
+#endif
+}
+
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
     auto keycode = get_keycode_from_qt_key_event(event);
@@ -2842,6 +2919,7 @@ void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent co
     };
 
     auto web_event = to_web_event();
+    web_event.physical_key = get_physical_key_from_qt_key_event(event);
 #ifdef AK_OS_MACOS
     if (type == Web::KeyEvent::Type::KeyDown) {
         auto binding = m_native_text_editing_bindings.commands_for_key_event(event);

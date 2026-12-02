@@ -396,6 +396,7 @@ pub const FONT_SYNTHESIS_NO_WEIGHT: u8 = 1;
 pub const FONT_SYNTHESIS_STYLE_SHIFT: u8 = 1;
 pub const FONT_SYNTHESIS_STYLE_NONE: u8 = 1;
 pub const FONT_SYNTHESIS_STYLE_OBLIQUE_ONLY: u8 = 2;
+pub const FONT_SYNTHESIS_NO_SMALL_CAPS: u8 = 1 << 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -412,8 +413,9 @@ pub struct FfiFontResolutionRequest {
     pub font_optical_sizing: u8,
     /// The angle of the oblique style `font-style` asks for, in degrees: 14 for italic and for a bare `oblique`.
     pub font_oblique_angle: f64,
-    /// Which synthesis the `font-synthesis` longhands forbid: `FONT_SYNTHESIS_NO_WEIGHT`, and the
-    /// `font-synthesis-style` value shifted by `FONT_SYNTHESIS_STYLE_SHIFT` (0 auto, 1 none, 2 oblique-only).
+    /// Which synthesis the `font-synthesis` longhands forbid: `FONT_SYNTHESIS_NO_WEIGHT`, the
+    /// `font-synthesis-style` value shifted by `FONT_SYNTHESIS_STYLE_SHIFT` (0 auto, 1 none, 2 oblique-only), and
+    /// `FONT_SYNTHESIS_NO_SMALL_CAPS`.
     pub font_synthesis: u8,
     /// The computed `font-size-adjust`: its kind, the metric it normalizes (a
     /// `font_size_adjust_metric` value), and the number for `FontSizeAdjustKind::Number`. The
@@ -1212,83 +1214,6 @@ impl StyleEngine {
             }
         }
     }
-}
-
-/// Replaces the `@keyframes` row of one style scope: each name the scope defines, packed into one
-/// buffer of code units with a length each, with the keyframe set for it, by the address of a set
-/// the host holds a reference to. The row takes references of its own. An empty row gives the
-/// scope's row up; a shadow root's scope is named by the root's pointer identity as well.
-///
-/// The host publishes a scope whenever its rule cache is built. The row is written as the host's
-/// other writes are, ahead of the next job, which is the first that resolves keyframes from it.
-///
-/// # Safety
-/// Every set must be a keyframe set the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_tree_scope_animation_keyframes(
-    host: &DocumentHost,
-    tree_scope: u32,
-    name_lengths: ak::Span<'_, u32>,
-    name_units: ak::Span<'_, u16>,
-    keyframe_sets: ak::Span<'_, usize>,
-) {
-    assert_eq!(
-        name_lengths.as_slice().len(),
-        keyframe_sets.as_slice().len(),
-        "each keyframes name has a set"
-    );
-    let keyframe_sets: Vec<_> = keyframe_sets
-        .as_slice()
-        .iter()
-        .map(|&set| {
-            let set = set as *const crate::animations::keyframes::KeyframeSet;
-            // SAFETY: Guaranteed by the caller; the row takes a reference of its own.
-            unsafe {
-                std::sync::Arc::increment_strong_count(set);
-                std::sync::Arc::from_raw(set)
-            }
-        })
-        .collect();
-    let row = super::animations::AnimationKeyframes::row(name_lengths.as_slice(), name_units.as_slice(), keyframe_sets);
-    let write = super::engine_calls::EngineWrite::AnimationKeyframes {
-        tree_scope: TreeScopeID(tree_scope),
-        row,
-    };
-    super::engine_calls::queue(host, write);
-}
-
-/// Replaces the `@position-try` row of one style scope: each name the scope defines, packed into one buffer of code
-/// units with a length each, with the declarations of the rule that name resolves to. An empty row gives the scope's
-/// row up.
-///
-/// # Safety
-/// Each declaration pointer must be a live `SharedDeclarationBlock` the call borrows.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_tree_scope_position_try_rules(
-    host: &DocumentHost,
-    tree_scope: u32,
-    name_lengths: ak::Span<'_, u32>,
-    name_units: ak::Span<'_, u16>,
-    declarations: ak::Span<'_, *const c_void>,
-) {
-    assert_eq!(
-        name_lengths.as_slice().len(),
-        declarations.as_slice().len(),
-        "each @position-try name has declarations"
-    );
-    // SAFETY: Guaranteed by the caller.
-    let row = unsafe {
-        super::position_try::PositionTryRules::row(
-            name_lengths.as_slice(),
-            name_units.as_slice(),
-            declarations.as_slice(),
-        )
-    };
-    let write = super::engine_calls::EngineWrite::PositionTryRules {
-        tree_scope: TreeScopeID(tree_scope),
-        row,
-    };
-    super::engine_calls::queue(host, write);
 }
 
 /// Keeps the store behind an environment an element holds, and what a child inherits of it,

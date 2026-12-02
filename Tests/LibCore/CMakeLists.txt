@@ -16,10 +16,11 @@ set(TEST_SOURCES
 
 # FIXME: Change these tests to use a portable tempfile directory
 if (LINUX)
-    list(APPEND TEST_SOURCES
-        TestLibCoreFileWatcher.cpp
-        TestLibCoreProcessStatistics.cpp
-    )
+    list(APPEND TEST_SOURCES TestLibCoreFileWatcher.cpp)
+endif()
+
+if (LINUX OR WIN32)
+    list(APPEND TEST_SOURCES TestLibCoreProcessStatistics.cpp)
 endif()
 
 if (APPLE OR LINUX)
@@ -28,6 +29,14 @@ if (APPLE OR LINUX)
         TestLibCoreProcess.cpp
         TestLibCoreStandardPaths.cpp
     )
+endif()
+
+if (WIN32)
+    list(APPEND TEST_SOURCES TestLibCoreProcessWindows.cpp)
+
+    # What the process tests spawn, to see from the other side what a spawn hands its child.
+    add_executable(TestLibCoreProcessChild WindowsProcessChild.cpp)
+    add_dependencies(TestLibCore TestLibCoreProcessChild)
 endif()
 
 target_sources(TestLibCore PRIVATE ${TEST_SOURCES})

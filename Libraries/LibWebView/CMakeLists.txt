@@ -6,6 +6,7 @@ set(SOURCES
     AudioServerControlClient.cpp
     Authenticator.cpp
     AuthenticatorManager.cpp
+    BluetoothAdvertScanner.cpp
     Autocomplete.cpp
     AutocompleteMuxer.cpp
     AutocompleteRanker.cpp
@@ -36,6 +37,7 @@ set(SOURCES
     ExternalURLHandler.cpp
     FaviconStore.cpp
     FileDownloader.cpp
+    FileSystemStore.cpp
     FontService.cpp
     FontServiceHost.cpp
     GamepadManager.cpp
@@ -43,12 +45,17 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
+    HybridSession.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
     LingeringIndicator.cpp
     MediaSessionCoordinator.cpp
+    NavigationFetch.cpp
     NavigationLoader.cpp
+    NavigationParamsCreation.cpp
+    NavigationRequest.cpp
+    NavigationRequestServerClient.cpp
     Omnibox.cpp
     OmniboxEngagement.cpp
     NotificationAttribution.cpp
@@ -101,6 +108,7 @@ set(SOURCES
     WebContentTestClient.cpp
     WebDriverBiDi.cpp
     WebDriverBiDiNetwork.cpp
+    WebDriverBiDiNetworkEvents.cpp
     WebDriverBrowserConnection.cpp
     WebUI.cpp
     WebUI/AboutUI.cpp
@@ -115,6 +123,7 @@ set(SOURCES
 
 if (APPLE)
     list(APPEND SOURCES
+        BluetoothAdvertScannerMacOS.mm
         CrashReportPOSIX.cpp
         FidoHIDDeviceMacOS.cpp
         MediaSessionPlatformBackendMacOS.mm
@@ -124,20 +133,23 @@ if (APPLE)
         QuarantineMacOS.mm
         StringConversionsMacOS.mm
     )
-    set_source_files_properties(MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
 endif()
 
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
+else()
+    list(APPEND SOURCES HelperOutputRelay.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     # Web notifications reach the desktop's notification daemon over the session bus. On Linux, the passkeys of the
-    # browser reach the keyring of the user over it too.
+    # browser reach the keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth
+    # daemon over the system bus.
     pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
-    list(APPEND SOURCES NotificationBackendFreedesktop.cpp)
+    list(APPEND SOURCES DBusEventLoopConnection.cpp NotificationBackendFreedesktop.cpp)
 endif()
 
 set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
@@ -194,8 +206,8 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
     target_compile_definitions(LibWebView PUBLIC LADYBIRD_HAS_UPDATE_CHECK)
 endif()
 
-target_link_libraries(LibWebView PUBLIC LibCompositing LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading)
+target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
+target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
@@ -212,6 +224,7 @@ test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust)
 get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
 set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
 if (LINUX)
     set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
@@ -227,7 +240,7 @@ if (LINUX)
 endif()
 
 if (APPLE)
-    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
+    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreBluetooth" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")

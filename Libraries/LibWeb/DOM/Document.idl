@@ -72,16 +72,16 @@ partial interface Document {
 
     // DOM tree accessors
     getter object (DOMString name);
-    [CEReactions] attribute DOMString title;
-    [CEReactions] attribute DOMString dir;
-    [CEReactions] attribute HTMLElement? body;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString title;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString dir;
+    [CEReactions, ImplementedIn=Rust] attribute HTMLElement? body;
     readonly attribute HTMLHeadElement? head;
-    [SameObject] readonly attribute HTMLCollection images;
-    [SameObject] readonly attribute HTMLCollection embeds;
-    [SameObject] readonly attribute HTMLCollection plugins;
-    [SameObject] readonly attribute HTMLCollection links;
-    [SameObject] readonly attribute HTMLCollection forms;
-    [SameObject] readonly attribute HTMLCollection scripts;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection images;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection embeds;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection plugins;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection links;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection forms;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection scripts;
     NodeList getElementsByName(DOMString elementName);
     [DirectGetter, ImplementedAs=current_script_for_bindings] readonly attribute HTMLOrSVGScriptElement? currentScript; // classic scripts in a document tree only
 
@@ -119,18 +119,18 @@ typedef (HTMLScriptElement or SVGScriptElement) HTMLOrSVGScriptElement;
 // https://html.spec.whatwg.org/multipage/obsolete.html#Document-partial
 partial interface Document {
     // FIXME: The LegacyNullToEmptyString attribute belongs on the DOMString type.
-    [CEReactions, LegacyNullToEmptyString] attribute DOMString fgColor;
-    [CEReactions, LegacyNullToEmptyString] attribute DOMString linkColor;
-    [CEReactions, LegacyNullToEmptyString] attribute DOMString vlinkColor;
-    [CEReactions, LegacyNullToEmptyString] attribute DOMString alinkColor;
-    [CEReactions, LegacyNullToEmptyString] attribute DOMString bgColor;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute DOMString fgColor;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute DOMString linkColor;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute DOMString vlinkColor;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute DOMString alinkColor;
+    [CEReactions, LegacyNullToEmptyString, ImplementedIn=Rust] attribute DOMString bgColor;
 
-    [SameObject] readonly attribute HTMLCollection anchors;
-    [SameObject] readonly attribute HTMLCollection applets;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection anchors;
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection applets;
 
-    undefined clear();
-    undefined captureEvents();
-    undefined releaseEvents();
+    [ImplementedIn=Rust] undefined clear();
+    [ImplementedIn=Rust] undefined captureEvents();
+    [ImplementedIn=Rust] undefined releaseEvents();
 
     [SameObject] readonly attribute HTMLAllCollection all;
 };

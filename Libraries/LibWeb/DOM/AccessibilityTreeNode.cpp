@@ -5,12 +5,12 @@
  */
 
 #include <AK/AnyOf.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf8View.h>
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Font/Font.h>
-#include <LibWeb/ARIA/AriaData.h>
 #include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -40,8 +40,10 @@
 #include <LibWeb/HTML/HTMLTableCellElement.h>
 #include <LibWeb/HTML/HTMLTableElement.h>
 #include <LibWeb/HTML/HTMLTableRowElement.h>
+#include <LibWeb/HTML/HTMLTableSectionElement.h>
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
@@ -69,6 +71,19 @@ static float glyph_advance(Gfx::Font const& font, u32 code_point)
 {
     auto string = Utf16String::from_code_point(code_point);
     return font.width(string.utf16_view());
+}
+
+static Optional<ARIA::AriaLive> parse_aria_live(Optional<Utf16String> const& value)
+{
+    if (!value.has_value())
+        return {};
+    if (value->utf16_view() == u"assertive"sv)
+        return ARIA::AriaLive::Assertive;
+    if (value->utf16_view() == u"off"sv)
+        return ARIA::AriaLive::Off;
+    if (value->utf16_view() == u"polite"sv)
+        return ARIA::AriaLive::Polite;
+    return {};
 }
 
 static String aria_live_name(ARIA::AriaLive live)
@@ -110,9 +125,10 @@ void AccessibilityTreeNode::serialize_tree_as_json(JsonObjectSerializer<Utf16Str
         auto role = element->role_or_default();
         bool has_role = role.has_value() && !ARIA::is_abstract_role(*role);
 
-        auto name = MUST(element->accessible_name(document));
+        bool name_used_title = false;
+        auto name = MUST(element->accessible_name(document, ShouldComputeRole::Yes, &name_used_title));
         MUST(object.add("name"sv, name.utf16_view()));
-        auto description = MUST(element->accessible_description(document));
+        auto description = MUST(element->accessible_description(document, name_used_title));
         MUST(object.add("description"sv, description.utf16_view()));
 
         if (has_role)
@@ -237,6 +253,7 @@ static Optional<CSSPixelRect> text_bounding_client_rect(Document const& document
 Document::CachedAccessibleText AccessibilityTreeNode::compute_accessible_text(Element const& element, Document const& document)
 {
     Document::CachedAccessibleText text;
+    bool name_used_title = false;
     // aria-label and aria-labelledby win over an option's own label/text — and accessible_name() resolves them
     // even though the option has no layout node. For an option with neither, accessible_name() is unreliable
     // (the option renders only in a popup) — so fall back to its label attribute or text.
@@ -244,25 +261,21 @@ Document::CachedAccessibleText AccessibilityTreeNode::compute_accessible_text(El
         auto has_aria_name = element.get_attribute(ARIA::AttributeNames::aria_label).has_value()
             || element.get_attribute(ARIA::AttributeNames::aria_labelled_by).has_value();
         if (has_aria_name)
-            text.name = MUST(element.accessible_name(document)).to_utf8();
-        else if (auto label = option->label(); !label.is_empty())
+            text.name = MUST(element.accessible_name(document, ShouldComputeRole::Yes, &name_used_title)).to_utf8();
+        else if (auto label = HTML::option_idl_label(*option); !label.is_empty())
             text.name = label.to_utf8();
         else
-            text.name = option->text().to_utf8();
+            text.name = HTML::option_text(*option).to_utf8();
     } else if (auto const* group = as_if<HTML::HTMLOptGroupElement>(element)) {
         // Like an option, an optgroup only renders inside the popup, so accessible_name() comes back empty.
         if (auto label = group->attribute(HTML::AttributeNames::label); label.has_value())
             text.name = label->to_utf8();
     } else {
-        text.name = MUST(element.accessible_name(document)).to_utf8();
+        text.name = MUST(element.accessible_name(document, ShouldComputeRole::Yes, &name_used_title)).to_utf8();
     }
     if (auto trimmed = text.name.bytes_as_string_view().trim_whitespace(); trimmed != text.name.bytes_as_string_view())
         text.name = MUST(String::from_utf8(trimmed));
-    text.description = MUST(element.accessible_description(document)).to_utf8();
-    if (text.description.is_empty()) {
-        if (auto desc = element.get_attribute(ARIA::AttributeNames::aria_description); desc.has_value())
-            text.description = desc.release_value().to_utf8();
-    }
+    text.description = MUST(element.accessible_description(document, name_used_title)).to_utf8();
     return text;
 }
 
@@ -508,6 +521,119 @@ static Optional<u64> fill_volatile_fields(WebView::AccessibilityNodeData& node_d
     return keep_text_geometry(node_data, *text_node, document, geometry.release_value());
 }
 
+// The slots that the cells of an HTML table cover, and the index of each row in the table's rows collection. This
+// counts every cell and row of the DOM, including the ones the accessibility tree leaves out, so the bridges can place
+// the cells they see.
+// https://html.spec.whatwg.org/multipage/tables.html#forming-a-table
+struct TableModel {
+    HashMap<UniqueNodeID, i32> row_indices;
+    struct CellSlot {
+        i32 column { 0 };
+        i32 row_span { 1 };
+    };
+    HashMap<UniqueNodeID, CellSlot> cell_slots;
+    i32 column_count { 0 };
+};
+
+static TableModel const& table_model(HTML::HTMLTableElement const& table)
+{
+    // OPTIMIZATION: Every cell and row of a table asks for the model, and the rows of a table can hold tables of their
+    //               own, so keep the model of each table until the DOM tree changes.
+    struct KeptModels {
+        u64 dom_tree_version { 0 };
+        HashMap<UniqueNodeID, TableModel> models;
+    };
+    static NeverDestroyed<KeptModels> s_kept_models;
+    auto& kept = *s_kept_models;
+    auto dom_tree_version = table.dom_tree_version();
+    if (kept.dom_tree_version != dom_tree_version) {
+        kept.dom_tree_version = dom_tree_version;
+        kept.models.clear();
+    }
+    if (auto it = kept.models.find(table.unique_id()); it != kept.models.end())
+        return it->value;
+
+    TableModel model;
+
+    auto rows = static_cast<HTMLCollection*>(RustFFI::rust_dom_kept_collection(&table, RustFFI::CollectionFilter::TableRows));
+    for (u32 i = 0; i < rows->length(); ++i) {
+        if (auto const* row = rows->item(i))
+            model.row_indices.set(row->unique_id(), static_cast<i32>(i));
+    }
+
+    // The rows of a row group are the row children of a parent from first up to, but not including, end.
+    auto process_row_group = [&](Node const* first, Node const* end) {
+        i32 row_count = 0;
+        for (auto const* child = first; child != end; child = child->next_sibling()) {
+            if (is<HTML::HTMLTableRowElement>(*child))
+                ++row_count;
+        }
+        // The row of the group up to which each column is covered by a cell of an earlier row.
+        Vector<i32> column_covered_until_row;
+        i32 row_in_group = 0;
+        for (auto const* row = first; row != end; row = row->next_sibling()) {
+            if (!is<HTML::HTMLTableRowElement>(*row))
+                continue;
+            i32 column = 0;
+            for (auto const* child = row->first_child(); child; child = child->next_sibling()) {
+                auto const* cell = as_if<HTML::HTMLTableCellElement>(*child);
+                if (!cell)
+                    continue;
+                while (column < static_cast<i32>(column_covered_until_row.size()) && column_covered_until_row[column] > row_in_group)
+                    ++column;
+                auto column_span = static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
+                // A rowspan of 0, or one that reaches past the last row of the row group, covers the rest of the group.
+                auto rows_left = row_count - row_in_group;
+                auto row_span = static_cast<i32>(HTML::table_cell_row_span(cell->get_attribute(HTML::AttributeNames::rowspan)));
+                if (row_span == 0 || row_span > rows_left)
+                    row_span = rows_left;
+                model.cell_slots.set(cell->unique_id(), { column, row_span });
+                if (static_cast<i32>(column_covered_until_row.size()) < column + column_span)
+                    column_covered_until_row.resize(column + column_span);
+                for (auto covered_column = column; covered_column < column + column_span; ++covered_column)
+                    column_covered_until_row[covered_column] = row_in_group + row_span;
+                column += column_span;
+                model.column_count = max(model.column_count, column);
+            }
+            ++row_in_group;
+        }
+    };
+
+    // NB: Each table section is a row group, and so is each run of rows that are children of the table.
+    Node const* first_direct_row = nullptr;
+    for (auto const* child = table.first_child(); child; child = child->next_sibling()) {
+        if (is<HTML::HTMLTableRowElement>(*child)) {
+            if (!first_direct_row)
+                first_direct_row = child;
+            continue;
+        }
+        if (!is<HTML::HTMLTableSectionElement>(*child))
+            continue;
+        if (first_direct_row) {
+            process_row_group(first_direct_row, child);
+            first_direct_row = nullptr;
+        }
+        process_row_group(child->first_child(), nullptr);
+    }
+    if (first_direct_row)
+        process_row_group(first_direct_row, nullptr);
+
+    kept.models.set(table.unique_id(), move(model));
+    return kept.models.find(table.unique_id())->value;
+}
+
+static HTML::HTMLTableElement const* table_of_row(Node const& row)
+{
+    auto const* parent = row.parent();
+    if (!parent)
+        return nullptr;
+    if (auto const* table = as_if<HTML::HTMLTableElement>(*parent))
+        return table;
+    if (is<HTML::HTMLTableSectionElement>(*parent) && parent->parent())
+        return as_if<HTML::HTMLTableElement>(*parent->parent());
+    return nullptr;
+}
+
 static bool should_skip_child_in_node_data(AccessibilityTreeNode const& child)
 {
     if (child.value()->is_uninteresting_whitespace_node())
@@ -628,7 +754,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // Blink and Gecko instead pass an unknown value through as the platform's live attribute for the AT to judge
             // (AXObject::LiveRegionStatus(), nsAccUtils::SetLiveContainerAttributes()) — an attribute our bridges don't
             // expose. Here the value only decides whether a change is announced, and at which priority.
-            auto live = ARIA::AriaData::parse_aria_live(element.aria_live());
+            auto live = parse_aria_live(element.aria_live());
             if (!live.has_value() && role.has_value())
                 live = ARIA::implicit_aria_live_for_role(*role);
             if (live.has_value())
@@ -641,26 +767,30 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
 
             if (auto const* cell = as_if<HTML::HTMLTableCellElement>(element)) {
                 auto& details = node_data.details.ensure();
-                details.column_span = static_cast<i32>(cell->col_span());
-                details.row_span = static_cast<i32>(cell->row_span());
+                details.column_span = static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
+                details.row_span = static_cast<i32>(HTML::table_cell_row_span(cell->get_attribute(HTML::AttributeNames::rowspan)));
 
-                // The cell's column index: the col_span sum of the cells before it in its row. Its row index isn't
-                // serialized — both bridges derive it from the row's position in the tree.
-                auto row_result = cell->closest("tr"_utf16);
-                if (!row_result.is_exception() && row_result.value()) {
-                    auto const* row = row_result.value();
-                    i32 col_index = 0;
-                    for (auto const* prev = row->first_child(); prev && prev != cell; prev = prev->next_sibling()) {
-                        if (auto const* prev_cell = as_if<HTML::HTMLTableCellElement>(prev))
-                            col_index += static_cast<i32>(prev_cell->col_span());
+                // The cell's column, and its rows, in the table's slots. The index of its row is serialized on the row.
+                auto const* row = cell->parent();
+                auto const* table = row && is<HTML::HTMLTableRowElement>(*row) ? table_of_row(*row) : nullptr;
+                if (table) {
+                    if (auto slot = table_model(*table).cell_slots.get(cell->unique_id()); slot.has_value()) {
+                        details.cell_column_index = slot->column;
+                        details.row_span = slot->row_span;
                     }
-                    details.cell_column_index = col_index;
+                }
+            }
+
+            if (is<HTML::HTMLTableRowElement>(element)) {
+                if (auto const* table = table_of_row(element)) {
+                    if (auto index = table_model(*table).row_indices.get(element.unique_id()); index.has_value())
+                        node_data.details.ensure().table_row_index = *index;
                 }
             }
 
             if (auto const* table = as_if<HTML::HTMLTableElement>(element)) {
                 auto& details = node_data.details.ensure();
-                auto rows = table->rows();
+                auto rows = static_cast<HTMLCollection*>(RustFFI::rust_dom_kept_collection(table, RustFFI::CollectionFilter::TableRows));
                 details.table_row_count = static_cast<i32>(rows->length());
                 // Column count: maximum over all rows of summed col_span.
                 i32 max_cols = 0;
@@ -671,11 +801,12 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                     i32 cols = 0;
                     for (auto const* c = row->first_child(); c; c = c->next_sibling()) {
                         if (auto const* cell = as_if<HTML::HTMLTableCellElement>(c))
-                            cols += static_cast<i32>(cell->col_span());
+                            cols += static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
                     }
                     max_cols = max(max_cols, cols);
                 }
-                details.table_column_count = max_cols;
+                // NB: Cells pushed right by row spans from earlier rows widen the table past the widest row.
+                details.table_column_count = max(max_cols, table_model(*table).column_count);
 
                 for (auto const* c = table->first_child(); c; c = c->next_sibling()) {
                     if (c->is_element()
@@ -719,7 +850,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                             if (row_index < details.row_header_ids.size())
                                 details.row_header_ids[row_index] = cell_id;
                         }
-                        col_index += static_cast<i32>(cell->col_span());
+                        col_index += static_cast<i32>(HTML::table_cell_column_span(cell->get_attribute(HTML::AttributeNames::colspan)));
                     }
                 }
             }
@@ -735,11 +866,11 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 auto type = input->type_state();
                 if (type == TAS::Text || type == TAS::Search || type == TAS::Email || type == TAS::Telephone
                     || type == TAS::URL) {
-                    if (auto value = input->value(); !value.is_empty())
+                    if (auto value = input->relevant_value(); !value.is_empty())
                         node_data.details.ensure().value = value.to_utf8();
                 } else if (type == TAS::Password) {
                     node_data.is_password = true;
-                    if (auto length = input->value().length_in_code_points(); length > 0)
+                    if (auto length = input->relevant_value().length_in_code_points(); length > 0)
                         node_data.details.ensure().value = MUST(String::repeated(0x25CF, length));
                 }
             } else if (auto const* text_area = as_if<HTML::HTMLTextAreaElement>(element)) {
@@ -748,18 +879,26 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             }
 
             // AtkValue fields for numeric-value elements.
-            if (auto const* progress = as_if<HTML::HTMLProgressElement>(element)) {
-                node_data.details.ensure().value_numeric = progress->value();
+            if (is<HTML::HTMLProgressElement>(element)) {
+                auto progress = RustFFI::rust_html_progress_values(&element);
+                node_data.details.ensure().value_numeric = progress.value;
                 node_data.details.ensure().value_minimum = 0.0;
-                node_data.details.ensure().value_maximum = progress->max();
-            } else if (auto const* meter = as_if<HTML::HTMLMeterElement>(element)) {
-                node_data.details.ensure().value_numeric = meter->value();
-                node_data.details.ensure().value_minimum = meter->min();
-                node_data.details.ensure().value_maximum = meter->max();
+                node_data.details.ensure().value_maximum = progress.maximum;
+            } else if (is<HTML::HTMLMeterElement>(element)) {
+                auto meter = RustFFI::rust_html_meter_values(&element);
+                node_data.details.ensure().value_numeric = meter.actual;
+                node_data.details.ensure().value_minimum = meter.minimum;
+                node_data.details.ensure().value_maximum = meter.maximum;
             } else if (auto const* input = as_if<HTML::HTMLInputElement>(element)) {
-                if (input->value_as_number_applies()) {
+                if (input->type_state() == HTML::HTMLInputElement::TypeAttributeState::Range) {
+                    auto& details = node_data.details.ensure();
+                    details.value_numeric = RustFFI::rust_html_input_value_as_number(input);
+                    details.value_minimum = input->min();
+                    details.value_maximum = input->max();
+                    details.value_step = input->allowed_value_step();
+                } else if (RustFFI::rust_html_input_value_as_number_applies(input)) {
                     // NB: An input whose value is not a number, such as an empty one, has a NaN valueAsNumber.
-                    if (auto number = input->value_as_number(); !isnan(number))
+                    if (auto number = RustFFI::rust_html_input_value_as_number(input); !isnan(number))
                         node_data.details.ensure().value_numeric = number;
                     if (auto min_attr = input->get_attribute(HTML::AttributeNames::min); min_attr.has_value()) {
                         if (auto parsed = min_attr->to_number<double>(); parsed.has_value())
@@ -780,7 +919,7 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
             // role="option" element, carries it in aria-selected.
             // https://www.w3.org/TR/wai-aria-1.2/#aria-selected
             if (auto const* option = as_if<HTML::HTMLOptionElement>(element)) {
-                node_data.is_selected = option->selected();
+                node_data.is_selected = HTML::option_selectedness(*option);
             } else if (auto aria_selected = element.get_attribute(ARIA::AttributeNames::aria_selected); aria_selected.has_value()) {
                 node_data.is_selected = aria_selected.value() == "true"sv;
             }
@@ -896,10 +1035,8 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
                 node_data.details.ensure().keybinding = accesskey.release_value().to_utf8();
 
             String url;
-            if (auto const* anchor = as_if<HTML::HTMLAnchorElement>(element))
-                url = anchor->href().to_utf8();
-            else if (auto const* area = as_if<HTML::HTMLAreaElement>(element))
-                url = area->href().to_utf8();
+            if (element.is_html_anchor_element() || element.is_html_area_element())
+                url = element.hyperlink_href().to_utf8();
             if (!url.is_empty())
                 node_data.details.ensure().url = move(url);
 
@@ -1005,9 +1142,19 @@ i64 AccessibilityTreeNode::serialize_node_as_node_data(Vector<WebView::Accessibi
     }
     node_data.parent_id = parent_id;
 
-    // Populate caret offset and selection range from the DOM Selection — for any node (element or text) that contains
-    // it. This is what AtkText::get_caret_offset and get_n_selections report.
-    if (auto selection = document.get_selection()) {
+    HTML::FormAssociatedTextControlElement const* focused_control = nullptr;
+    if (node_data.is_focused) {
+        if (auto const* input = as_if<HTML::HTMLInputElement>(value().ptr()); input && (input->selection_or_range_applies() || input->type_state() == HTML::HTMLInputElement::TypeAttributeState::Email))
+            focused_control = input;
+        else
+            focused_control = as_if<HTML::HTMLTextAreaElement>(value().ptr());
+    }
+    if (focused_control) {
+        auto text = focused_control->relevant_value();
+        auto view = text.utf16_view();
+        auto offset = min(static_cast<size_t>(focused_control->selection_focus_offset()), view.length_in_code_units());
+        node_data.caret_offset = static_cast<i32>(view.code_point_offset_of(offset));
+    } else if (auto selection = document.get_selection()) {
         auto* focus_node = selection->focus_node().ptr();
         auto* anchor_node = selection->anchor_node().ptr();
         if (focus_node && focus_node == value().ptr()) {

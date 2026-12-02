@@ -730,8 +730,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
             dom_order_arrivals.append(*element);
             ++element_count;
             if (auto* slot = as_if<HTML::HTMLSlotElement>(*element)) {
-                slot->assign_slottables_if_needed();
-                for (auto const& slottable : slot->assigned_nodes_internal()) {
+                HTML::assign_slottables_if_needed(*slot);
+                for (auto const& slottable : HTML::assigned_nodes_internal(*slot)) {
                     if (auto* assigned = as_if<DOM::Element>(*slottable); assigned && assigned->style_node_id() != no_style_node)
                         slottables_identified_earlier.append(*assigned);
                 }
@@ -791,8 +791,8 @@ static void record_subtree_arrivals(DOM::Document& document, ReadonlySpan<Pendin
                 element->set_style_node_id(identity);
                 style_computer.register_style_node(identity, *element);
                 Layout::publish_table_spans(*element);
-                if (auto* frameset = as_if<HTML::HTMLFrameSetElement>(*element))
-                    frameset->publish_layout_data();
+                if (is<HTML::HTMLFrameSetElement>(*element))
+                    DOM::RustFFI::rust_html_frameset_element_publish_layout_data(element);
                 if (element->is_size_query_container() || element->style_depends_on_size_container_query())
                     element->publish_size_container_query_facts();
             } else {
@@ -1553,7 +1553,7 @@ static void publish_element_replaced_content_input(DOM::Element& element, StyleE
             break;
         }
         auto number_size = input->number_input_size_in_characters();
-        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value());
+        set_replaced_content_input(style_engine, node, kind, 0, number_size.value_or(input->size()), number_size.has_value(), input->should_apply_middle_ellipsis());
         return;
     }
     if (auto const* video = as_if<HTML::HTMLVideoElement>(element)) {
@@ -1813,7 +1813,7 @@ void record_slot_assignment_changed(HTML::HTMLSlotElement& slot)
     if (slot.style_node_id() == no_style_node || !slot.document().style_engine_tracks_tree())
         return;
 
-    auto const& assigned = slot.assigned_nodes_internal();
+    auto const& assigned = HTML::assigned_nodes_internal(slot);
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(assigned.size());
     for (auto const& slottable : assigned) {
@@ -1836,14 +1836,15 @@ void record_top_layer_changed(DOM::Document& document)
     Vector<StyleNodeID, 8> identities;
     identities.ensure_capacity(members.size());
     auto& style_engine = document.style_computer().style_engine();
-    for (auto const& member : members) {
-        if (member->style_node_id() != no_style_node) {
-            identities.unchecked_append(member->style_node_id());
+    for (auto const& node : members) {
+        auto& member = as<DOM::Element>(*node);
+        if (member.style_node_id() != no_style_node) {
+            identities.unchecked_append(member.style_node_id());
             continue;
         }
         // A member is rendered whatever display:none subtree it is in, so the children it waits with arrive.
-        if (member->is_connected())
-            release_waiting_children_holding(*member, style_engine);
+        if (member.is_connected())
+            release_waiting_children_holding(member, style_engine);
     }
     StyleEngineFFI::style_engine_set_top_layer_elements(document.style_computer().style_engine().host(), identities.span());
 }
@@ -1861,7 +1862,7 @@ static void republish_assigned_slots_of(ReadonlySpan<GC::Ref<DOM::Node>> nodes)
     };
     for (auto const& node : nodes) {
         if (auto slot = DOM::assigned_slot_for_node(node)) {
-            slot->assign_slottables_if_needed();
+            HTML::assign_slottables_if_needed(*slot);
             add_slot(*slot);
         }
         if (auto* slot = as_if<HTML::HTMLSlotElement>(*node))
@@ -1883,8 +1884,8 @@ static void record_element_disconnecting(DOM::Element& element, StyleEngine::Pre
     // old slot by then. If another slot takes over, the ordinary assignment path publishes the
     // subsequent arrival.
     if (auto* slot = as_if<HTML::HTMLSlotElement>(element)) {
-        slot->assign_slottables_if_needed();
-        for (auto const& slottable : slot->assigned_nodes_internal()) {
+        HTML::assign_slottables_if_needed(*slot);
+        for (auto const& slottable : HTML::assigned_nodes_internal(*slot)) {
             auto* assigned_element = as_if<DOM::Element>(*slottable);
             if (!assigned_element || assigned_element->style_node_id() == no_style_node)
                 continue;
@@ -2292,7 +2293,12 @@ static void publish_layer_order_for_sheet(StyleSheetState const& sheet, DOM::Doc
     });
 }
 
-static void compile_rules_into(RuleCompilationContext const& context, StyleSheetState const& sheet, u64 rule_identity = 0, Parser::ValueParserFFI::NativeCompilationPurpose purpose = Parser::ValueParserFFI::NativeCompilationPurpose::Rules)
+enum class MayNameLayers : u8 {
+    No,
+    Yes,
+};
+
+static void compile_rules_into(RuleCompilationContext const& context, StyleSheetState const& sheet, u64 rule_identity = 0, Parser::ValueParserFFI::NativeCompilationPurpose purpose = Parser::ValueParserFFI::NativeCompilationPurpose::Rules, MayNameLayers may_name_layers = MayNameLayers::Yes)
 {
     Parser::ValueParserFFI::NativeStylePublication publication {
         .host = context.style_engine.host(),
@@ -2314,7 +2320,9 @@ static void compile_rules_into(RuleCompilationContext const& context, StyleSheet
         return true;
     };
     visit_compilation(sheet, rule_identity, *context.document, purpose, visit, publication);
-    if (purpose == Parser::ValueParserFFI::NativeCompilationPurpose::Rules)
+    // OPTIMIZATION: The layer order is made from every rule of every sheet of the scope. Rules that name no layer
+    //               leave it as it is.
+    if (purpose == Parser::ValueParserFFI::NativeCompilationPurpose::Rules && may_name_layers == MayNameLayers::Yes)
         publish_layer_order_for_sheet(sheet, *context.document);
 }
 
@@ -2493,7 +2501,7 @@ bool stop_sharing_compiled_style_sheet(StyleSheetState& sheet)
 
 // A rule arrived in one document's engine. Compile it, and everything it brings with it, into the
 // position it holds there.
-static void record_style_rule_inserted_in(u64 identity, bool changes_environment, StyleSheetState& sheet, DOM::Document& document)
+static void record_style_rule_inserted_in(u64 identity, bool changes_environment, MayNameLayers may_name_layers, StyleSheetState& sheet, DOM::Document& document)
 {
     document.flush_deferred_style_change_event();
     auto& style_computer = document.style_computer();
@@ -2511,7 +2519,7 @@ static void record_style_rule_inserted_in(u64 identity, bool changes_environment
         document,
         style_computer
     };
-    compile_rules_into(context, sheet, identity);
+    compile_rules_into(context, sheet, identity, Parser::ValueParserFFI::NativeCompilationPurpose::Rules, may_name_layers);
 }
 
 // A rule arrived. Compile it, and everything it brings with it, into the position it holds.
@@ -2521,24 +2529,25 @@ void record_style_rule_inserted(CSSRule& rule)
         record_style_rule_inserted(rule.native_rule(), *source_sheet);
 }
 
-static void record_style_rule_inserted(u64 identity, bool changes_environment, StyleSheetState& source_sheet)
+static void record_style_rule_inserted(u64 identity, bool changes_environment, MayNameLayers may_name_layers, StyleSheetState& source_sheet)
 {
     auto* sheet = owning_compiled_sheet(&source_sheet);
     if (!sheet || stop_sharing_compiled_style_sheet(*sheet))
         return;
     for_each_document_with_engine_copy(*sheet, [&](DOM::Document& document) {
-        record_style_rule_inserted_in(identity, changes_environment, *sheet, document);
+        record_style_rule_inserted_in(identity, changes_environment, may_name_layers, *sheet, document);
     });
 }
 
 void record_style_rule_inserted(RustRule const& rule, StyleSheetState& source_sheet)
 {
-    record_style_rule_inserted(rule.identity(), rule_change_needs_style_environment_bump(rule), source_sheet);
+    auto may_name_layers = rule.is_style_rule_without_child_rules() ? MayNameLayers::No : MayNameLayers::Yes;
+    record_style_rule_inserted(rule.identity(), rule_change_needs_style_environment_bump(rule), may_name_layers, source_sheet);
 }
 
 void record_imported_style_sheet_loaded(u64 import_rule_identity, StyleSheetState& source_sheet)
 {
-    record_style_rule_inserted(import_rule_identity, true, source_sheet);
+    record_style_rule_inserted(import_rule_identity, true, MayNameLayers::Yes, source_sheet);
 }
 
 // A rule left. Retire the identities it compiled into, so nothing it decided keeps deciding.
@@ -3080,8 +3089,8 @@ void record_element_attribute_changed(DOM::Element& element, Utf16FlyString cons
         || (is<HTML::HTMLInputElement>(element) && first_is_one_of(name, HTML::AttributeNames::size, HTML::AttributeNames::type, HTML::AttributeNames::min, HTML::AttributeNames::max, HTML::AttributeNames::step))
         || (is<HTML::HTMLCanvasElement>(element) && (name == HTML::AttributeNames::width || name == HTML::AttributeNames::height)))
         record_element_replaced_content_input(element);
-    // A table's border attribute moves its cells' border hints.
-    if (name == HTML::AttributeNames::border && is<HTML::HTMLTableElement>(element)) {
+    // A table's border and cellpadding attributes move its cells' border and padding hints.
+    if ((name == HTML::AttributeNames::border || name == HTML::AttributeNames::cellpadding) && is<HTML::HTMLTableElement>(element)) {
         element.for_each_in_subtree_of_type<HTML::HTMLTableCellElement>([](auto& cell) {
             republish_presentational_hints(cell);
             return TraversalDecision::Continue;

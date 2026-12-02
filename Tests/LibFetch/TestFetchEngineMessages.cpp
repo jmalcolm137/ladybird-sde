@@ -42,7 +42,7 @@ TEST_CASE(commands_round_trip_their_payloads)
     modified_request.cookie = "a=b";
     modified_request.body = MUST(ByteBuffer::copy("modified"sv.bytes()));
     commands.append(Command::ResolveNetworkInterception { .fetch_id = FetchId(10), .continuation_id = ContinuationId(11), .decision = move(modified_request) });
-    commands.append(Command::TransportControl { .request_id = RequestId(8), .transport_epoch = TransportEpoch(9), .operation = Command::TransportControl::ReleaseNavigationHoldUpTo { .byte_count = 4096 } });
+    commands.append(Command::TransportControl { .transport_id = TransportId(8), .operation = Command::TransportControl::ReleaseNavigationHoldUpTo { .byte_count = 4096 } });
 
     Vector<u64> seen_ids;
     for (auto& command : commands) {
@@ -72,9 +72,8 @@ TEST_CASE(commands_round_trip_their_payloads)
                 seen_ids.append(resolve.fetch_id.value());
             },
             [&](Command::TransportControl const& control) {
-                EXPECT_EQ(control.transport_epoch, TransportEpoch(9));
                 EXPECT_EQ(control.operation.get<Command::TransportControl::ReleaseNavigationHoldUpTo>().byte_count, 4096u);
-                seen_ids.append(control.request_id.value());
+                seen_ids.append(control.transport_id.value());
             },
             [&](Command::NavigationBodyAdopted const&) { FAIL("no navigation body was adopted"); },
             [&](Command::AdoptNetworkTransport const&) { FAIL("no transport was posted"); });
@@ -253,7 +252,6 @@ TEST_CASE(events_round_trip_their_payloads)
             .resource = URL::Parser::basic_parse("https://example.com/image"sv).release_value(),
             .reported_to = Web::ContentSecurityPolicy::RequestViolation::RemoteClient {
                 .policy_index = 2,
-                .navigation = Web::HTML::RemoteClientNavigation { .navigable_id = { .namespace_id = 3, .local_id = 4 }, .navigation_id = "navigation"_utf16 },
             },
         },
     });
@@ -411,8 +409,6 @@ TEST_CASE(events_round_trip_their_payloads)
                 EXPECT_EQ(violation.resource.serialize(), "https://example.com/image"sv);
                 auto const& client = violation.reported_to.get<Web::ContentSecurityPolicy::RequestViolation::RemoteClient>();
                 EXPECT_EQ(client.policy_index, 2u);
-                EXPECT_EQ(client.navigation->navigable_id, (Web::HTML::CrossProcessId { .namespace_id = 3, .local_id = 4 }));
-                EXPECT_EQ(client.navigation->navigation_id, "navigation"sv);
                 seen_violation_report = true;
             },
             [&](Event::FetchEnded const&) { seen_fetch_end = true; });

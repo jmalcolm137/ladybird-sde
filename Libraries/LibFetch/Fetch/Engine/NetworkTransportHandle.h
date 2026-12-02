@@ -8,6 +8,7 @@
 
 #include <AK/Function.h>
 #include <AK/ThreadID.h>
+#include <AK/ThreadSafeWeakable.h>
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
 #include <LibFetch/Fetch/Engine/Ids.h>
@@ -25,7 +26,8 @@ public:
     virtual ~NetworkTransportHandle() override;
 
     [[nodiscard]] RequestId request_id() const { return RequestId { m_request->id() }; }
-    [[nodiscard]] TransportEpoch transport_epoch() const { return TransportEpoch { m_request->transport_epoch() }; }
+    [[nodiscard]] NonnullRefPtr<Requests::Request> const& request() const { return m_request; }
+    [[nodiscard]] TransportId id() const { return m_id; }
 
     // The key another client adopts the request by, while this process holds its lease.
     [[nodiscard]] Optional<Requests::RequestTransferLeaseKey> const& transfer_lease() const { return m_request->transfer_lease(); }
@@ -39,12 +41,14 @@ public:
 
     void release_transfer_lease();
 
-    // The agent's controls, which reach the transport through the given executor. A stop is requested from the moment
+    void set_control_executor(FetchExecutor&);
+
+    // The agent's controls reach the transport through its executor. A stop is requested from the moment
     // it is posted.
-    void post_stop(FetchExecutor&);
+    void post_stop();
     [[nodiscard]] bool is_stop_requested() const { return m_stop_requested; }
-    void post_release_navigation_hold(FetchExecutor&);
-    void post_release_navigation_hold_up_to(FetchExecutor&, u64 byte_count);
+    void post_release_navigation_hold();
+    void post_release_navigation_hold_up_to(u64 byte_count);
 
     // Runs in the first post_stop(), unless it was taken before.
     void set_on_stop_requested(Function<void()>);
@@ -58,8 +62,10 @@ private:
     explicit NetworkTransportHandle(NonnullRefPtr<Requests::Request>);
 
     [[nodiscard]] bool is_on_owner_thread() const { return m_owner_thread.is_current_thread(); }
-    void post_transport_control(FetchExecutor&, auto operation);
+    void post_transport_control(auto operation);
 
+    ThreadSafeWeakRef<FetchExecutor> m_control_executor;
+    TransportId const m_id;
     NonnullRefPtr<Requests::Request> m_request;
     AK::ThreadID m_owner_thread { AK::ThreadID::current() };
     bool m_stop_requested { false };

@@ -742,7 +742,7 @@ fn text_prefix(
 }
 
 /// A new Text node with the node document `document` and the data `data`.
-pub(super) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
+pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
     let document_pointer = document.pointer();
     allocate(main_thread, document, &objects.text, |node| TextObject {
@@ -879,7 +879,7 @@ pub(super) fn create_attr(
 }
 
 /// A new DocumentFragment node with the node document `document`, which has no host.
-pub(super) fn create_document_fragment(main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
+pub(crate) fn create_document_fragment(main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.document_fragment_vtable);
     let document_pointer = document.pointer();

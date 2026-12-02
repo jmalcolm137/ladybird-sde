@@ -20,6 +20,7 @@ use libgc_api::Trace;
 
 use super::event_target::EventTargetMember;
 use super::event_target::EventTargetRef;
+use super::node_ref::NodeRef;
 use crate::stage::MainThread;
 
 /// Where DOM::Event embeds its core, in bytes from the start of the event's cell, which Event.cpp asserts.
@@ -116,6 +117,16 @@ impl EventPathItem {
     #[inline(always)]
     pub(super) fn invocation_target_in_shadow_tree(&self) -> bool {
         self.invocation_target_in_shadow_tree.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn root_of_closed_tree(&self) -> bool {
+        self.root_of_closed_tree.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_in_closed_tree(&self) -> bool {
+        self.slot_in_closed_tree.get()
     }
 }
 
@@ -353,6 +364,15 @@ impl EventCore {
         self.related_target.set(related_target);
     }
 
+    /// # Safety
+    ///
+    /// See [`EventCore::target`].
+    #[inline(always)]
+    pub(super) unsafe fn current_target(&self) -> Option<EventTargetRef> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { EventTargetRef::from_member(&self.current_target) }
+    }
+
     #[inline(always)]
     pub(super) fn set_current_target(&self, current_target: Option<EventTargetRef>) {
         self.current_target.set(current_target);
@@ -435,6 +455,19 @@ impl EventRef {
         Self {
             cell: NonNull::from(cell),
         }
+    }
+
+    /// Whether the event's isTrusted attribute is initialized to true.
+    #[inline(always)]
+    pub(crate) fn is_trusted(self) -> bool {
+        self.core().is_trusted()
+    }
+
+    /// The event's target, where it is a node.
+    #[inline(always)]
+    pub(crate) fn target_node(self) -> Option<NodeRef> {
+        // SAFETY: The event is alive, which keeps its target alive.
+        unsafe { self.core().target() }.and_then(|target| target.as_node())
     }
 
     /// The event's core, read for as long as the reference is borrowed, during which nothing may call into C++.

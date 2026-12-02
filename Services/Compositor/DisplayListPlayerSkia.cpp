@@ -895,9 +895,12 @@ void DisplayListPlayerSkia::play_command(PaintLinearGradient const& command)
     SkMatrix matrix;
     matrix.setRotate(command.gradient_angle, rect_center.x(), rect_center.y());
 
+    // NB: A gradient that does not repeat extends its first and last colors past its gradient line. Repeating it
+    //     instead puts its first color where the edges of the box sample just past the end of the line.
+    auto tile_mode = command.color_stops.repeating ? SkTileMode::kRepeat : SkTileMode::kClamp;
     auto color_space = SkColorSpace::MakeSRGB();
     auto interpolation = to_skia_interpolation(command.interpolation_method);
-    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, SkTileMode::kRepeat, color_space }, interpolation };
+    SkGradient gradient { SkGradient::Colors { { colors.data(), colors.size() }, { color_stop_positions.data(), color_stop_positions.size() }, tile_mode, color_space }, interpolation };
     auto shader = SkShaders::LinearGradient(points.data(), gradient, &matrix);
 
     SkPaint paint;
@@ -944,7 +947,9 @@ void DisplayListPlayerSkia::play_command(PaintPathBoxShadow const& command)
     // The spread distance grows the shape of an outer shadow, and shrinks the shape whose outside casts an inner one,
     // by the outline of a stroke along the shape twice as wide.
     auto shadow_shape = shape;
-    if (command.spread_distance != 0) {
+    if (command.spread_shadow_shape_path_data.size != 0) {
+        shadow_shape = path_from_data(command.spread_shadow_shape_path_data);
+    } else if (command.spread_distance != 0) {
         SkPaint outline_paint;
         outline_paint.setStyle(SkPaint::kStroke_Style);
         outline_paint.setStrokeWidth(2 * AK::abs(command.spread_distance));

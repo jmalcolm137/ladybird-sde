@@ -108,10 +108,7 @@ class TimelineView;
 
 namespace Web::ARIA {
 
-class AriaData;
 class ARIAMixin;
-
-enum class StateAndProperties;
 
 }
 
@@ -258,7 +255,6 @@ namespace Web::CSS {
 enum class ElementBoxKind : u8;
 
 class AbstractImageStyleValue;
-class AbstractOrHypotheticalElement;
 class Angle;
 class AnglePercentage;
 class AngleStyleValue;
@@ -274,7 +270,6 @@ class ColorStyleValue;
 class ComputedStyleWorkingSet;
 class ComputedValues;
 class ComputedStyleRecordView;
-class ContainerQuery;
 class ContentStyleValue;
 class CounterDefinitionsStyleValue;
 class CounterStyleStyleValue;
@@ -326,7 +321,6 @@ class LengthPercentageOrAuto;
 class LengthStyleValue;
 class MediaList;
 class MediaQueryList;
-class Number;
 class NumberStyleValue;
 class NumericType;
 class OpacityValueStyleValue;
@@ -334,7 +328,6 @@ class PendingSubstitutionStyleValue;
 class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
-class Ratio;
 class RatioStyleValue;
 class Resolution;
 class ResolutionStyleValue;
@@ -658,8 +651,6 @@ class CanvasRenderingContext2D;
 class CheckUnloadingCanceledState;
 class ClassicScript;
 class CloseEvent;
-class CloseWatcher;
-class CloseWatcherManager;
 class CustomElementDefinition;
 class CustomElementRegistry;
 class CustomStateSet;
@@ -707,7 +698,6 @@ class HTMLHeadElement;
 class HTMLHeadingElement;
 class HTMLHRElement;
 class HTMLHtmlElement;
-class HTMLHyperlinkElementUtils;
 class HTMLIFrameElement;
 class HTMLImageElement;
 class HTMLInputElement;
@@ -787,10 +777,8 @@ class Navigator;
 class OffscreenCanvas;
 class OffscreenCanvasRenderingContext2D;
 class PluginArray;
-class PopoverTargetAttributes;
 class PreloadEntry;
 struct PreloadKey;
-class RadioButtonGroupRegistry;
 class RadioNodeList;
 class RemoteNavigable;
 class RemoteWindow;
@@ -803,10 +791,7 @@ class SharedWorker;
 class SharedWorkerGlobalScope;
 class Storage;
 class TextTrack;
-class TextTrackCue;
-class TextTrackCueList;
 class TextTrackList;
-class TextTrackObserver;
 class Timer;
 class TimeRanges;
 class UserActivation;
@@ -829,7 +814,6 @@ class WorkletEnvironmentSettingsObject;
 class WorkletGlobalScope;
 class WorkerLocation;
 class WorkerNavigator;
-class XMLSerializer;
 
 using CanvasColorType = Bindings::CanvasColorType;
 using CanvasDirection = Bindings::CanvasDirection;
@@ -852,8 +836,6 @@ struct NavigationParams;
 struct PreparedNavigation;
 struct PaintConfig;
 struct PolicyContainer;
-struct RemoteClientNavigation;
-struct SerializedFormData;
 struct SourceSnapshotParams;
 struct ToggleTaskTracker;
 
@@ -1238,12 +1220,6 @@ class NavigatorLocks;
 namespace Web::WebSockets {
 
 class WebSocket;
-
-}
-
-namespace Web::WebVTT {
-
-class VTTCue;
 
 }
 

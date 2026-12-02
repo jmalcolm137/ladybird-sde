@@ -82,7 +82,7 @@ private:
     virtual void crash_reports_changed() override;
     virtual void request_finished(u64 request_id, bool had_network_error, Optional<u32> response_code, Vector<HTTP::Header> response_headers, ByteString body) override;
     virtual void app_open_new_tab(Vector<URL::URL> urls) override;
-    virtual void app_open_new_window(Vector<URL::URL> urls) override;
+    virtual void app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private) override;
     virtual void view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text) override;
     virtual void view_close_preflight_finished(u64 view_id, u64 request_id, bool may_close) override;
     virtual void view_page_dumps(u64 view_id, u64 request_id, Optional<String> dumps) override;
@@ -163,7 +163,8 @@ private:
     virtual void view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name) override;
     virtual void view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request) override;
     virtual void view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options) override;
-    virtual void view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id) override;
+    virtual void view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind kind, String rp_id, ByteBuffer qr_code) override;
+    virtual void view_update_phone_prompt(u64 view_id, WebView::PhonePromptState state) override;
     virtual void view_dismiss_passkey_prompt(u64 view_id) override;
     virtual void view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason reason, String rp_id) override;
     virtual void view_show_passkey_message(u64 view_id, WebView::PasskeyMessage message, String rp_id) override;

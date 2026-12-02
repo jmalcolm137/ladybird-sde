@@ -41,6 +41,8 @@ use super::node_core::DOCUMENT_OBSERVES_CHARACTER_DATA;
 use super::node_core::DOCUMENT_OBSERVES_CHILD_LIST;
 use super::node_core::NodeMember;
 use super::node_ref::NodeRef;
+use super::rare_extras::RARE_DATA_EXTRAS_OFFSET;
+use super::rare_extras::RareExtrasField;
 use super::trace::member_cell_address;
 use crate::stage::MainThread;
 
@@ -374,18 +376,23 @@ impl RegisteredObserverList {
 }
 
 /// DOM::Node::m_rare_data, an OwnPtr<Node::RareData> that C++ allocates and frees, and which keeps the node's
-/// registered observer list at RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET.
+/// registered observer list at RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET, and the field that points at the extras Rust
+/// keeps for the node at RARE_DATA_EXTRAS_OFFSET.
 #[repr(transparent)]
 pub struct RareDataField(Cell<*mut u8>);
 
-// SAFETY: Visits the entries of the registered observer list as owned slots. Only the DOM algorithms write the list
-//         while the node lives, and C++ frees it as it destroys the node, never in a finalizer.
+// SAFETY: Visits the entries of the registered observer list as owned slots, and the extras of the node. Only
+//         the DOM algorithms write the list while the node lives, and C++ frees it as it destroys the node, never in a
+//         finalizer.
 unsafe impl Trace for RareDataField {
     #[inline(always)]
     fn trace<'c>(&'c self, visitor: &mut libgc_api::Visitor<'c>) {
         if let Some(list) = self.registered_observer_list() {
             // SAFETY: See above.
             unsafe { visitor.visit_owned_slots(list) };
+        }
+        if let Some(extras) = self.extras_field() {
+            extras.trace(visitor);
         }
     }
 }
@@ -412,6 +419,17 @@ impl RareDataField {
         }
         // SAFETY: Node::RareData keeps its list at the offset, which Node.h asserts, and lives as long as its node.
         Some(unsafe { &*rare_data.add(RARE_DATA_REGISTERED_OBSERVER_LIST_OFFSET).cast() })
+    }
+
+    /// The field that points at the extras of the node, or none where the node has no rare data.
+    #[inline(always)]
+    pub(super) fn extras_field<'a>(&self) -> Option<&'a RareExtrasField> {
+        let rare_data = self.0.get();
+        if rare_data.is_null() {
+            return None;
+        }
+        // SAFETY: Node::RareData keeps the field at the offset, which Node.cpp asserts, and lives as long as its node.
+        Some(unsafe { &*rare_data.add(RARE_DATA_EXTRAS_OFFSET).cast() })
     }
 }
 

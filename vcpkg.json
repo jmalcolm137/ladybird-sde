@@ -51,6 +51,10 @@
         "zlib",
         "ladybird-components",
         {
+          "name": "vaapi",
+          "platform": "linux"
+        },
+        {
           "name": "vulkan",
           "platform": "linux"
         }
@@ -475,7 +479,7 @@
     },
     {
       "name": "skia",
-      "version": "148#0"
+      "version": "148#2"
     },
     {
       "name": "sparkle",

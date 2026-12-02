@@ -30,6 +30,7 @@ class CanonicalWindowEnvironmentSettingsObject;
 class CanonicalWorkerEnvironmentSettingsObject;
 class CanonicalSessionHistoryEntry;
 class CanonicalNavigable;
+class CanonicalNavigation;
 class CanonicalSimilarOriginWindowAgent;
 class CanonicalTraversable;
 class CanonicalWindow;
@@ -40,14 +41,17 @@ class DefaultBrowser;
 class DownloadStore;
 class ExternalURLHandler;
 class FaviconStore;
+class FileSystemStore;
 class FontService;
 class FontServiceHost;
+class HelperOutputRelay;
 class HistoryStore;
 class HSTSStore;
 class ImageDecoderControlClient;
 class ImageDecoderManager;
 class MicrophoneAuthorizer;
 class NavigationLoader;
+class NavigationParamsCreation;
 class OutOfProcessWebView;
 class NotificationBackend;
 class NotificationManager;
@@ -89,6 +93,9 @@ struct UpdateCheckResult;
 struct WebContentOptions;
 class WebContentPage;
 
+enum class AllowPOST : u8;
+enum class IsPrivate : u8;
+enum class MayReadLocalFile : u8;
 enum class UpdateCheckTrigger : u8;
 
 }

@@ -1318,10 +1318,19 @@ impl PreparedInlineContent {
         if !context.atomic_items_are_right_to_left {
             context.bidi_paragraphs = self.bidi_paragraphs();
         }
+        let atomic_fork_candidates = if atomic_sizing != AtomicInlineSizing::Contributions {
+            context.atomic_inline_fork_candidates(&self.items)
+        } else {
+            Vec::new()
+        };
         let (entered_box_model_nodes, empty_inline_boxes, items) = RunItemResolver {
             context,
             prepared: &self,
             atomic_sizing,
+            atomic_fork_candidates,
+            next_atomic_fork_candidate: 0,
+            atomic_laid_out_ahead: formatting_context::ChildRunsLaidOutAhead::default(),
+            handed_over_atomic_to_runs_laid_out_ahead: false,
             pending_inline_edges: Vec::new(),
             closed_bidi_empty_boxes: Vec::new(),
             box_model_node_stack: Vec::new(),
@@ -1375,6 +1384,9 @@ impl<'pass> InlineContentPreparer<'pass> {
             code_unit_before_previous_text: None,
             code_unit_before_text: None,
         };
+        if !preparer.next_node.is_invalid() && preparer.facts(preparer.next_node).is_svg_resource_box() {
+            preparer.next_node = pass.next_sibling(preparer.next_node);
+        }
         preparer.is_unidirectional_left_to_right = preparer.compute_is_unidirectional_left_to_right();
         if !preparer.is_unidirectional_left_to_right {
             preparer.bidi = bidi::InlineContent::resolve(&pass, block_container, inline_basis);
@@ -1483,7 +1495,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             return false;
         }
 
-        let mut node = self.pass.first_child(containing_block);
+        let mut node = self.next_node;
         while !node.is_invalid() {
             let facts = self.facts(node);
             if !facts.is_text_node() {
@@ -1497,7 +1509,7 @@ impl<'pass> InlineContentPreparer<'pass> {
 
             loop {
                 node = self.next_inline_node_in_pre_order(node, containing_block);
-                if !node.is_invalid() && self.facts(node).is_svg_mask_box() {
+                if !node.is_invalid() && self.facts(node).is_svg_resource_box() {
                     node = self.pass.next_sibling(node);
                 }
                 if node.is_invalid() {
@@ -1583,7 +1595,7 @@ impl<'pass> InlineContentPreparer<'pass> {
         }
         loop {
             self.next_node = self.next_inline_node_in_pre_order(self.next_node, self.block_container);
-            if !self.next_node.is_invalid() && self.facts(self.next_node).is_svg_mask_box() {
+            if !self.next_node.is_invalid() && self.facts(self.next_node).is_svg_resource_box() {
                 self.next_node = self.pass.next_sibling(self.next_node);
             }
             if self.next_node.is_invalid() {
@@ -2110,6 +2122,10 @@ struct RunItemResolver<'resolver, 'context> {
     context: &'resolver mut inline_formatting_context::InlineFormattingContext<'context>,
     prepared: &'resolver PreparedInlineContent,
     atomic_sizing: AtomicInlineSizing,
+    atomic_fork_candidates: Vec<(usize, Node)>,
+    next_atomic_fork_candidate: usize,
+    atomic_laid_out_ahead: formatting_context::ChildRunsLaidOutAhead,
+    handed_over_atomic_to_runs_laid_out_ahead: bool,
     pending_inline_edges: Vec<PendingInlineEdge>,
     closed_bidi_empty_boxes: Vec<Node>,
     /// The inline boxes the resolver is inside, each with the number of in-flow items there were when it began.
@@ -2686,8 +2702,14 @@ impl<'context> RunItemResolver<'_, 'context> {
         if self.atomic_sizing == AtomicInlineSizing::Contributions {
             self.size_item_by_outer_inline_contributions(&mut item);
         } else {
-            let cells = self.context().hold_atomic_inline(node);
-            let (content_baselines, box_cells) = self.context().dimension_box_on_line(node, cells);
+            let (content_baselines, box_cells) = self.context.dimension_box_on_line_with_ahead(
+                item_index,
+                node,
+                &self.atomic_fork_candidates,
+                &mut self.next_atomic_fork_candidate,
+                &mut self.atomic_laid_out_ahead,
+                &mut self.handed_over_atomic_to_runs_laid_out_ahead,
+            );
             item.inline_size = box_cells.content_inline_size;
             item.padding_start = box_cells.padding_left;
             item.padding_end = box_cells.padding_right;
@@ -3546,7 +3568,7 @@ fn inline_extent_without_removed_whitespace<'item>(
         held_end_margin += item.entered_right_to_left_end_margin;
         position += item.margin_start - item.entered_right_to_left_end_margin + item.border_box_inline_size()
             - removed_inline_size;
-        let end = position.max(position + item.margin_end);
+        let end = (position - item.padding_end - item.border_end).max(position + item.margin_end);
         extent = Some(extent.map_or(end, |extent| extent.max(end)));
         position += item.margin_end;
         // NB: The end margin of a box that started before these items is already part of the line.

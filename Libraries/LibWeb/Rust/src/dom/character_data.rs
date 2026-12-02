@@ -44,7 +44,7 @@ use ak::Utf16StringUnits;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The data `data` with `count` code units from `offset` on replaced by `replacement`.
-fn replaced_data(
+pub(crate) fn replaced_data(
     data: &Utf16StringUnits<'_>,
     offset: usize,
     count: usize,
@@ -83,7 +83,7 @@ fn units_length(units: &Utf16StringUnits<'_>) -> usize {
 /// https://dom.spec.whatwg.org/#concept-cd-replace
 /// Answers false where it throws an "IndexSizeError" DOMException. `data_string` is a string with the code units of
 /// `data`, where the caller has one, which a replacement of the whole data shares.
-pub(super) fn replace_data(
+pub(crate) fn replace_data(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     offset: usize,
@@ -203,7 +203,7 @@ pub(super) fn replace_data(
 ///
 /// The code units must be live for the lifetime the caller picks.
 #[inline(always)]
-pub(super) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
+pub(crate) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
     // SAFETY: Guaranteed by the caller.
     unsafe {
         match latin1.is_null() {

@@ -5,6 +5,7 @@
  */
 
 #include <AK/Debug.h>
+#include <AK/HashMap.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibCore/EventLoop.h>
@@ -357,7 +358,6 @@ GC::Ref<WebIDL::Promise> RTCPeerConnection::set_local_description_impl(RTCLocalS
 {
     if (m_is_closed)
         return WebIDL::create_rejected_promise(relevant_realm(), WebIDL::InvalidStateError::create("RTCPeerConnection is closed"_utf16));
-    auto& realm = relevant_realm();
     // 1. Let description be the method's first argument.
     // 2. Let connection be the RTCPeerConnection object on which the method was invoked.
     // 3. Let sdp be description.sdp.
@@ -375,17 +375,11 @@ GC::Ref<WebIDL::Promise> RTCPeerConnection::set_local_description_impl(RTCLocalS
         type = Bindings::RTCSdpType::Answer;
     }
     // 4.2. If type is "offer", and sdp is not the empty string and not equal to connection.[[LastCreatedOffer]], then return a promise rejected with a newly created InvalidModificationError and abort these steps.
-    if (type == Bindings::RTCSdpType::Offer && !sdp.is_empty() && sdp != m_last_created_offer) {
-        auto rejected = WebIDL::create_promise(realm);
-        WebIDL::reject_promise(realm, rejected, WebIDL::InvalidModificationError::create("Local description SDP does not match last created offer"_utf16));
-        return rejected;
-    }
     // 4.3. If type is "answer" or "pranswer", and sdp is not the empty string and not equal to connection.[[LastCreatedAnswer]], then return a promise rejected with a newly created InvalidModificationError and abort these steps.
-    if ((type == Bindings::RTCSdpType::Answer || type == Bindings::RTCSdpType::Pranswer) && !sdp.is_empty() && sdp != m_last_created_answer) {
-        auto rejected = WebIDL::create_promise(realm);
-        WebIDL::reject_promise(realm, rejected, WebIDL::InvalidModificationError::create("Local description SDP does not match last created answer"_utf16));
-        return rejected;
-    }
+    // AD-HOC: Like other engines, accept and expose modified local descriptions. Google Meet relies on this
+    //         to add simulcast streams and header extensions.
+    // FIXME: The modifications have no effect on what is sent and received, since the backend only applies the
+    //        description that it created.
     if (sdp.is_empty() && type != Bindings::RTCSdpType::Rollback) {
         auto generated = type == Bindings::RTCSdpType::Offer ? create_an_offer() : create_an_answer();
         return WebIDL::react_to_promise(generated, GC::create_function(heap(), GC::captures(*this, type), [](auto& self, auto& type, JS::Value value) -> WebIDL::ExceptionOr<JS::Value> {
@@ -401,6 +395,53 @@ GC::Ref<WebIDL::Promise> RTCPeerConnection::set_local_description_impl(RTCLocalS
     return set_a_local_description(type, sdp);
 }
 
+// Log modifications ignored by the backend to help diagnose media mismatches.
+static void report_modifications_of_local_description(Bindings::RTCSdpType type, Utf16String const& created, Utf16String const& modified)
+{
+    static constexpr size_t MAX_LINES_REPORTED = 16;
+
+    auto created_utf8 = created.to_well_formed_utf8();
+    auto modified_utf8 = modified.to_well_formed_utf8();
+    auto lines_of = [](String const& sdp) {
+        Vector<StringView> lines;
+        sdp.bytes_as_string_view().for_each_split_view('\n', SplitBehavior::Nothing, [&](StringView line) {
+            line = line.trim_whitespace();
+            if (!line.is_empty())
+                lines.append(line);
+        });
+        return lines;
+    };
+    // Ignore line reordering.
+    auto lines_missing_from = [&](Vector<StringView> const& lines, Vector<StringView> const& other_lines) {
+        HashMap<StringView, size_t> remaining;
+        for (auto line : other_lines)
+            remaining.ensure(line, [] { return 0; })++;
+        Vector<StringView> missing;
+        for (auto line : lines) {
+            auto count = remaining.get(line);
+            if (count.has_value() && *count > 0)
+                remaining.set(line, *count - 1);
+            else
+                missing.append(line);
+        }
+        return missing;
+    };
+    auto created_lines = lines_of(created_utf8);
+    auto modified_lines = lines_of(modified_utf8);
+    auto added = lines_missing_from(modified_lines, created_lines);
+    auto removed = lines_missing_from(created_lines, modified_lines);
+
+    dbgln("RTCPeerConnection: The page set a local {} that it has modified, which has no effect on what is sent and received ({} lines added, {} removed)", idl_enum_to_string(type), added.size(), removed.size());
+    auto report = [](char sign, Vector<StringView> const& lines) {
+        for (auto line : lines.span().trim(MAX_LINES_REPORTED))
+            dbgln("  {} {}", sign, line);
+        if (lines.size() > MAX_LINES_REPORTED)
+            dbgln("  {} ... and {} more", sign, lines.size() - MAX_LINES_REPORTED);
+    };
+    report('+', added);
+    report('-', removed);
+}
+
 // FIXME: https://www.w3.org/TR/webrtc/#set-the-rtcsessiondescription (set the local session description)
 GC::Ref<WebIDL::Promise> RTCPeerConnection::set_a_local_description(Bindings::RTCSdpType type, Utf16String const& sdp)
 {
@@ -410,8 +451,13 @@ GC::Ref<WebIDL::Promise> RTCPeerConnection::set_a_local_description(Bindings::RT
     auto request_id = agent.next_request_id();
     m_pending_void_requests.set(request_id, p);
     m_pending_description_payloads.set(request_id, PendingDescription { type, sdp, true });
+    // The backend requires its last created description, so it only checks that a modified one is well-formed.
+    auto const& last_created = type == Bindings::RTCSdpType::Offer ? m_last_created_offer : m_last_created_answer;
+    auto is_modified = type != Bindings::RTCSdpType::Rollback && sdp != last_created;
+    if (is_modified)
+        report_modifications_of_local_description(type, last_created, sdp);
     if (auto* client = agent.client())
-        client->async_set_local_description(m_pc_id, request_id, idl_enum_to_string(type).to_well_formed_utf8(), sdp.to_well_formed_utf8());
+        client->async_set_local_description(m_pc_id, request_id, idl_enum_to_string(type).to_well_formed_utf8(), sdp.to_well_formed_utf8(), is_modified);
     return p;
 }
 
@@ -1815,7 +1861,7 @@ static Optional<Media::CodecID> video_codec_from_name(StringView name)
     return {};
 }
 
-void RTCPeerConnection::on_encoded_video_frame_received(u64 receiver_id, u32 ssrc, u32 rtp_timestamp, u8 payload_type, String codec, bool is_key_frame, ByteBuffer payload)
+void RTCPeerConnection::on_encoded_video_frame_received(u64 receiver_id, u32 ssrc, Vector<u32> csrcs, u32 rtp_timestamp, u8 payload_type, String codec, bool is_key_frame, ByteBuffer payload)
 {
     if (m_is_closed)
         return;
@@ -1833,6 +1879,7 @@ void RTCPeerConnection::on_encoded_video_frame_received(u64 receiver_id, u32 ssr
         return;
     }
 
+    (*receiver)->received_frame(ssrc, rtp_timestamp, move(csrcs));
     EncodedFrame frame {
         .payload = move(payload),
         .ssrc = ssrc,
@@ -1908,6 +1955,7 @@ void RTCPeerConnection::deliver_received_video_frame(u64 receiver_id, EncodedFra
     RefPtr source = (*receiver)->encoded_video_source();
     if (!source)
         return;
+    (*receiver)->delivered_frame(frame.ssrc, frame.rtp_timestamp, HighResolutionTime::get_time_origin_timestamp(relevant_global_object()) + HighResolutionTime::current_high_resolution_time(relevant_global_object()));
     source->deliver({
         .codec_id = video.codec,
         .is_key_frame = video.is_key_frame,
@@ -1916,25 +1964,26 @@ void RTCPeerConnection::deliver_received_video_frame(u64 receiver_id, EncodedFra
     });
 }
 
-void RTCPeerConnection::on_encoded_audio_frame_received(u64 receiver_id, u32 ssrc, u32 rtp_timestamp, u16 sequence_number, u8 payload_type, ByteBuffer payload)
+void RTCPeerConnection::on_encoded_audio_frame_received(u64 receiver_id, u32 ssrc, Vector<u32> csrcs, Optional<u8> audio_level, Vector<u8> csrc_levels, u32 rtp_timestamp, u16 sequence_number, u8 payload_type, ByteBuffer payload)
 {
     auto receiver_iter = m_remote_receivers_by_id.get(receiver_id);
     if (!receiver_iter.has_value())
         return;
     auto receiver = *receiver_iter;
+    receiver->received_frame(ssrc, rtp_timestamp, move(csrcs), audio_level, move(csrc_levels));
 
     auto transform = receiver->transform();
     auto* script_transform_ref = transform.get_pointer<GC::Ref<RTCRtpScriptTransform>>();
     if (!script_transform_ref) {
         if (transform.has<Empty>())
-            feed_decoded_audio(receiver_id, payload_type, move(payload), rtp_timestamp);
+            feed_decoded_audio(receiver_id, ssrc, payload_type, move(payload), rtp_timestamp);
         return;
     }
     auto& script_transform = **script_transform_ref;
     m_receiver_audio_ssrcs.set(receiver_id, ssrc);
     deliver_frames_written_by(script_transform, receiver_id, [](RTCPeerConnection& self, u64 receiver_id, EncodedFrame frame) {
         if (self.m_receiver_audio_ssrcs.get(receiver_id) == frame.ssrc)
-            self.feed_decoded_audio(receiver_id, frame.payload_type, move(frame.payload), frame.rtp_timestamp);
+            self.feed_decoded_audio(receiver_id, frame.ssrc, frame.payload_type, move(frame.payload), frame.rtp_timestamp);
     });
 
     script_transform.enqueue_encoded_frame({
@@ -1948,7 +1997,7 @@ void RTCPeerConnection::on_encoded_audio_frame_received(u64 receiver_id, u32 ssr
 }
 
 // Decode one decrypted audio packet and deliver the PCM through the receiver's track.
-void RTCPeerConnection::feed_decoded_audio(u64 receiver_id, u8 payload_type, ByteBuffer payload, u32 rtp_timestamp)
+void RTCPeerConnection::feed_decoded_audio(u64 receiver_id, u32 ssrc, u8 payload_type, ByteBuffer payload, u32 rtp_timestamp)
 {
     if (m_is_closed)
         return;
@@ -1991,6 +2040,7 @@ void RTCPeerConnection::feed_decoded_audio(u64 receiver_id, u8 payload_type, Byt
     m_decoded_audio_scratch.resize(block.sample_count());
     block.copy_to_interleaved(m_decoded_audio_scratch.span());
     dbgln_if(WEBRTC_DEBUG, "RTCPeerConnection: decoded audio receiver={} frames={} spec={}", receiver_id, block.frame_count(), block.sample_specification());
+    (*receiver)->delivered_frame(ssrc, rtp_timestamp, HighResolutionTime::get_time_origin_timestamp(relevant_global_object()) + HighResolutionTime::current_high_resolution_time(relevant_global_object()));
     (*receiver)->track()->deliver_audio_frames(m_decoded_audio_scratch.data(), block.frame_count(), block.channel_count(), block.sample_specification().sample_rate());
 }
 

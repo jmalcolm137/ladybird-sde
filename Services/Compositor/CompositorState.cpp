@@ -682,11 +682,11 @@ void CompositorState::set_context_visibility(Web::CompositorContextId context_id
 // they have.
 static constexpr auto SCREENSHOT_VIDEO_SINK_LIMIT = AK::Duration::from_seconds(2);
 
-void CompositorState::request_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap)
+void CompositorState::request_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
 {
     VERIFY(presented_context_if_present(context_id));
 
-    PendingScreenshot screenshot { requester.web_content_client_id(), context_id, request_id, move(target_bitmap), {}, {} };
+    PendingScreenshot screenshot { requester.web_content_client_id(), context_id, request_id, move(target_bitmap), origin, {}, {} };
     catch_up_newly_drawn_screenshot_sinks(screenshot);
 
     auto screenshot_id = m_next_pending_screenshot_id++;
@@ -790,7 +790,7 @@ void CompositorState::paint_pending_screenshot(u64 screenshot_id)
     auto painted = false;
     if (presented_context_if_present(screenshot->context_id) && screenshot->target_bitmap.is_valid() && screenshot->target_bitmap.bitmap()) {
         auto target_surface = Gfx::PaintingSurface::wrap_bitmap(*screenshot->target_bitmap.bitmap());
-        painted = RustFFI::compositor_core_paint_screenshot(m_core, screenshot->context_id.value(), target_surface.ptr(), now_nanoseconds());
+        painted = RustFFI::compositor_core_paint_screenshot(m_core, screenshot->context_id.value(), target_surface.ptr(), screenshot->origin.x(), screenshot->origin.y(), now_nanoseconds());
     }
 
     auto* requester = web_content_client_if_present(screenshot->requester);
@@ -1312,16 +1312,21 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     m_gpu_work_in_flight.set(token);
     auto& event_loop = Core::EventLoop::current();
     auto did_finish = [self = NonnullRefPtr { *this }, &event_loop, token] {
+        if (self->m_frame_being_submitted == token)
+            self->m_frame_submitted_with_no_gpu_work_in_flight = token;
         event_loop.deferred_invoke([self, token] {
             self->gpu_work_finished(token);
         });
     };
+    // A flush that finds no GPU work to submit, with none submitted before still in flight, finishes before it returns.
+    m_frame_being_submitted = token;
     if (surface)
         DisplayListPlayerSkia::flush_async(*surface, move(did_finish));
     else if (m_skia_backend_context)
         m_skia_backend_context->flush_and_submit_async(move(did_finish));
     else
         did_finish();
+    m_frame_being_submitted = {};
     schedule_gpu_completion_check();
     return token;
 }
@@ -1334,8 +1339,11 @@ void CompositorState::gpu_work_finished(u64 token)
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
 }
 
-void CompositorState::hand_off_once_gpu_work_is_scheduled([[maybe_unused]] u64 token)
+void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
 {
+    // The frame waits for no GPU work, and is delivered as finished on the next turn of the event loop.
+    if (m_frame_submitted_with_no_gpu_work_in_flight == token)
+        return;
 #if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
     auto& event_loop = Core::EventLoop::current();
     auto deliver = [self = NonnullRefPtr { *this }, &event_loop, token] {

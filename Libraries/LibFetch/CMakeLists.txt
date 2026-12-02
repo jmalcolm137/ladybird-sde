@@ -1,7 +1,9 @@
 set(SOURCES
     ContentSecurityPolicy/Directives/DirectiveOperations.cpp
     ContentSecurityPolicy/Directives/FetchIntegration.cpp
+    ContentSecurityPolicy/Directives/HTMLIntegration.cpp
     ContentSecurityPolicy/FetchIntegration.cpp
+    ContentSecurityPolicy/HTMLIntegration.cpp
     ContentSecurityPolicy/RequestViolation.cpp
     Fetch/Engine/FetchBodyDeliveryGate.cpp
     Fetch/Engine/FetchByteChannel.cpp
@@ -18,6 +20,7 @@ set(SOURCES
     Fetch/Fetching/NetworkObserverHooks.cpp
     Fetch/Fetching/PendingResponse.cpp
     Fetch/Fetching/RefCountedFlag.cpp
+    Fetch/Fetching/RequestHeaders.cpp
     Fetch/Infrastructure/FetchParams.cpp
     Fetch/Infrastructure/FetchTimingInfo.cpp
     Fetch/Infrastructure/HTTP.cpp
@@ -32,14 +35,30 @@ set(SOURCES
     Fetch/Infrastructure/NoSniffBlocking.cpp
     Fetch/Infrastructure/PortBlocking.cpp
     Fetch/Infrastructure/PreflightCache.cpp
+    HTML/PolicyContainerFromFetchResponse.cpp
+    Loader/ContentBlocker.cpp
+    Loader/GeneratedPagesLoader.cpp
     Loader/LoaderConfig.cpp
+    Loader/LocalResources.cpp
     MixedContent/AbstractOperations.cpp
     ReferrerPolicy/AbstractOperations.cpp
     SRI/IntegrityPolicy.cpp
     SRI/SRI.cpp
     UpgradeInsecureRequests/AbstractOperations.cpp
+    WebDriver/BiDiNetwork.cpp
 )
 
 ladybird_lib(LibFetch fetch EXPLICIT_SYMBOL_EXPORT)
 target_link_libraries(LibFetch PUBLIC LibWebCommon)
-target_link_libraries(LibFetch PRIVATE LibCore LibCrypto LibHTTP LibIPC LibRequests LibTextCodec LibURL)
+target_link_libraries(LibFetch PRIVATE LibCore LibCrypto LibHTTP LibIPC LibRequests LibTextCodec LibURL libweb_content_blocker_rust)
+
+import_rust_crate(MANIFEST_PATH ContentBlocker/Rust/Cargo.toml CRATE_NAME libweb_content_blocker_rust FEATURES allocator FFI_HEADER ContentBlockerRustFFI.h)
+if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+    # NB: The crate is an implementation detail of this library. Keep its symbols, including its copy of the Rust
+    #     standard library, out of the dynamic symbol table, as ELF symbol interposition would otherwise let the other
+    #     copies in the process bind to this one.
+    target_link_options(LibFetch PRIVATE LINKER:--exclude-libs=liblibweb_content_blocker_rust.a)
+endif()
+
+get_target_property(_content_blocker_rust_lib libweb_content_blocker_rust IMPORTED_LOCATION)
+set_property(SOURCE Loader/ContentBlocker.cpp APPEND PROPERTY OBJECT_DEPENDS ${_content_blocker_rust_lib})

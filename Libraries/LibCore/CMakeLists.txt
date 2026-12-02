@@ -41,6 +41,7 @@ endif()
 
 if (WIN32)
     list(APPEND SOURCES
+        AccessBroker.cpp
         AnonymousBufferWindows.cpp
         EventLoopImplementationWindows.cpp
         FileWindows.cpp
@@ -78,20 +79,24 @@ else()
     list(APPEND SOURCES FileWatcherUnimplemented.cpp)
 endif()
 
-# FIXME: Implement MemoryPressure for Windows and *BSD
+# FIXME: Implement MemoryPressure for *BSD
 if (LINUX)
     list(APPEND SOURCES Platform/MemoryPressureLinux.cpp)
 elseif (APPLE AND NOT IOS)
     list(APPEND SOURCES Platform/MemoryPressureMacOS.cpp)
+elseif (WIN32)
+    list(APPEND SOURCES Platform/MemoryPressureWindows.cpp)
 else ()
     list(APPEND SOURCES Platform/MemoryPressureUnimplemented.cpp)
 endif()
 
-# FIXME: Implement ProcessStatistics for Windows and *BSD
+# FIXME: Implement ProcessStatistics for *BSD
 if (LINUX)
     list(APPEND SOURCES Platform/ProcessStatisticsLinux.cpp)
 elseif (APPLE AND NOT IOS)
     list(APPEND SOURCES Platform/ProcessStatisticsMach.cpp)
+elseif (WIN32)
+    list(APPEND SOURCES Platform/ProcessStatisticsWindows.cpp)
 else ()
     list(APPEND SOURCES Platform/ProcessStatisticsUnimplemented.cpp)
 endif()
@@ -164,6 +169,7 @@ endif()
 
 if (WIN32)
     target_link_libraries(LibCore PRIVATE ntdll.dll)
+    ladybird_delay_load(LibCore user32.dll)
     find_path(DIRENT_INCLUDE_DIR dirent.h REQUIRED)
     target_include_directories(LibCore PRIVATE ${DIRENT_INCLUDE_DIR})
 endif()

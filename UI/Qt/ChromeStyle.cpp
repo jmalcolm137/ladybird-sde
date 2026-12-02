@@ -5,6 +5,7 @@
  */
 
 #include <AK/Platform.h>
+#include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
@@ -2255,6 +2256,8 @@ public:
             return TOOLTIP_DELAY_MS;
         if (hint == SH_ToolTip_FallAsleepDelay)
             return TOOLTIP_GRACE_PERIOD_MS;
+        if (hint == SH_MenuBar_AltKeyNavigation && show_menu_bar_option_available() && widget && widget->objectName() == "LadybirdMenuBar")
+            return true;
         if (hint == SH_Menu_SubMenuPopupDelay || hint == SH_Menu_SubMenuSloppyCloseTimeout)
             return SUBMENU_DELAY_MS;
         if (hint == SH_Menu_SubMenuUniDirection)
@@ -2501,6 +2504,27 @@ void paint_progress_ring(QPainter& painter, QPalette const& palette, QPointF cen
     // NB: Qt's angles are in sixteenths of a degree, counterclockwise from three o'clock.
     painter.setPen(QPen(Theme::accent(), LOADING_RING_LINE_WIDTH, Qt::SolidLine, Qt::RoundCap));
     painter.drawArc(ring_rect, 90 * 16, -qRound(clamp(progress, 0.0, 1.0) * 360 * 16));
+    painter.restore();
+}
+
+// NB: Whole dashes go evenly around the ring, starting from twelve o'clock, so that the ring looks the same at every
+//     size and has no seam where a dash pattern would wrap around.
+static constexpr int UNLOADED_RING_DASH_COUNT = 10;
+static constexpr qreal UNLOADED_RING_DASH_FRACTION = 0.65;
+
+void paint_unloaded_ring(QPainter& painter, QPalette const& palette, QPointF center)
+{
+    auto ring_rect = loading_ring_rect(center, LoadingRingSize::Favicon);
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(Theme::chrome(palette).disabled, LOADING_RING_LINE_WIDTH, Qt::SolidLine, Qt::FlatCap));
+    // NB: Qt's angles are in sixteenths of a degree, counterclockwise from three o'clock.
+    auto dash_period = 360.0 / UNLOADED_RING_DASH_COUNT;
+    auto dash_span = qRound(dash_period * UNLOADED_RING_DASH_FRACTION * 16);
+    for (int dash = 0; dash < UNLOADED_RING_DASH_COUNT; ++dash)
+        painter.drawArc(ring_rect, qRound((90.0 - (dash * dash_period)) * 16), -dash_span);
     painter.restore();
 }
 

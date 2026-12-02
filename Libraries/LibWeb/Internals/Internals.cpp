@@ -22,6 +22,7 @@
 #include <LibCore/Timer.h>
 #include <LibFetch/Fetch/Fetching/NetworkBodyPump.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
@@ -44,8 +45,6 @@
 #include <LibMediaClient/Client.h>
 #include <LibMediaCodecs/CodedFrame.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/ARIA/AriaData.h>
-#include <LibWeb/ARIA/StateAndProperties.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Internals.h>
 #include <LibWeb/Bindings/Intrinsics.h>
@@ -119,7 +118,6 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
 #include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Loader/ContentBlocker.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
@@ -937,6 +935,24 @@ void Internals::send_key(HTML::HTMLElement& target, Utf16String const& key_name,
     page().handle_keyup(key_code, modifiers, 0, false);
 }
 
+void Internals::send_key_at_position(HTML::HTMLElement& target, Utf16String const& position_key_name, Utf16String const& character, WebIDL::UnsignedShort modifiers)
+{
+    auto physical_key = UIEvents::key_code_from_string(position_key_name.utf16_view());
+    u32 code_point = 0;
+    for (auto c : character) {
+        code_point = c;
+        break;
+    }
+    auto key_code = UIEvents::code_point_to_key_code(code_point);
+    // With Ctrl, a letter key types the control character for that letter, as the UI reports it.
+    if ((modifiers & UIEvents::Mod_Ctrl) && is_ascii_alpha(code_point))
+        code_point = to_ascii_uppercase(code_point) - '@';
+    target.focus();
+
+    page().handle_keydown(key_code, modifiers, code_point, false, false, false, {}, false, {}, physical_key);
+    page().handle_keyup(key_code, modifiers, code_point, false, physical_key);
+}
+
 void Internals::paste(HTML::HTMLElement& target, Utf16String const& text)
 {
     auto& page = this->page();
@@ -1477,7 +1493,11 @@ void Internals::simulate_drop(double x, double y)
 
 void Internals::clear_storage_for_testing(Utf16String const& type)
 {
-    auto storage_endpoint = type == "session"_utf16 ? StorageAPI::StorageEndpointType::SessionStorage : StorageAPI::StorageEndpointType::LocalStorage;
+    auto storage_endpoint = StorageAPI::StorageEndpointType::LocalStorage;
+    if (type == "session"_utf16)
+        storage_endpoint = StorageAPI::StorageEndpointType::SessionStorage;
+    else if (type == "media-device-id"_utf16)
+        storage_endpoint = StorageAPI::StorageEndpointType::MediaDeviceIdSalt;
     page().client().page_did_request_clear_storage_for_testing(storage_endpoint, window().associated_document().relevant_settings_object());
 }
 
@@ -1553,6 +1573,7 @@ bool Internals::set_disk_cache_enabled_for_navigations(bool enabled)
 {
     auto was_enabled = Web::Fetch::Fetching::disk_cache_enabled_for_navigations_for_testing();
     Web::Fetch::Fetching::set_disk_cache_enabled_for_navigations_for_testing(enabled);
+    page().client().page_did_set_disk_cache_enabled_for_navigations_for_testing(enabled);
     return was_enabled;
 }
 
@@ -1634,6 +1655,8 @@ WebIDL::ExceptionOr<void> Internals::set_site_compatibility_data(Utf16String con
         return window().principal_realm().vm().throw_completion<JS::InternalError>(Utf16String::formatted("Could not set site compatibility data: {}", data.error()));
 
     Web::set_site_compatibility_data(data.release_value());
+    page().client().page_did_set_site_compatibility_data_for_testing(json.value());
+    page().invalidate_user_style();
     return {};
 }
 
@@ -1963,8 +1986,13 @@ Utf16String Internals::get_computed_label(DOM::Element& element)
 
 Utf16String Internals::get_computed_aria_level(DOM::Element& element)
 {
-    auto aria_data = MUST(ARIA::AriaData::build_data(element));
-    return MUST(ARIA::state_or_property_to_string_value(ARIA::StateAndProperties::AriaLevel, *aria_data));
+    // NB: This is how the aria-level state serializes: its integer value, or the empty string when it has none.
+    auto aria_level = element.aria_level_or_default_semantics();
+    if (!aria_level.has_value())
+        return {};
+    if (auto level = aria_level->to_number<i32>(); level.has_value())
+        return Utf16String::number(*level);
+    return {};
 }
 
 void Internals::set_accessibility_focus_target(DOM::Element& element)
@@ -2265,6 +2293,8 @@ String Internals::dump_accessibility_node_data(GC::Ref<DOM::Node> node)
             builder.appendff(" span={}x{}", data.details->column_span, data.details->row_span);
         if (data.details->cell_column_index != -1)
             field("column_index"sv, data.details->cell_column_index);
+        if (data.details->table_row_index != -1)
+            field("row_index"sv, data.details->table_row_index);
         if (data.details->table_row_count != -1 || data.details->table_column_count != -1)
             builder.appendff(" table={}x{}", data.details->table_row_count, data.details->table_column_count);
         if (data.details->table_caption_id != -1)
