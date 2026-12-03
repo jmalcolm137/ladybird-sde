@@ -286,6 +286,11 @@
                     "url": "https://chromium.googlesource.com/libyuv/libyuv",
                     "commit": "d98915a654d3564e4802a0004add46221c4e4348",
                     "x-branch": "1916"
+                },
+                {
+                    "type": "file",
+                    "path": "libyuv/libyuvConfig.cmake",
+                    "dest-filename": "libyuvConfig.cmake"
                 }
             ],
             "config-opts": [
@@ -295,6 +300,9 @@
             ],
             "cleanup": [
                 "/bin"
+            ],
+            "post-install": [
+                "install -Dm644 libyuvConfig.cmake /app/lib/cmake/libyuv/libyuvConfig.cmake"
             ]
         },
         {
