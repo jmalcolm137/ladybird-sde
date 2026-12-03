@@ -24,7 +24,8 @@
         "--env=LADYBIRD_ENGINE_HOST=/app/libexec/LadybirdEngine",
         "--env=LADYBIRD_SOURCE_DIR=/app",
         "--env=SERENITY_RES_ROOT=/app/share/res",
-        "--talk-name=org.freedesktop.Flatpak"
+        "--talk-name=org.freedesktop.Flatpak",
+        "--system-talk-name=org.bluez"
     ],
     "cleanup": [
         "/sbin",
@@ -75,42 +76,6 @@
                 "-DSIMDUTF_TESTS=OFF",
                 "-DSIMDUTF_BENCHMARKS=OFF",
                 "-DSIMDUTF_TOOLS=OFF"
-            ]
-        },
-        {
-            "name": "libpng",
-            "buildsystem": "cmake-ninja",
-            "sources": [
-                {
-                    "type": "git",
-                    "url": "https://github.com/pnggroup/libpng.git",
-                    "tag": "v1.6.59"
-                },
-                {
-                    "type": "file",
-                    "url": "https://downloads.sourceforge.net/project/libpng-apng/libpng16/1.6.59/libpng-1.6.59-apng.patch.gz",
-                    "sha512": "a27ed2769b3c8d1703267b807663aa8e543b62355237e223d7731662034dd126951b88117c1038dc976750cf515d7e0e26e4a9278bf951f96ec4ed8f74105db7"
-                },
-                {
-                    "type": "shell",
-                    "commands": [
-                        "gunzip -k libpng-1.6.59-apng.patch.gz",
-                        "patch -p1 -i libpng-1.6.59-apng.patch"
-                    ]
-                }
-            ],
-            "config-opts": [
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DCMAKE_PREFIX_PATH=/app",
-                "-DPNG_FRAMEWORK=OFF",
-                "-DPNG_TESTS=OFF",
-                "-DPNG_TOOLS=OFF",
-                "-DSKIP_INSTALL_EXECUTABLES=ON",
-                "-DSKIP_INSTALL_FILES=OFF",
-                "-DSKIP_INSTALL_PROGRAMS=ON"
-            ],
-            "cleanup": [
-                "/bin"
             ]
         },
         {
@@ -294,28 +259,6 @@
             ]
         },
         {
-            "name": "woff2",
-            "buildsystem": "cmake-ninja",
-            "sources": [
-                {
-                    "type": "git",
-                    "url": "https://github.com/google/woff2.git",
-                    "tag": "v1.0.2",
-                    "disable-submodules": true
-                },
-                {
-                    "type": "patch",
-                    "path": "woff2/output-h-add-missing-stdint-include.patch"
-                }
-            ],
-            "config-opts": [
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DCMAKE_PREFIX_PATH=/app",
-                "-DCANONICAL_PREFIXES=ON",
-                "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-            ]
-        },
-        {
             "name": "dav1d",
             "buildsystem": "meson",
             "sources": [
@@ -411,6 +354,10 @@
                     "url": "https://skia.googlesource.com/skia.git",
                     "commit": "e7c90ecca9444fe09598f1630ab7cee2c0ee027a",
                     "x-branch": "chrome/m148"
+                },
+                {
+                    "type": "patch",
+                    "path": "../vcpkg/overlay-ports/skia/015-dont-merge-dmsaa-and-texture-barrier-ops-tasks.patch"
                 },
                 {
                     "type": "file",
@@ -559,7 +506,7 @@
             "name": "ffmpeg",
             "buildsystem": "simple",
             "build-commands": [
-                "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
+                "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-vaapi --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan,vp9_vaapi,av1_vaapi --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
                 "make -j$(nproc) V=1",
                 "make install"
             ],
