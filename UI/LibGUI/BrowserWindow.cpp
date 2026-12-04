@@ -1489,6 +1489,10 @@ void BrowserWindow::handle_engine_tab_event(JsonObject const& event, u64 tab_id)
         auto y = event.get_i64("y"sv).value_or(0);
         if (auto items = event.get_array("items"sv); items.has_value())
             tab->show_context_menu(*items, Gfx::IntPoint { static_cast<int>(x), static_cast<int>(y) });
+    } else if (type == "paste_confirmation"sv) {
+        tab->show_paste_confirmation(event.get_u64("request"sv).value_or(0));
+    } else if (type == "paste_confirmation_cancelled"sv) {
+        tab->hide_paste_confirmation(event.get_u64("request"sv).value_or(0));
     } else if (type == "permission"sv) {
         auto name = String::from_byte_string(string_for_key(event, "name"sv)).release_value();
         auto origin = String::from_byte_string(string_for_key(event, "origin"sv)).release_value();

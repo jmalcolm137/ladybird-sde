@@ -135,6 +135,8 @@ public:
     void show_dialog(StringView kind, StringView message, StringView default_text = {});
     void show_context_menu(JsonArray const& items, Gfx::IntPoint screen_position);
     void show_permission_prompt(StringView name, StringView origin, u64 request_id);
+    void show_paste_confirmation(u64 request_id);
+    void hide_paste_confirmation(u64 request_id);
     void show_file_picker(bool multiple, JsonArray const& filters);
     void set_permission_summary_provider(Function<String(String const&)> provider) { m_permission_summary_provider = move(provider); }
     void set_forget_permissions_handler(Function<void(String const&)> handler) { m_forget_permissions_handler = move(handler); }
@@ -184,6 +186,7 @@ private:
     void clear_inline_completion();
     bool autocomplete_row_can_inline(size_t row) const;
     void request_find();
+    void answer_paste_confirmation(bool accepted);
     void run_drag(JsonArray const& items);
     void hide_autocomplete();
     void accept_autocomplete();
@@ -231,6 +234,8 @@ private:
     RefPtr<GUI::Menu> m_zoom_menu;
     RefPtr<GUI::Window> m_certificate_window;
     RefPtr<GUI::TextEditor> m_certificate_text;
+    RefPtr<GUI::Window> m_paste_confirmation_window;
+    u64 m_paste_confirmation_request { 0 };
     RefPtr<GUI::Window> m_compat_report_window;
     RefPtr<GUI::Label> m_compat_report_website;
     RefPtr<GUI::TextEditor> m_compat_report_description;

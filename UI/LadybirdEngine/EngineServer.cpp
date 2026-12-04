@@ -646,6 +646,8 @@ void EngineServer::dispatch_command(JsonObject const& command)
             handle_context_menu_action(*tab_id, command);
         } else if (*type == "permission_response"sv) {
             handle_permission_response(*tab_id, command);
+        } else if (*type == "paste_confirmation_response"sv) {
+            handle_paste_confirmation_response(*tab_id, command);
         } else if (*type == "file_picker_response"sv) {
             handle_file_picker_response(*tab_id, command);
         } else if (*type == "select_dropdown_closed"sv) {
@@ -943,6 +945,41 @@ void EngineServer::wire_tab(Tab& tab)
 
     tab.view->on_start_drag = [this, tab_id](Web::DragData drag_data) {
         send_drag_start(tab_id, move(drag_data));
+    };
+
+    // A page asked to read the clipboard. ViewImplementation coalesces reads of
+    // one origin into one prompt, so the tab has at most one pending answer.
+    tab.view->on_request_paste_confirmation = [this, tab_id](Function<void(bool)> on_answer) {
+        auto* tab = tab_for_id(tab_id);
+        if (!tab) {
+            on_answer(false);
+            return;
+        }
+
+        auto request_id = m_next_paste_confirmation_id++;
+        tab->pending_paste_confirmation = Tab::PendingPasteConfirmation { request_id, move(on_answer) };
+
+        JsonObject event;
+        event.set("type"sv, "paste_confirmation"sv);
+        event.set("tab"sv, tab_id);
+        event.set("request"sv, request_id);
+        send_event(move(event));
+    };
+
+    // The page went away before the user answered; close the prompt.
+    tab.view->on_cancel_paste_confirmation = [this, tab_id] {
+        auto* tab = tab_for_id(tab_id);
+        if (!tab || !tab->pending_paste_confirmation.has_value())
+            return;
+
+        auto request_id = tab->pending_paste_confirmation->id;
+        tab->pending_paste_confirmation.clear();
+
+        JsonObject event;
+        event.set("type"sv, "paste_confirmation_cancelled"sv);
+        event.set("tab"sv, tab_id);
+        event.set("request"sv, request_id);
+        send_event(move(event));
     };
 
     tab.view->on_request_permission = [this, tab_id](WebView::PermissionPromptRequest const& request, WebView::PermissionPromptCallback on_decided) {
@@ -2639,6 +2676,22 @@ void EngineServer::handle_permission_response(u64 tab_id, JsonObject const& comm
             : Web::Permissions::PromptOutcome::Block;
         pending->callback(outcome);
     }
+}
+
+void EngineServer::handle_paste_confirmation_response(u64 tab_id, JsonObject const& command)
+{
+    auto* tab = tab_for_id(tab_id);
+    if (!tab || !tab->pending_paste_confirmation.has_value())
+        return;
+
+    auto request_id = command.get_u64("request"sv);
+    if (!request_id.has_value() || *request_id != tab->pending_paste_confirmation->id)
+        return;
+
+    auto accepted = command.get_bool("accepted"sv).value_or(false);
+    auto pending = move(*tab->pending_paste_confirmation);
+    tab->pending_paste_confirmation.clear();
+    pending.callback(accepted);
 }
 
 void EngineServer::send_file_picker_request(Tab& tab, Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)

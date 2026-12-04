@@ -276,7 +276,9 @@ lazy tab chrome a restore spent a few hundred milliseconds building every tab
   multi-format clipboard portal, so text/plain, text/html, and images coexist
   on one clipboard item; other applications pick the type they understand.
   Images cross the engine boundary as `image/png`, and page-initiated clipboard
-  reads see the desktop clipboard.
+  reads see the desktop clipboard. A read of data another origin wrote shows a
+  local “Clipboard Access” Allow/Block prompt; the engine closes it if the page
+  goes away before the user answers.
 * DevTools: Tools → Enable DevTools, or start the browser with
   `--devtools[=port]`. A banner shows the listening port; Tools → Open DevTools
   Client launches the same Firefox client as the Qt frontend, and

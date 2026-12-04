@@ -603,6 +603,7 @@ BrowserTab::~BrowserTab()
         aux.clear();
     };
     close_aux_window(m_certificate_window);
+    close_aux_window(m_paste_confirmation_window);
     close_aux_window(m_compat_report_window);
     close_aux_window(m_compat_report_diagnostics_window);
 }

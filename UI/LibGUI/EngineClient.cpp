@@ -1198,6 +1198,16 @@ void EngineClient::permission_response(u64 tab_id, u64 request_id, bool granted,
     send(event);
 }
 
+void EngineClient::paste_confirmation_response(u64 tab_id, u64 request_id, bool accepted)
+{
+    JsonObject event;
+    event.set("type"sv, "paste_confirmation_response"sv);
+    event.set("tab"sv, tab_id);
+    event.set("request"sv, request_id);
+    event.set("accepted"sv, accepted);
+    send(event);
+}
+
 void EngineClient::file_picker_response(u64 tab_id, Vector<String> const& paths)
 {
     JsonObject event;

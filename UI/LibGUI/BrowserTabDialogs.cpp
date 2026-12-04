@@ -385,6 +385,68 @@ void BrowserTab::show_permission_prompt(StringView name, StringView origin, u64 
 }
 
 
+void BrowserTab::show_paste_confirmation(u64 request_id)
+{
+    // One prompt per tab; a newer request supersedes a stale one.
+    if (m_paste_confirmation_window && m_paste_confirmation_window->is_visible())
+        m_paste_confirmation_window->hide();
+
+    if (!m_paste_confirmation_window) {
+        m_paste_confirmation_window = GUI::Window::construct();
+        m_paste_confirmation_window->set_title("Clipboard Access"sv);
+        m_paste_confirmation_window->resize(420, 140);
+        m_paste_confirmation_window->on_close = [this] {
+            answer_paste_confirmation(false);
+        };
+
+        auto main_widget = m_paste_confirmation_window->set_main_widget<GUI::Widget>();
+        main_widget->set_fill_with_background_color(true);
+        main_widget->set_layout<GUI::VerticalBoxLayout>(GUI::Margins { 12 }, 8);
+
+        auto& label = main_widget->add<GUI::Label>("Allow this site to read your clipboard?"_string);
+        label.set_text_wrapping(Gfx::TextWrapping::Wrap);
+
+        auto& buttons = main_widget->add<GUI::Widget>();
+        buttons.set_layout<GUI::HorizontalBoxLayout>(GUI::Margins { 0 }, 8);
+        buttons.set_fixed_height(26);
+        buttons.add_spacer();
+
+        auto& block_button = buttons.add<GUI::Button>("Block"_string);
+        block_button.set_fixed_width(80);
+        block_button.on_click = [this](auto) { answer_paste_confirmation(false); };
+
+        auto& allow_button = buttons.add<GUI::Button>("Allow"_string);
+        allow_button.set_fixed_width(80);
+        allow_button.on_click = [this](auto) { answer_paste_confirmation(true); };
+    }
+
+    m_paste_confirmation_request = request_id;
+    m_paste_confirmation_window->show();
+    m_paste_confirmation_window->center_on_screen();
+    m_paste_confirmation_window->move_to_front();
+}
+
+void BrowserTab::hide_paste_confirmation(u64 request_id)
+{
+    if (request_id != 0 && m_paste_confirmation_request != request_id)
+        return;
+
+    m_paste_confirmation_request = 0;
+    if (m_paste_confirmation_window)
+        m_paste_confirmation_window->hide();
+}
+
+void BrowserTab::answer_paste_confirmation(bool accepted)
+{
+    auto request_id = m_paste_confirmation_request;
+    m_paste_confirmation_request = 0;
+    if (m_paste_confirmation_window)
+        m_paste_confirmation_window->hide();
+
+    if (request_id != 0 && is_attached())
+        m_engine.paste_confirmation_response(m_tab_id, request_id, accepted);
+}
+
 void BrowserTab::show_file_picker(bool, JsonArray const& filters)
 {
     auto weak_this = make_weak_ptr();

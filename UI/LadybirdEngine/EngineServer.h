@@ -148,6 +148,11 @@ private:
             Function<void(Web::Permissions::PromptOutcome)> callback;
         };
         HashMap<u64, PendingPermission> pending_permissions;
+        struct PendingPasteConfirmation {
+            u64 id { 0 };
+            Function<void(bool)> callback;
+        };
+        Optional<PendingPasteConfirmation> pending_paste_confirmation;
         OwnPtr<WebView::WebCompatReport> compat_report;
         Optional<ByteBuffer> compat_report_screenshot;
         bool compat_report_has_page_dumps { false };
@@ -201,6 +206,7 @@ private:
     void handle_context_menu_action(u64 tab_id, JsonObject const&);
     void handle_context_menu_request(u64 tab_id, WebView::ContextMenuRequest);
     void handle_permission_response(u64 tab_id, JsonObject const&);
+    void handle_paste_confirmation_response(u64 tab_id, JsonObject const&);
     void handle_file_picker_response(u64 tab_id, JsonObject const&);
     void handle_select_dropdown_closed(u64 tab_id, JsonObject const&);
     void handle_download_action(JsonObject const&);
@@ -327,6 +333,7 @@ private:
     u64 m_next_certificate_generation { 1 };
     u64 m_next_frame_buffer_id { 1 };
     u64 m_next_permission_id { 1 };
+    u64 m_next_paste_confirmation_id { 1 };
     bool m_quitting { false };
 };
 
