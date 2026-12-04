@@ -21,6 +21,9 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#if defined(USE_DIRECTX)
+#    include <UI/Qt/FloatingSurfaceLayer.h>
+#endif
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/LadybirdButton.h>
 #include <UI/Qt/SessionStore.h>
@@ -714,6 +717,10 @@ public:
     {
         setAttribute(Qt::WA_TransparentForMouseEvents);
         resize(m_pixmap.deviceIndependentSize().toSize());
+#if defined(USE_DIRECTX)
+        // The card is dragged over the sidebar, which is in a layer.
+        new FloatingSurfaceLayer(*this, nullptr, 0);
+#endif
     }
 
 private:
@@ -1146,10 +1153,13 @@ void TabBar::paintEvent(QPaintEvent*)
 
     // Titles are shaped once and kept for as long as some tab shows them, since resizing the window repaints the tab
     // bar on every step without changing any title.
+    // NB: QFont equality ignores the DPI, so the titles are also shaped again when the tab bar moves to a screen of
+    //     another DPI.
     auto title_font = ChromeStyle::chrome_title_font(font());
-    if (m_tab_title_texts_font != title_font) {
+    if (m_tab_title_texts_font != title_font || m_tab_title_texts_dpi != logicalDpiY()) {
         m_tab_title_texts.clear();
         m_tab_title_texts_font = title_font;
+        m_tab_title_texts_dpi = logicalDpiY();
     }
     QHash<QString, QStaticText> title_texts;
     HashTable<Tab const*> tabs_with_cut_titles;
@@ -1472,6 +1482,11 @@ void TabBar::paintEvent(QPaintEvent*)
                 // NB: Round up, so the image covers all of the fade at a fractional pixel ratio. It is clipped to it.
                 QImage fade_image(QSize(ceil(fade_rect.width() * device_pixel_ratio), ceil(fade_rect.height() * device_pixel_ratio)), QImage::Format_ARGB32_Premultiplied);
                 fade_image.setDevicePixelRatio(device_pixel_ratio);
+                // NB: An image takes Qt's default DPI, which can differ from this tab bar's, and a painter lays static
+                //     text out again for a font of another DPI. Give the image this tab bar's DPI, or the glyphs of the
+                //     fading end land at other places than those of the rest of the title.
+                fade_image.setDotsPerMeterX(qRound(logicalDpiX() / 0.0254));
+                fade_image.setDotsPerMeterY(qRound(logicalDpiY() / 0.0254));
                 fade_image.fill(Qt::transparent);
                 {
                     QPainter fade_painter(&fade_image);
@@ -3314,6 +3329,11 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     m_vertical_tab_bar_column->setProperty(VERTICAL_TABS_RESIZE_HANDLE_HOVERED_PROPERTY, false);
     m_vertical_tab_bar_column->setProperty(VERTICAL_TABS_RESIZE_HANDLE_ACTIVE_PROPERTY, false);
     m_vertical_tab_bar_column->installEventFilter(this);
+#if defined(USE_DIRECTX)
+    // The sidebar expands over the page on hover. The layer comes after the filter that paints the column, so that it
+    // sees the column's paints first.
+    new FloatingSurfaceLayer(*m_vertical_tab_bar_column, nullptr, 0);
+#endif
     m_bookmarks_bar->set_sidebar(*m_vertical_tab_bar_column);
     m_bookmarks_menu_button->setParent(m_vertical_tab_bar_column);
 
@@ -3792,6 +3812,14 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
     m_vertical_tabs_toggle_animation->start();
 }
 
+static void set_picture_opacity(QWidget& picture, qreal opacity)
+{
+    auto& effect = static_cast<QGraphicsOpacityEffect&>(*picture.graphicsEffect());
+    effect.setOpacity(opacity);
+    // QWidget::render() draws a child whose graphics effect is fully opaque at twice its offset in the target.
+    effect.setEnabled(opacity < 1);
+}
+
 // On the left, the Ladybird and all-tabs buttons sit after the window controls, followed by the sidebar's toggle, in the toolbar
 // beside the collapsed sidebar. While the sidebar opens or closes, no layout holds them, so pictures of them stand in: The
 // Ladybird and all-tabs buttons keep their place, and the toggle rides the sidebar's edge. With everything in the sidebar,
@@ -3817,9 +3845,11 @@ void TabWidget::float_sidebar_buttons_while_toggling()
         m_floating_buttons_strip = new QWidget(this);
         m_floating_buttons_strip->setAttribute(Qt::WA_TransparentForMouseEvents);
         m_floating_buttons_strip->setAutoFillBackground(true);
-#if defined(AK_OS_MACOS) || defined(LADYBIRD_QT_USE_RHI_WIDGET)
+#if defined(AK_OS_MACOS)
         m_floating_buttons_strip->setAttribute(Qt::WA_DontCreateNativeAncestors);
         m_floating_buttons_strip->setAttribute(Qt::WA_NativeWindow);
+#elif defined(USE_DIRECTX)
+        new FloatingSurfaceLayer(*m_floating_buttons_strip, nullptr, 0);
 #endif
     }
     // The strip goes from the color of the open sidebar's top row to that of the toolbar beside the collapsed sidebar.
@@ -3838,6 +3868,7 @@ void TabWidget::float_sidebar_buttons_while_toggling()
             image = new QLabel(m_floating_buttons_strip);
             image->setAttribute(Qt::WA_TransparentForMouseEvents);
             image->setGraphicsEffect(new QGraphicsOpacityEffect(image));
+            set_picture_opacity(*image, 1);
         } else if (!take_pictures) {
             return;
         }
@@ -3875,7 +3906,7 @@ void TabWidget::float_sidebar_buttons_while_toggling()
         m_vertical_tabs_toggle_button->hide();
         m_floating_all_tabs_button->setVisible(m_show_all_tabs_button);
         m_floating_sidebar_toggle->setVisible(m_show_sidebar_button);
-        static_cast<QGraphicsOpacityEffect*>(m_floating_all_tabs_button->graphicsEffect())->setOpacity(1);
+        set_picture_opacity(*m_floating_all_tabs_button, 1);
 
         auto& all_tabs = *m_floating_all_tabs_button;
         auto& toggle = *m_floating_sidebar_toggle;
@@ -3916,7 +3947,7 @@ void TabWidget::float_sidebar_buttons_while_toggling()
     m_floating_sidebar_toggle->setVisible(toggle_floats);
 
     auto opacity = moves_toolbar ? clamp(1 - (static_cast<qreal>(sidebar_opening_time()) / TOOLBAR_ROW_FADE_DURATION), 0.0, 1.0) : 1.0;
-    static_cast<QGraphicsOpacityEffect*>(m_floating_all_tabs_button->graphicsEffect())->setOpacity(opacity);
+    set_picture_opacity(*m_floating_all_tabs_button, opacity);
 
     auto column_origin = m_vertical_tab_bar_column->mapTo(this, QPoint());
 

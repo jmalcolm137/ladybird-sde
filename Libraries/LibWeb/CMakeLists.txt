@@ -7,6 +7,7 @@ set(SOURCES
     Animations/RecordHandles.cpp
     ARIA/ARIAMixin.cpp
     ARIA/AttributeNames.cpp
+    ARIA/ReflectedElementsBindingsExports.cpp
     ARIA/Roles.cpp
     Bindings/AudioConstructor.cpp
     Bindings/HostDefined.cpp
@@ -163,6 +164,7 @@ set(SOURCES
     DOM/CustomEvent.cpp
     DOM/Document.cpp
     DOM/DocumentHighlightStyles.cpp
+    DOM/DocumentBindingsExports.cpp
     DOM/DocumentFragment.cpp
     DOM/DocumentLoadEventDelayer.cpp
     DOM/DocumentLoading.cpp
@@ -174,6 +176,7 @@ set(SOURCES
     DOM/DOMTokenList.cpp
     DOM/EditingHostManager.cpp
     DOM/Element.cpp
+    DOM/ElementBindingsExports.cpp
     DOM/ElementFactory.cpp
     DOM/ElementObjects.cpp
     DOM/Event.cpp
@@ -184,14 +187,12 @@ set(SOURCES
     DOM/IDLEventListener.cpp
     DOM/LiveNodeList.cpp
     DOM/MutationObserver.cpp
-    DOM/MutationRecord.cpp
     DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
+    DOM/NodeBindingsExports.cpp
     DOM/NodeClassSteps.cpp
-    DOM/NodeFilter.cpp
     DOM/NodeIdentity.cpp
-    DOM/NodeIterator.cpp
     DOM/NodeList.cpp
     DOM/NodeObjects.cpp
     DOM/ParentNode.cpp
@@ -209,7 +210,6 @@ set(SOURCES
     DOM/SubtreeInsertionScope.cpp
     DOM/StyleElementBase.cpp
     DOM/Text.cpp
-    DOM/TreeWalker.cpp
     DOM/Utils.cpp
     DOM/XMLDocument.cpp
     DOMURL/DOMURL.cpp
@@ -245,7 +245,6 @@ set(SOURCES
     Editing/StyledMarkupSerializer.cpp
     Editing/VisiblePosition.cpp
     Editing/ReplaceSelection.cpp
-    EntriesAPI/FileSystemEntry.cpp
     EventTiming/EventTiming.cpp
     Fetch/Body.cpp
     Fetch/BodyInit.cpp
@@ -255,7 +254,6 @@ set(SOURCES
     Fetch/Fetching/FetchEventSink.cpp
     Fetch/FetchMethod.cpp
     Fetch/Headers.cpp
-    Fetch/HeadersIterator.cpp
     Fetch/Infrastructure/FetchAlgorithms.cpp
     Fetch/Infrastructure/FetchController.cpp
     Fetch/Infrastructure/FetchControllerRegistry.cpp
@@ -283,9 +281,7 @@ set(SOURCES
     Geometry/DOMRect.cpp
     Geometry/DOMRectList.cpp
     Geometry/DOMRectReadOnly.cpp
-    GPC/GlobalPrivacyControl.cpp
     HighResolutionTime/TimeOrigin.cpp
-    HTML/AbstractWorker.cpp
     HTML/BitmapDecodedImageData.cpp
     HTML/AnimationFrameCallbackDriver.cpp
     HTML/AttributeNames.cpp
@@ -302,7 +298,6 @@ set(SOURCES
     HTML/Canvas/SerializeBitmap.cpp
     HTML/CanvasRenderingContext2D.cpp
     HTML/CheckUnloadingCanceledState.cpp
-    HTML/CloseEvent.cpp
     HTML/CommandEvent.cpp
     HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
@@ -339,6 +334,7 @@ set(SOURCES
     HTML/FormControlInfrastructure.cpp
     HTML/FormDataEvent.cpp
     HTML/GlobalEventHandlers.cpp
+    HTML/GlobalScopeBindingsExports.cpp
     HTML/HashChangeEvent.cpp
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
@@ -358,6 +354,7 @@ set(SOURCES
     HTML/HTMLLinkElement.cpp
     HTML/HTMLMediaElement.cpp
     HTML/MediaControls.cpp
+    HTML/MediaStatistics.cpp
     HTML/HTMLObjectElement.cpp
     HTML/HTMLOptionsCollection.cpp
     HTML/HTMLOrSVGOrMathMLElement.cpp
@@ -385,23 +382,13 @@ set(SOURCES
     HTML/Navigable.cpp
     HTML/NavigableContainer.cpp
     HTML/NavigateParams.cpp
-    HTML/NavigateEvent.cpp
     HTML/Navigation.cpp
-    HTML/NavigationActivation.cpp
-    HTML/NavigationCurrentEntryChangeEvent.cpp
-    HTML/NavigationDestination.cpp
-    HTML/NavigationHistoryEntry.cpp
     HTML/NavigationSourceSnapshot.cpp
     HTML/NavigationObserver.cpp
     HTML/NavigationParams.cpp
     HTML/NavigationParamsDescriptor.cpp
-    HTML/NavigationPrecommitController.cpp
-    HTML/NavigationTransition.cpp
     HTML/Navigator.cpp
     HTML/NavigatorBeacon.cpp
-    HTML/NavigatorConcurrentHardware.cpp
-    HTML/NavigatorDeviceMemory.cpp
-    HTML/NavigatorID.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
     HTML/OffscreenCanvasRenderingContext2D.cpp
@@ -452,7 +439,6 @@ set(SOURCES
     HTML/SharedResourceRequest.cpp
     HTML/AnimatedBitmapDecodedImageData.cpp
     HTML/AnimatedDecodedImageData.cpp
-    HTML/SharedWorker.cpp
     HTML/SharedWorkerGlobalScope.cpp
     HTML/SourceSnapshotParams.cpp
     HTML/TargetSnapshotParams.cpp
@@ -481,7 +467,6 @@ set(SOURCES
     HTML/VisibilityStateEntry.cpp
     HTML/WebViewHints.cpp
     HTML/Window.cpp
-    HTML/WindowEventHandlers.cpp
     HTML/WindowOrWorkerGlobalScope.cpp
     HTML/WindowProxy.cpp
     HTML/Worker.cpp
@@ -493,6 +478,7 @@ set(SOURCES
     HTML/Worklet.cpp
     HTML/WorkletGlobalScope.cpp
     IndexedDB/IDBFactory.cpp
+    IndexedDB/IndexedDBClient.cpp
     IndexedDB/Inspection.cpp
     IndexedDB/RustIntegration.cpp
     Infra/ByteSequences.cpp
@@ -502,7 +488,6 @@ set(SOURCES
     Internals/InternalsBase.cpp
     Internals/WebUI.cpp
     IntersectionObserver/IntersectionObserver.cpp
-    IntersectionObserver/IntersectionObserverEntry.cpp
     LargestContentfulPaint/LargestContentfulPaint.cpp
     Layout/Box.cpp
     Layout/ImageProvider.cpp
@@ -529,20 +514,13 @@ set(SOURCES
     MediaCapture/MediaDevices.cpp
     MediaCapture/MediaStream.cpp
     MediaCapture/MediaStreamTrack.cpp
-    MediaCapture/MediaStreamTrackEvent.cpp
     MediaCapture/VideoPictureSource.cpp
     MediaCapture/VideoTrackEncoder.cpp
     MediaSession/ActiveMediaSessionTracker.cpp
-    MediaSession/ChapterInformation.cpp
-    MediaSession/MediaMetadata.cpp
     MediaSession/MediaSession.cpp
-    MediaSourceExtensions/EventNames.cpp
-    MediaSourceExtensions/ManagedMediaSource.cpp
-    MediaSourceExtensions/ManagedSourceBuffer.cpp
     MediaSourceExtensions/MediaSource.cpp
     MediaSourceExtensions/MediaSourceHandle.cpp
     MediaSourceExtensions/SourceBuffer.cpp
-    MediaSourceExtensions/SourceBufferList.cpp
     MixedContent/SettingsObject.cpp
     Namespace.cpp
     NavigationTiming/PerformanceNavigationTiming.cpp
@@ -584,19 +562,14 @@ set(SOURCES
     Platform/ThreadPoolWork.cpp
     Platform/Timer.cpp
     RequestIdleCallback/IdleDeadline.cpp
-    ResizeObserver/ResizeObservation.cpp
     ResizeObserver/ResizeObserver.cpp
-    ResizeObserver/ResizeObserverEntry.cpp
-    ResizeObserver/ResizeObserverSize.cpp
     ResourceTiming/PerformanceResourceTiming.cpp
     Selection/Selection.cpp
     Selection/CaretNavigation.cpp
     Selection/SelectionModifier.cpp
     ServiceWorker/Cache.cpp
-    ServiceWorker/CacheStorage.cpp
     ServiceWorker/EventNames.cpp
     ServiceWorker/Job.cpp
-    ServiceWorker/NameToCacheMap.cpp
     ServiceWorker/Registration.cpp
     ServiceWorker/ServiceWorker.cpp
     ServiceWorker/ServiceWorkerContainer.cpp
@@ -604,7 +577,6 @@ set(SOURCES
     ServiceWorker/ServiceWorkerRecord.cpp
     ServiceWorker/ServiceWorkerRegistration.cpp
     Speech/SpeechSynthesis.cpp
-    StorageAPI/NavigatorStorage.cpp
     StorageAPI/StorageAreaMirrorClient.cpp
     StorageAPI/StorageKey.cpp
     StorageAPI/StorageManager.cpp
@@ -617,7 +589,6 @@ set(SOURCES
     SVG/SMILTimeContainer.cpp
     SVG/SVGAElement.cpp
     SVG/SVGAngle.cpp
-    SVG/SVGAnimatedAngle.cpp
     SVG/SVGAnimatedBoolean.cpp
     SVG/SVGAnimatedEnumeration.cpp
     SVG/SVGAnimatedInteger.cpp
@@ -667,21 +638,16 @@ set(SOURCES
     SVG/SVGGraphicsElement.cpp
     SVG/SVGImageElement.cpp
     SVG/SVGLength.cpp
-    SVG/SVGLengthList.cpp
     SVG/SVGLengthValue.cpp
     SVG/SVGLinearGradientElement.cpp
     SVG/SVGLineElement.cpp
-    SVG/SVGList.cpp
     SVG/SVGMarkerElement.cpp
     SVG/SVGMaskElement.cpp
     SVG/SVGMPathElement.cpp
-    SVG/SVGNumber.cpp
-    SVG/SVGNumberList.cpp
     SVG/SVGPatternElement.cpp
     SVG/SVGPointList.cpp
     SVG/SVGPolygonElement.cpp
     SVG/SVGPolylineElement.cpp
-    SVG/SVGPreserveAspectRatio.cpp
     SVG/SVGRadialGradientElement.cpp
     SVG/SVGRectElement.cpp
     SVG/SVGResourceDocument.cpp
@@ -697,8 +663,6 @@ set(SOURCES
     SVG/SVGTextPathElement.cpp
     SVG/SVGTextPositioningElement.cpp
     SVG/SVGTitleElement.cpp
-    SVG/SVGTransform.cpp
-    SVG/SVGTransformList.cpp
     SVG/SVGTSpanElement.cpp
     SVG/SVGUseElement.cpp
     SVG/SVGViewElement.cpp
@@ -720,18 +684,13 @@ set(SOURCES
     UIEvents/InputTypes.cpp
     UIEvents/KeyboardEvent.cpp
     UIEvents/MouseEvent.cpp
-    UIEvents/PointerEvent.cpp
     UIEvents/PointerTypes.cpp
     UIEvents/TextEvent.cpp
     UIEvents/Touch.cpp
-    UIEvents/TouchEvent.cpp
-    UIEvents/TouchList.cpp
     UIEvents/UIEvent.cpp
-    UIEvents/WheelEvent.cpp
     ViewTransition/ViewTransition.cpp
     WebLocks/AbstractOperations.cpp
     WebLocks/LockManager.cpp
-    WebLocks/NavigatorLocks.cpp
     WebAssembly/WebAssembly.cpp
     WebAuthentication/Ceremony.cpp
     WebAudio/AnalyserNode.cpp
@@ -741,7 +700,6 @@ set(SOURCES
     WebAudio/AudioWorkletProcessor.cpp
     WebAudio/AudioContext.cpp
     WebAudio/BaseAudioContext.cpp
-    WebAudio/MediaElementAudioSourceNode.cpp
     WebAudio/MediaStreamAudioDestinationNode.cpp
     WebAudio/MediaStreamAudioSourceNode.cpp
     WebDriver/Actions.cpp
@@ -762,47 +720,28 @@ set(SOURCES
     WebDriver/UserPrompt.cpp
     WebGL/WebGLRenderingContextBase.cpp
     WebIDL/AbstractOperations.cpp
-    WebIDL/AsyncIterator.cpp
     WebIDL/Buffers.cpp
     WebIDL/CallbackType.cpp
     WebIDL/DOMException.cpp
     WebIDL/ObservableArray.cpp
-    WebIDL/OverloadResolution.cpp
-    WebIDL/OverloadTypes.cpp
     WebIDL/Promise.cpp
     WebIDL/QuotaExceededError.cpp
     WebRTC/RTCCertificate.cpp
     WebRTC/RTCDataChannel.cpp
-    WebRTC/RTCDataChannelEvent.cpp
-    WebRTC/RTCDtlsTransport.cpp
-    WebRTC/RTCDTMFSender.cpp
-    WebRTC/RTCDTMFToneChangeEvent.cpp
     WebRTC/RTCEncodedAudioFrame.cpp
     WebRTC/RTCEncodedVideoFrame.cpp
     WebRTC/RTCError.cpp
-    WebRTC/RTCErrorEvent.cpp
-    WebRTC/RTCIceCandidate.cpp
-    WebRTC/RTCIceTransport.cpp
     WebRTC/RTCPeerConnection.cpp
-    WebRTC/RTCPeerConnectionIceErrorEvent.cpp
-    WebRTC/RTCPeerConnectionIceEvent.cpp
     WebRTC/RTCRtpCapabilities.cpp
     WebRTC/RTCRtpReceiver.cpp
     WebRTC/RTCRtpScriptTransform.cpp
     WebRTC/RTCRtpScriptTransformer.cpp
     WebRTC/RTCRtpSender.cpp
     WebRTC/RTCRtpTransceiver.cpp
-    WebRTC/RTCSctpTransport.cpp
     WebRTC/RTCSessionDescription.cpp
     WebRTC/RTCSFrameReceiverTransform.cpp
     WebRTC/RTCSFrameSenderTransform.cpp
-    WebRTC/RTCStatsReport.cpp
-    WebRTC/RTCTrackEvent.cpp
     WebRTC/RTCTransformEvent.cpp
-    WebRTC/SFrameDecrypterStream.cpp
-    WebRTC/SFrameEncrypterStream.cpp
-    WebRTC/SFrameTransformErrorEvent.cpp
-    WebRTC/KeyFrameRequestEvent.cpp
     WebRTC/WebRTCAgent.cpp
     WebSockets/WebSocket.cpp
     WebVTT/VTTCue.cpp
@@ -811,11 +750,6 @@ set(SOURCES
     XLink/AttributeNames.cpp
     XML/XMLDocumentBuilder.cpp
     XML/XMLFragmentParser.cpp
-    XPath/XPath.cpp
-    XPath/XPathEvaluator.cpp
-    XPath/XPathExpression.cpp
-    XPath/XPathNSResolver.cpp
-    XPath/XPathResult.cpp
 )
 
 

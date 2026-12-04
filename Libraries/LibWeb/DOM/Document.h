@@ -76,7 +76,6 @@
 #include <LibWeb/Painting/GridInspectorOverlay.h>
 #include <LibWeb/Painting/HitTestResult.h>
 #include <LibWeb/Painting/ScrollSnap.h>
-#include <LibWeb/ResizeObserver/ResizeObserver.h>
 #include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
@@ -461,7 +460,6 @@ public:
     void respond_to_base_url_changes(URL::URL const& old_document_url, URL::URL const& old_base_url);
 
     Utf16String url_string_for_bindings() const { return utf16_string_from_url_ascii(m_url.to_string()); }
-    Utf16String document_uri() const { return url_string_for_bindings(); }
 
     URL::Origin const& origin() const;
     void set_origin(URL::Origin const& origin);
@@ -721,12 +719,13 @@ public:
 
     HTML::EnvironmentSettingsObject& relevant_settings_object() const;
 
-    using ElementCreationOptions = Bindings::ElementCreationOptions;
+    // https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
+    struct ElementCreationOptions {
+        Optional<GC::Ptr<HTML::CustomElementRegistry>> custom_element_registry {};
+        Optional<Utf16FlyString> is {};
+    };
     WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Utf16FlyString const& local_name, ElementCreationOptions const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Utf16FlyString const& local_name, Variant<Utf16String, ElementCreationOptions> const& options);
     WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options);
-    WebIDL::ExceptionOr<GC::Ref<Element>> create_element_ns(Optional<Utf16FlyString> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options);
     GC::Ref<DocumentFragment> create_document_fragment();
     GC::Ref<Text> create_text_node(Utf16String data);
     WebIDL::ExceptionOr<GC::Ref<CDATASection>> create_cdata_section(Utf16String data);
@@ -802,9 +801,12 @@ public:
     // https://dom.spec.whatwg.org/#xml-document
     bool is_xml_document() const { return document_type() == Type::XML; }
 
-    using ImportNodeOptions = Bindings::ImportNodeOptions;
+    // https://dom.spec.whatwg.org/#dictdef-importnodeoptions
+    struct ImportNodeOptions {
+        GC::Ptr<HTML::CustomElementRegistry> custom_element_registry {};
+        bool self_only { false };
+    };
     WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, ImportNodeOptions const&);
-    WebIDL::ExceptionOr<GC::Ref<Node>> import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const&);
     void adopt_node_steps(Node&);
     void adopt_node_from_other_document(Node&, Document& old_document);
 
@@ -912,8 +914,6 @@ public:
 
     // NOTE: These are intended for the JS bindings
     Utf16String character_set() const { return encoding_or_default(); }
-    Utf16String charset() const { return encoding_or_default(); }
-    Utf16String input_encoding() const { return encoding_or_default(); }
 
     bool ready_for_post_load_tasks() const { return m_ready_for_post_load_tasks; }
     void set_ready_for_post_load_tasks(bool ready);
@@ -1056,11 +1056,6 @@ public:
     u64 parser_generation() const { return m_parser_generation; }
 
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
-
-    GC::Ref<NodeIterator> create_node_iterator(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter>);
-    GC::Ref<TreeWalker> create_tree_walker(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter>);
-
-    void register_node_iterator(Badge<NodeIterator>, NodeIterator&);
 
     void attach_range(Badge<Range>, Range&);
     void detach_range(Badge<Range>, Range&);
@@ -1267,10 +1262,6 @@ public:
     WebIDL::ExceptionOr<bool> query_command_supported(Utf16FlyString const& command);
     WebIDL::ExceptionOr<Utf16String> query_command_value(Utf16FlyString const& command);
 
-    WebIDL::ExceptionOr<GC::Ref<XPath::XPathExpression>> create_expression(Utf16String const& expression, GC::Ptr<XPath::XPathNSResolver> resolver = nullptr);
-    WebIDL::ExceptionOr<GC::Ref<XPath::XPathResult>> evaluate(Utf16String const& expression, DOM::Node const& context_node, GC::Ptr<XPath::XPathNSResolver> resolver = nullptr, WebIDL::UnsignedShort type = 0, GC::Ptr<XPath::XPathResult> result = nullptr);
-    GC::Ref<DOM::Node> create_ns_resolver(GC::Ref<DOM::Node> node_resolver); // legacy
-
     // https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     bool has_scheduled_selectionchange_event() const { return m_has_scheduled_selectionchange_event; }
     void set_scheduled_selectionchange_event(bool value) { m_has_scheduled_selectionchange_event = value; }
@@ -1365,13 +1356,20 @@ public:
     bool has_speculative_fetch_url(URL::URL const& url) const { return m_list_of_speculative_fetch_urls.contains(url); }
     void add_speculative_fetch_url(URL::URL url) { m_list_of_speculative_fetch_urls.set(move(url)); }
 
-    void register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, IntersectionObserver::IntersectionObserver&);
     bool has_intersection_observation_targets() const;
 
-    void register_resize_observer(Badge<ResizeObserver::ResizeObserver>, ResizeObserver::ResizeObserver&);
-    bool has_resize_observers() const { return !m_resize_observers.is_empty(); }
-    bool has_intersection_observers() const { return !m_intersection_observers.is_empty(); }
-    void unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, ResizeObserver::ResizeObserver&);
+    bool has_resize_observers() const;
+    bool has_intersection_observers() const;
+
+    // The IntersectionObservers whose root is in the document, a cell of the Rust implementation of IntersectionObserver,
+    // or null until one is registered.
+    GC::Ptr<GC::ForeignCell> intersection_observers() const { return m_intersection_observers; }
+    void set_intersection_observers(GC::Ref<GC::ForeignCell> intersection_observers) { m_intersection_observers = intersection_observers; }
+
+    // https://drafts.csswg.org/resize-observer-1/#dom-document-resizeobservers-slot
+    // The [[resizeObservers]] slot, a cell of the Rust implementation of ResizeObserver, or null until one is registered.
+    GC::Ptr<GC::ForeignCell> resize_observers() const { return m_resize_observers; }
+    void set_resize_observers(GC::Ref<GC::ForeignCell> resize_observers) { m_resize_observers = resize_observers; }
 
     void add_shadow_root_needing_slot_assignment(Badge<ShadowRoot>, ShadowRoot&);
     void remove_shadow_root_needing_slot_assignment(Badge<ShadowRoot>, ShadowRoot&);
@@ -1381,7 +1379,7 @@ public:
 
     void start_intersection_observing_a_lazy_loading_element(Element&);
     void stop_intersection_observing_a_lazy_loading_element(Element&);
-    void process_lazy_load_intersection_observer_entries(ReadonlySpan<GC::Ref<IntersectionObserver::IntersectionObserverEntry>>);
+    void process_lazy_load_intersection_observer_entry(Element& target, bool is_intersecting);
 
     void start_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
     void stop_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
@@ -1552,7 +1550,7 @@ public:
     GC::RootVector<GC::Ref<DOM::Element>> named_elements_with_name(Utf16FlyString const&) const;
     static bool is_named_element_with_name(Element const&, Utf16FlyString const&);
 
-    void gather_active_observations_at_depth(size_t depth, u64 rendering_update_serial);
+    void gather_active_resize_observations_at_depth(size_t depth, u64 rendering_update_serial);
     [[nodiscard]] size_t broadcast_active_resize_observations(Layout::BegunRead const& read);
     [[nodiscard]] bool has_active_resize_observations();
     [[nodiscard]] bool has_skipped_resize_observations();
@@ -1691,22 +1689,6 @@ public:
         bool unload_prompt_canceled { false };
     };
     StepsToFireBeforeunloadResult steps_to_fire_beforeunload(bool unload_prompt_shown);
-
-    [[nodiscard]] WebIDL::CallbackType* onreadystatechange();
-    void set_onreadystatechange(WebIDL::CallbackType*);
-
-    [[nodiscard]] WebIDL::CallbackType* onvisibilitychange();
-    void set_onvisibilitychange(WebIDL::CallbackType*);
-
-    // https://fullscreen.spec.whatwg.org/#api
-    [[nodiscard]] WebIDL::CallbackType* onfullscreenchange();
-    void set_onfullscreenchange(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onfullscreenerror();
-    void set_onfullscreenerror(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onwebkitfullscreenchange();
-    void set_onwebkitfullscreenchange(WebIDL::CallbackType*);
-    [[nodiscard]] WebIDL::CallbackType* onwebkitfullscreenerror();
-    void set_onwebkitfullscreenerror(WebIDL::CallbackType*);
 
     // https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition
     GC::Ptr<ViewTransition::ViewTransition> start_view_transition(GC::Ptr<WebIDL::CallbackType> update_callback, GC::Ref<WebIDL::Promise> ready_promise, GC::Ref<WebIDL::Promise> update_callback_done_promise, GC::Ref<WebIDL::Promise> finished_promise);
@@ -1856,9 +1838,11 @@ public:
 
     void upgrade_particular_elements(GC::Ref<HTML::CustomElementRegistry>, GC::Ref<HTML::CustomElementDefinition>, Utf16FlyString local_name, Optional<Utf16FlyString> name = {});
 
-    Vector<URL::Origin> internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy) const;
+    Vector<URL::Origin> internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy, GC::Ptr<Element> embedder = {}) const;
     Optional<Vector<URL::Origin>>& internal_ancestor_origin_objects_list() { return m_internal_ancestor_origin_objects_list; }
     void set_internal_ancestor_origin_objects_list(Optional<Vector<URL::Origin>>&& list) { m_internal_ancestor_origin_objects_list = move(list); }
+    ReferrerPolicy::ReferrerPolicy internal_ancestor_origin_objects_list_iframe_referrer_policy() const { return m_internal_ancestor_origin_objects_list_iframe_referrer_policy; }
+    void set_internal_ancestor_origin_objects_list_iframe_referrer_policy(ReferrerPolicy::ReferrerPolicy policy) { m_internal_ancestor_origin_objects_list_iframe_referrer_policy = policy; }
 
     GC::Ref<HTML::DOMStringList> ancestor_origins_list_creation_steps() const;
     GC::Ptr<HTML::DOMStringList> ancestor_origins_list() { return m_ancestor_origins_list; }
@@ -1962,9 +1946,6 @@ private:
         No,
     };
     WebIDL::ExceptionOr<void> run_the_document_write_steps(Utf16View text, AddLineFeed line_feed);
-
-    void queue_intersection_observer_task();
-    void queue_an_intersection_observer_entry(IntersectionObserver::IntersectionObserver&, HighResolutionTime::DOMHighResTimeStamp time, GC::Ref<Geometry::DOMRectReadOnly> root_bounds, GC::Ref<Geometry::DOMRectReadOnly> bounding_client_rect, GC::Ref<Geometry::DOMRectReadOnly> intersection_rect, bool is_intersecting, double intersection_ratio, GC::Ref<Element> target);
 
     Element* find_a_potential_indicated_element(Utf16View fragment) const;
 
@@ -2241,10 +2222,6 @@ private:
     // The inputs the style update that flew was sealed with, which its drain takes its reactions in against.
     Optional<CSS::StyleUpdateInputs> m_flown_style_update_inputs;
 
-    // NB: Every NodeIterator is registered with its root's node document, which keeps them weakly, so that libweb_rust
-    //     can walk them in place, see Rust/src/dom/weak_cells.rs.
-    LazyWeakCellRegistry<NodeIterator> m_node_iterators;
-
     // https://dom.spec.whatwg.org/#concept-live-range
     // NB: A live range keeps its owner document alive, and this keeps the live ranges weakly, so that libweb_rust can
     //     walk them in place, see Rust/src/dom/weak_cells.rs.
@@ -2388,12 +2365,7 @@ private:
 
     PaintTiming::DocumentPaintTimingState m_paint_timing_state;
 
-    // NOTE: Not in the spec per se, but Document must be able to access all IntersectionObservers whose root is in the document.
-    GC::WeakHashSet<IntersectionObserver::IntersectionObserver> m_intersection_observers;
-
-    // https://www.w3.org/TR/intersection-observer/#document-intersectionobservertaskqueued
-    // Each document has an IntersectionObserverTaskQueued flag which is initialized to false.
-    bool m_intersection_observer_task_queued { false };
+    GC::Ptr<GC::ForeignCell> m_intersection_observers;
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
     // Each Document has a lazy load intersection observer, initially set to null but can be set to an IntersectionObserver instance.
@@ -2401,7 +2373,7 @@ private:
 
     GC::Ptr<IntersectionObserver::IntersectionObserver> m_video_viewport_intersection_observer;
 
-    Vector<GC::Weak<ResizeObserver::ResizeObserver>> m_resize_observers;
+    GC::Ptr<GC::ForeignCell> m_resize_observers;
 
     ShadowRoot::DocumentSlotAssignmentList m_shadow_roots_needing_slot_assignment;
 
@@ -2652,6 +2624,10 @@ private:
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     Optional<Vector<URL::Origin>> m_internal_ancestor_origin_objects_list;
+
+    // NB: The iframe referrer policy that the internal ancestor origin objects list was created with. Processes that
+    //     host a descendant of this document but not this document rebuild the list from it.
+    ReferrerPolicy::ReferrerPolicy m_internal_ancestor_origin_objects_list_iframe_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-ancestor-origins-list
     GC::Ptr<HTML::DOMStringList> m_ancestor_origins_list;

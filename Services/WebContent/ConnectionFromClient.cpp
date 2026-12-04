@@ -101,6 +101,7 @@
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/UIEvents/InputTypes.h>
+#include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
@@ -127,11 +128,13 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     , m_enable_test_mode(enable_test_mode)
 {
     Web::StorageAPI::set_storage_area_mirror_client(this);
+    Web::IndexedDB::set_indexed_db_client(this);
 }
 
 ConnectionFromClient::~ConnectionFromClient()
 {
     Web::StorageAPI::set_storage_area_mirror_client(nullptr);
+    Web::IndexedDB::set_indexed_db_client(nullptr);
 }
 
 Web::Compositor::CompositorConnection* ConnectionFromClient::compositor_process_connection() const
@@ -497,7 +500,14 @@ void ConnectionFromClient::run_webdriver_bidi_command(Web::PageId page_id, u64 c
 
 void ConnectionFromClient::set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state)
 {
-    WebContent::set_webdriver_bidi_session_state(move(state));
+    WebContent::set_webdriver_bidi_session_state(*this, move(state));
+}
+
+void ConnectionFromClient::resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Optional<u64> answer_id)
+{
+    auto was_taken = Web::WebDriver::BiDi::resolve_network_interception(controller, continuation, move(decision));
+    if (answer_id.has_value())
+        async_did_answer_webdriver_bidi_network_interception(*answer_id, was_taken);
 }
 
 void ConnectionFromClient::set_webdriver_session_config(Web::PageId page_id, Web::WebDriver::UserPromptHandler user_prompt_handler, Web::WebDriver::PageLoadStrategy page_load_strategy, bool strict_file_interactability, JsonValue timeouts)
@@ -1623,6 +1633,39 @@ void ConnectionFromClient::storage_area_reset(Web::StorageAPI::StorageAreaId are
     Web::StorageAPI::storage_area_did_reset(area_id, move(keys), move(values));
 }
 
+Optional<u64> ConnectionFromClient::connect_to_indexed_db(Web::PageId page_id, Web::HTML::EnvironmentId const& environment_id)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::ConnectToIndexedDb>(page_id, environment_id);
+    if (!response) {
+        dbgln("WebContent client disconnected during ConnectToIndexedDb. Exiting peacefully.");
+        Core::Process::terminate_immediately(0);
+    }
+    return response->client_id();
+}
+
+void ConnectionFromClient::indexed_db_request(u64 client_id, ReadonlyBytes request)
+{
+    async_indexed_db_request(client_id, request);
+}
+
+void ConnectionFromClient::disconnect_from_indexed_db(u64 client_id)
+{
+    async_disconnect_from_indexed_db(client_id);
+}
+
+ByteBuffer ConnectionFromClient::inspect_indexed_db(u64 client_id, ReadonlyBytes inspection)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::IndexedDbInspect>(client_id, MUST(ByteBuffer::copy(inspection)));
+    if (!response)
+        return {};
+    return response->take_result();
+}
+
+void ConnectionFromClient::indexed_db_events(u64 client_id, ByteBuffer events)
+{
+    Web::IndexedDB::indexed_db_did_receive_events(client_id, events);
+}
+
 void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options_value)
 {
     auto page = this->page(page_id);
@@ -1727,7 +1770,7 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
         auto const& font_list = computed_values->font_list();
         for (size_t index = 0; auto const* font = font_list.font_at(index); ++index) {
             JsonObject font_object;
-            font_object.set("name"sv, font->family().to_string());
+            font_object.set("name"sv, MUST(font->family().view().to_utf8()));
             font_object.set("size"sv, font->point_size());
             font_object.set("weight"sv, font->weight());
             serialized.must_append(move(font_object));
@@ -2181,7 +2224,7 @@ void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64
         // mark it as the page's AT focus target — which is painted as a browser overlay (see outline_data_for_paint).
         // Keyboard activation and form state stay wherever the user last explicitly focused.
         auto show_accessibility_focus_ring = [&element]() {
-            Web::Bindings::ScrollIntoViewOptions scroll_options;
+            Web::HTML::ScrollIntoViewOptions scroll_options;
             scroll_options.block = Web::Bindings::ScrollLogicalPosition::Nearest;
             scroll_options.inline_ = Web::Bindings::ScrollLogicalPosition::Nearest;
             element.scroll_into_view(scroll_options, nullptr);
@@ -2266,7 +2309,7 @@ void ConnectionFromClient::perform_accessibility_text_action(Web::PageId page_id
     } else if (action == "scroll_substring_to"sv) {
         // Range-aware scrolling isn't exposed on DOM::Element — so as a fallback, scroll the node into view.
         if (auto* element = as_if<Web::DOM::Element>(*node))
-            element->scroll_into_view(Web::Bindings::ScrollIntoViewOptions {}, nullptr);
+            element->scroll_into_view(Web::HTML::ScrollIntoViewOptions {}, nullptr);
     } else if (action == "set_selected"sv) {
         // offset_start carries the desired selection state (1 = select, 0 = deselect). Only the native <option>
         // element has selection state the browser owns and may change here. For an ARIA widget (role=option, tab,
@@ -3011,7 +3054,7 @@ void ConnectionFromClient::request_internal_page_info(Web::PageId page_id, WebVi
                 for (int i = 0; i < depth; ++i)
                     builder.append("  "sv);
 
-                builder.append(node->role.bytes_as_string_view());
+                builder.append(node->role.view());
 
                 if (!node->name.is_empty()) {
                     builder.append(" name=\""sv);
@@ -3192,7 +3235,7 @@ static WebView::DictionaryLookupTextStyle dictionary_lookup_text_style_from_layo
 {
     auto const& font = layout_node.first_available_font();
     return {
-        .font_family = font.family().to_string(),
+        .font_family = MUST(font.family().view().to_utf8()),
         .ui_point_size = font.pixel_size() * static_cast<float>(scale),
         .optical_size = font.variation_settings().axes.get(Gfx::FourCC("opsz")),
         .weight = font.weight(),
@@ -3947,6 +3990,12 @@ void ConnectionFromClient::toggle_media_loop_state(Web::PageId page_id)
         page->page().toggle_media_loop_state();
 }
 
+void ConnectionFromClient::toggle_media_statistics_state(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->page().toggle_media_statistics_state();
+}
+
 void ConnectionFromClient::toggle_media_fullscreen_state(Web::PageId page_id)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -3973,7 +4022,7 @@ void ConnectionFromClient::system_time_zone_changed()
 
 void ConnectionFromClient::set_system_font_family(String family)
 {
-    Web::Platform::FontPlugin::the().set_system_font_family(FlyString { family });
+    Web::Platform::FontPlugin::the().set_system_font_family(Utf16FlyString::from_utf8(family));
 }
 
 void ConnectionFromClient::set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer)

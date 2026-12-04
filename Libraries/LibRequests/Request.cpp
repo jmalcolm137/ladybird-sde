@@ -15,19 +15,14 @@
 
 namespace Requests {
 
-static Optional<Core::ImmutableBytes> map_body_file(int fd, u64 offset, u64 size)
+static Optional<Core::ImmutableBytes> map_body_file(Core::Handle file, u64 offset, u64 size)
 {
-    ArmedScopeGuard close_fd = [fd] {
-        (void)Core::System::close(fd);
-    };
-
     if (!AK::is_within_range<off_t>(offset) || !AK::is_within_range<size_t>(size)) {
         dbgln("Request: Received body file outside mappable range");
         return {};
     }
 
-    close_fd.disarm();
-    auto payload = Core::ImmutableBytes::map_from_fd_range_and_close(fd, "request response"sv, static_cast<off_t>(offset), static_cast<size_t>(size));
+    auto payload = Core::ImmutableBytes::map_from_handle_range(move(file), "request response"sv, static_cast<off_t>(offset), static_cast<size_t>(size));
     if (payload.is_error()) {
         dbgln("Request: Failed to map body file: {}", payload.error());
         return {};
@@ -39,7 +34,7 @@ static Optional<Core::ImmutableBytes> map_body_file(int fd, u64 offset, u64 size
 ErrorOr<NonnullOwnPtr<ReadStream>> ReadStream::create(int reader_fd)
 {
 #if defined(AK_OS_WINDOWS)
-    auto local_socket = TRY(Core::LocalSocket::adopt_fd(reader_fd));
+    auto local_socket = TRY(Core::LocalSocket::adopt(Core::SocketHandle::adopt(reader_fd)));
     auto notifier = local_socket->notifier();
     VERIFY(notifier);
     return adopt_own(*new ReadStream(move(local_socket), notifier.release_nonnull()));
@@ -60,7 +55,7 @@ Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransfer
 Request::~Request()
 {
     if (m_fd != -1 && !m_fd_is_owned_by_read_stream)
-        (void)Core::System::close(m_fd);
+        (void)Core::SocketHandle::adopt(m_fd);
 }
 
 int Request::request_server_client_id() const
@@ -221,9 +216,9 @@ void Request::attach_read_stream()
     m_internal_stream_data->read_stream = move(read_stream);
 }
 
-void Request::set_request_body_file(Badge<Requests::RequestClient>, int fd, u64 offset, u64 size)
+void Request::set_request_body_file(Badge<Requests::RequestClient>, Core::Handle file, u64 offset, u64 size)
 {
-    auto payload = map_body_file(fd, offset, size);
+    auto payload = map_body_file(move(file), offset, size);
     if (!payload.has_value()) {
         if (m_internal_stream_data)
             m_body_delivery_error = NetworkError::CacheReadFailed;
@@ -244,9 +239,9 @@ void Request::set_request_body_file(Badge<Requests::RequestClient>, int fd, u64 
     deliver_file_backed_payload();
 }
 
-void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, int fd, u64 offset, u64 size)
+void Request::set_request_cached_body_file(Badge<Requests::RequestClient>, Core::Handle file, u64 offset, u64 size)
 {
-    auto payload = map_body_file(fd, offset, size);
+    auto payload = map_body_file(move(file), offset, size);
     if (!payload.has_value())
         return;
 
@@ -373,7 +368,7 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
 
     m_internal_stream_data = make<InternalStreamData>();
     m_internal_stream_data->on_data_available = move(on_data_available);
-    m_internal_stream_data->read_notifier = Core::Notifier::construct(fd(), Core::Notifier::Type::Read);
+    m_internal_stream_data->read_notifier = Core::Notifier::construct(Core::Notifier::Kind::Socket, fd(), Core::Notifier::Type::Read);
     m_internal_stream_data->read_notifier->set_enabled(!m_body_delivery_paused);
     attach_read_stream();
 

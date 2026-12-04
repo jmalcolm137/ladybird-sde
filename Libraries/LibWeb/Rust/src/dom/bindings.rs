@@ -42,6 +42,8 @@ use super::clone::{CloneError, Cloning, clone_a_node};
 use super::collection::CollectionCell;
 pub use super::collection::CollectionFilter;
 use super::collection::cached_collection;
+pub use super::event::EventCell;
+use super::event::EventRef;
 use super::event_listeners::callback_object_identity;
 use super::event_listeners::contains_matching_event_listener;
 use super::event_listeners::default_passive_value_of_type;
@@ -54,6 +56,7 @@ pub use super::hooks::FallbackRegistry;
 pub use super::hooks::HookException;
 use super::id_map::get_an_element_by_id;
 use super::insert::with_nodes_to_insert;
+use super::node::Node;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
@@ -93,6 +96,7 @@ use super::queries::LocatedNamespaceKind;
 use super::queries::XMLNS_NAMESPACE;
 use super::queries::compare_document_position as node_compare_document_position;
 use super::queries::equals;
+use super::queries::is_shadow_including_inclusive_descendant_of;
 use super::queries::locate_a_namespace;
 use super::queries::lookup_prefix as queries_lookup_prefix;
 use super::queries::shadow_including_root;
@@ -103,7 +107,9 @@ pub use super::range::RangeComparison;
 use super::range::RangeCore;
 pub use super::range::RangeException;
 pub use super::range::RangeInterface;
+pub use super::range::RelativeBoundaryPointPosition;
 pub use super::range::SetBoundaryPoints;
+use super::range::position_of_boundary_point as range_position_of_boundary_point;
 pub use super::range::range_collapse;
 pub use super::range::range_collapsed;
 pub use super::range::range_common_ancestor_container;
@@ -169,11 +175,14 @@ pub use crate::html::html_element::Hidden;
 pub use crate::html::html_element::HiddenValue;
 pub use crate::html::html_element::InvalidContentEditableValue;
 use crate::html::hyperlink;
+use crate::html::inner_text;
+pub use crate::html::inner_text::OuterTextException;
 use crate::html::input;
 pub use crate::html::input::InputException;
 use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
+pub use crate::html::media::MediaException;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
 use crate::html::options_collection;
@@ -212,6 +221,70 @@ pub const NODE_PREVIOUS_SIBLING_OFFSET: usize =
 pub const NODE_NEXT_SIBLING_OFFSET: usize = core::mem::offset_of!(NodePrefix, core) + NodeCore::NEXT_SIBLING_OFFSET;
 /// The offset of the GC::Member that names the element of an Attr node.
 pub const ATTR_OWNER_ELEMENT_OFFSET: usize = core::mem::offset_of!(AttrPrefix, core) + AttrCore::OWNER_ELEMENT_OFFSET;
+
+/// The offset of the GC::Member that names the target of an event.
+pub const EVENT_TARGET_OFFSET: usize = crate::dom::event::EVENT_TARGET_MEMBER_OFFSET;
+
+/// The booleans of an event that its cancelBubble, bubbles, cancelable, returnValue, defaultPrevented and composed
+/// attributes return.
+#[derive(Clone, Copy)]
+pub enum EventBoolean {
+    /// https://dom.spec.whatwg.org/#dom-event-cancelbubble
+    CancelBubble,
+    /// https://dom.spec.whatwg.org/#dom-event-bubbles
+    Bubbles,
+    /// https://dom.spec.whatwg.org/#dom-event-cancelable
+    Cancelable,
+    /// https://dom.spec.whatwg.org/#dom-event-returnvalue
+    ReturnValue,
+    /// https://dom.spec.whatwg.org/#dom-event-defaultprevented
+    DefaultPrevented,
+    /// https://dom.spec.whatwg.org/#dom-event-composed
+    Composed,
+    /// https://dom.spec.whatwg.org/#dom-event-istrusted
+    IsTrusted,
+}
+
+/// The boolean `which` of `this`, an event.
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_boolean(this: &EventCell, which: EventBoolean) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    let core = event.core();
+    match which {
+        // The cancelBubble getter steps are to return true if this's stop propagation flag is set; otherwise false.
+        EventBoolean::CancelBubble => core.stop_propagation(),
+        EventBoolean::Bubbles => core.bubbles(),
+        EventBoolean::Cancelable => core.cancelable(),
+        // The returnValue getter steps are to return false if this's canceled flag is set; otherwise true.
+        EventBoolean::ReturnValue => !core.canceled(),
+        // The defaultPrevented getter steps are to return true if this's canceled flag is set; otherwise false.
+        EventBoolean::DefaultPrevented => core.canceled(),
+        EventBoolean::Composed => core.composed(),
+        // The isTrusted attribute must return the value it was initialized to.
+        EventBoolean::IsTrusted => core.is_trusted(),
+    }
+}
+
+/// https://dom.spec.whatwg.org/#dom-event-eventphase
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_phase(this: &EventCell) -> u16 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    u16::from(event.core().event_phase())
+}
 
 /// The offset of the GC::Member that names the start node of a range.
 pub const ABSTRACT_RANGE_START_CONTAINER_OFFSET: usize = RANGE_CORE_OFFSET + RangeCore::START_CONTAINER_OFFSET;
@@ -270,6 +343,18 @@ pub unsafe fn event_target_is_window(this: &EventTargetCell) -> bool {
     // SAFETY: Guaranteed by the caller.
     let target = unsafe { event_target(this) };
     target.core().flags() & EVENT_TARGET_IS_WINDOW != 0
+}
+
+/// Whether the event target's core has the flag, one of the EVENT_TARGET_* flags.
+///
+/// # Safety
+///
+/// The event target must be live, and the call must be made on the main thread of its agent.
+#[inline(always)]
+pub unsafe fn event_target_has_flag(this: &EventTargetCell, flag: u8) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let target = unsafe { event_target(this) };
+    target.core().flags() & flag != 0
 }
 
 /// Steps 4 and 5 of adding an event listener whose type is `event_type`, whose callback is the JS object `callback`,
@@ -435,6 +520,81 @@ pub unsafe fn get_root_node(this: &NodeCell, composed: bool) -> &NodeCell {
         false => node.root(),
     };
     cell_of(this, root)
+}
+
+/// https://dom.spec.whatwg.org/#concept-node-document
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn node_document(this: &NodeCell) -> &NodeCell {
+    // SAFETY: Guaranteed by the caller.
+    let node = unsafe { node(this) };
+    cell_of(this, node.document())
+}
+
+/// https://dom.spec.whatwg.org/#concept-node-length
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn node_length(this: &NodeCell) -> usize {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    unsafe { Node::from_cell(this, &main_thread) }.length()
+}
+
+/// The number of children of the node.
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn child_count(this: &NodeCell) -> usize {
+    // SAFETY: Guaranteed by the caller.
+    let node = unsafe { node(this) };
+    core::iter::successors(node.first_child(), |child| child.next_sibling()).count()
+}
+
+/// The position of the boundary point (`node_a`, `offset_a`) relative to (`node_b`, `offset_b`).
+/// https://dom.spec.whatwg.org/#concept-range-bp-position
+///
+/// # Safety
+///
+/// The nodes must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn position_of_boundary_point(
+    node_a: &NodeCell,
+    offset_a: u32,
+    node_b: &NodeCell,
+    offset_b: u32,
+) -> RelativeBoundaryPointPosition {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The nodes are live, and nothing changes the DOM while the token is borrowed.
+    let (node_a, node_b) = unsafe {
+        (
+            Node::from_cell(node_a, &main_thread),
+            Node::from_cell(node_b, &main_thread),
+        )
+    };
+    range_position_of_boundary_point((node_a, offset_a), (node_b, offset_b))
+}
+
+/// Whether `this` is a shadow-including inclusive ancestor of `other`.
+/// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
+///
+/// # Safety
+///
+/// The nodes must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn is_shadow_including_inclusive_ancestor_of(this: &NodeCell, other: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (this, other) = unsafe { (node(this), node(other)) };
+    is_shadow_including_inclusive_descendant_of(other, this)
 }
 
 /// The behavior of the direct getter of a tree link of the node, which the engine calls only when it does not follow
@@ -1455,6 +1615,34 @@ pub unsafe fn set_html_element_popover(this: &NodeCell, value: Option<ak::Utf16S
     popover::set_popover(&mut main_thread, element, value);
 }
 
+/// Runs the set the inner text steps for `this`, an HTML element, with `value`, as the innerText setter does.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_set_inner_text(this: &NodeCell, value: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    inner_text::set_the_inner_text_steps(&mut main_thread, element, value.as_units());
+}
+
+/// Runs the outerText setter steps for `this`, an HTML element, with `value`.
+///
+/// # Safety
+///
+/// The node must be a live HTML element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_element_set_outer_text(this: &NodeCell, value: &ak::Utf16String) -> Result<(), OuterTextException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    inner_text::set_outer_text(&mut main_thread, element, value.as_units())
+}
+
 /// Runs the showPopover() method steps for `this`, an HTML element, with `source` as options["source"].
 ///
 /// # Safety
@@ -1738,6 +1926,21 @@ pub unsafe fn set_select_length(this: &NodeCell, value: u32) -> Result<(), Optio
     // SAFETY: The node is live.
     let select = unsafe { NodeRef::from_cell(this, &main_thread) };
     options_collection::set_length(&mut main_thread, select, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
+///
+/// # Safety
+///
+/// The node must be a live select element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn select_item(this: &NodeCell, index: u32) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let select = unsafe { NodeRef::from_cell(this, &main_thread) };
+    let option = options_collection::item(&mut main_thread, select, index)?;
+    Some(cell_of(this, option))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-nameditem
@@ -4409,4 +4612,177 @@ pub unsafe fn set_document_body_color(this: &NodeCell, color: DocumentBodyColor,
     // SAFETY: The node is live.
     let document = unsafe { NodeRef::from_cell(this, &main_thread) };
     crate::html::body::set_document_body_color(&mut main_thread, document, color, value);
+}
+
+/// The MediaCore of `this`, a media element.
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+#[inline(always)]
+unsafe fn media_core_of(this: &NodeCell) -> &crate::html::media::MediaCore {
+    // SAFETY: Guaranteed by the caller.
+    let (_, element) = unsafe { crate::html::media::media_element(this) };
+    let core: *const crate::html::media::MediaCore = crate::html::media::media_core(&element);
+    // SAFETY: The MediaCore lives in the element, which outlives the borrow of its cell.
+    unsafe { &*core }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-currentsrc
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn media_current_src(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { media_core_of(this) }.current_src.to_utf16_string()
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-networkstate
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn media_network_state(this: &NodeCell) -> u16 {
+    // SAFETY: Guaranteed by the caller.
+    u16::from(unsafe { media_core_of(this) }.network_state.get())
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-readystate
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn media_ready_state(this: &NodeCell) -> u16 {
+    // SAFETY: Guaranteed by the caller.
+    u16::from(unsafe { media_core_of(this) }.ready_state.get())
+}
+
+/// The flags of a media element that its seeking, paused, ended and muted attributes return.
+#[derive(Clone, Copy)]
+pub enum MediaFlag {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seeking
+    Seeking,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-paused
+    Paused,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-ended
+    Ended,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
+    Muted,
+}
+
+/// Whether the flag `flag` of `this`, a media element, is set.
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn media_flag(this: &NodeCell, flag: MediaFlag) -> bool {
+    let flag = match flag {
+        MediaFlag::Seeking => crate::html::media::MEDIA_SEEKING,
+        MediaFlag::Paused => crate::html::media::MEDIA_PAUSED,
+        MediaFlag::Ended => crate::html::media::MEDIA_ENDED,
+        MediaFlag::Muted => crate::html::media::MEDIA_MUTED,
+    };
+    // SAFETY: Guaranteed by the caller.
+    unsafe { media_core_of(this) }.has(flag)
+}
+
+/// The numbers of a media element that its duration, defaultPlaybackRate, playbackRate and volume attributes return.
+#[derive(Clone, Copy)]
+pub enum MediaNumber {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-duration
+    Duration,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
+    DefaultPlaybackRate,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-playbackrate
+    PlaybackRate,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
+    Volume,
+}
+
+/// The number `number` of `this`, a media element.
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn media_number(this: &NodeCell, number: MediaNumber) -> f64 {
+    // SAFETY: Guaranteed by the caller.
+    let core = unsafe { media_core_of(this) };
+    match number {
+        MediaNumber::Duration => core.duration.get(),
+        // NB: A media element whose assigned media provider object is a MediaStream always plays at the rate 1.0.
+        //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
+        MediaNumber::DefaultPlaybackRate if core.has(crate::html::media::MEDIA_HAS_MEDIA_STREAM_PROVIDER) => 1.0,
+        MediaNumber::PlaybackRate if core.has(crate::html::media::MEDIA_HAS_MEDIA_STREAM_PROVIDER) => 1.0,
+        MediaNumber::DefaultPlaybackRate => core.default_playback_rate.get(),
+        MediaNumber::PlaybackRate => core.playback_rate.get(),
+        MediaNumber::Volume => core.volume.get(),
+    }
+}
+
+/// The steps of a media element that its setters and its load(), fastSeek() and pause() methods run.
+#[derive(Clone, Copy)]
+pub enum MediaSteps {
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
+    Load,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
+    SetCurrentTime,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-fastseek
+    FastSeek,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
+    SetDefaultPlaybackRate,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-playbackrate
+    SetPlaybackRate,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-volume
+    SetVolume,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-muted
+    SetMuted,
+    /// https://html.spec.whatwg.org/multipage/media.html#dom-media-pause
+    Pause,
+}
+
+/// Runs the steps `steps` of `this`, a media element, with the number `value`, where they take one.
+///
+/// # Safety
+///
+/// The node must be a live media element, and the call must be made on the main thread.
+pub unsafe fn media_steps(this: &NodeCell, steps: MediaSteps, value: f64) -> MediaException {
+    use crate::html::media;
+    // SAFETY: Guaranteed by the caller.
+    unsafe {
+        match steps {
+            MediaSteps::Load => media::rust_html_media_load_element(this, true),
+            MediaSteps::SetCurrentTime => {
+                media::rust_html_media_set_current_time(this, value);
+                MediaException::None
+            }
+            MediaSteps::FastSeek => {
+                media::rust_html_media_fast_seek(this, value);
+                MediaException::None
+            }
+            MediaSteps::SetDefaultPlaybackRate => {
+                let (mut main_thread, element) = media::media_element(this);
+                media::set_default_playback_rate(&mut main_thread, element, value);
+                MediaException::None
+            }
+            MediaSteps::SetPlaybackRate => {
+                let (mut main_thread, element) = media::media_element(this);
+                media::set_playback_rate(&mut main_thread, element, value)
+            }
+            MediaSteps::SetVolume => media::rust_html_media_set_volume(this, value),
+            MediaSteps::SetMuted => {
+                media::rust_html_media_set_muted(this, value != 0.0);
+                MediaException::None
+            }
+            MediaSteps::Pause => {
+                media::rust_html_media_pause(this);
+                MediaException::None
+            }
+        }
+    }
 }

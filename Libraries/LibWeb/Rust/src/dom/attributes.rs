@@ -1206,12 +1206,31 @@ pub unsafe fn element_get_attribute_ns(
 ///
 /// The element must be live, and the call must be made on the main thread.
 pub unsafe fn element_get_attribute(element: &NodeCell, qualified_name: &ak::Utf16String) -> Option<ak::Utf16String> {
+    // SAFETY: Guaranteed by the caller, who lends the string for the call.
+    unsafe { element_get_attribute_by_raw_name(element, qualified_name.raw_identity()) }
+}
+
+/// The value of the element's attribute whose qualified name is the fly string `qualified_name`, as
+/// element_get_attribute() gives it.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_get_attribute_by_fly_name(
+    element: &NodeCell,
+    qualified_name: &ak::Utf16FlyString,
+) -> Option<ak::Utf16String> {
+    // SAFETY: Guaranteed by the caller, who lends the string for the call.
+    unsafe { element_get_attribute_by_raw_name(element, qualified_name.raw_identity()) }
+}
+
+unsafe fn element_get_attribute_by_raw_name(element: &NodeCell, qualified_name: usize) -> Option<ak::Utf16String> {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
     // SAFETY: The caller lends the string for the call.
-    let qualified_name = unsafe { BorrowedString::from_raw(qualified_name.raw_identity()) };
+    let qualified_name = unsafe { BorrowedString::from_raw(qualified_name) };
     // 1. Let attr be the result of getting an attribute given qualifiedName and this.
     // 2. If attr is null, return null.
     let index = get_an_attribute_by_name(&mut main_thread, element, qualified_name)?;
@@ -1238,6 +1257,31 @@ fn attribute_value_at(element: NodeRef, index: usize) -> ak::Utf16String {
 pub unsafe fn element_set_attribute_value(element: &NodeCell, local_name: &ak::Utf16FlyString, value: ak::Utf16String) {
     // SAFETY: Guaranteed by the caller, who lends the local name for the call and passes the value.
     unsafe { rust_dom_set_an_attribute_value(element, local_name.raw_identity(), value.into_raw(), 0, 0) }
+}
+
+/// "Set an attribute value" with the element, `local_name`, `value`, `prefix` and `namespace_uri`.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub unsafe fn element_set_attribute_value_ns(
+    element: &NodeCell,
+    local_name: &ak::Utf16FlyString,
+    value: ak::Utf16String,
+    prefix: &ak::Utf16FlyString,
+    namespace_uri: &ak::Utf16FlyString,
+) {
+    // SAFETY: Guaranteed by the caller, who lends the names for the call and passes the value.
+    unsafe {
+        rust_dom_set_an_attribute_value(
+            element,
+            local_name.raw_identity(),
+            value.into_raw(),
+            prefix.raw_identity(),
+            namespace_uri.raw_identity(),
+        );
+    }
 }
 
 /// "Remove an attribute by name" with `qualified_name` and the element.

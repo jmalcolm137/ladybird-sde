@@ -1278,7 +1278,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
             continue;
 
         // 5. Gather active resize observations at depth resizeObserverDepth for doc.
-        document.gather_active_observations_at_depth(resize_observer_depth, update_serial);
+        document.gather_active_resize_observations_at_depth(resize_observer_depth, update_serial);
 
         // 6. If doc has active resize observations:
         if (document.has_active_resize_observations()) {
@@ -1584,9 +1584,14 @@ void EventLoop::note_script_ran_beside_rendering_update_in_flight()
         m_rendering_update_in_flight->script_ran_beside = true;
 }
 
+bool EventLoop::has_rendering_update_in_flight_of(DOM::Document const& document) const
+{
+    return m_rendering_update_in_flight && &m_rendering_update_in_flight->document() == &document;
+}
+
 u64 EventLoop::first_rendering_update_to_gather_resize_observations_of(DOM::Document const& document) const
 {
-    if (m_rendering_update_in_flight && &m_rendering_update_in_flight->document() == &document)
+    if (has_rendering_update_in_flight_of(document))
         return m_rendering_update_in_flight->serial + 1;
     return 0;
 }

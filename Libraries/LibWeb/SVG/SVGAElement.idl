@@ -1,8 +1,8 @@
 // https://svgwg.org/svg2-draft/linking.html#InterfaceSVGAElement
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface SVGAElement : SVGGraphicsElement {
 
-    [SameObject] readonly attribute SVGAnimatedString target;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedString target;
     [Reflect] attribute DOMString download;
     [Reflect] attribute USVString ping;
     [Reflect] attribute DOMString rel;

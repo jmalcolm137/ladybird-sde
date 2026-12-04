@@ -17,6 +17,7 @@
 #include <LibGC/Heap.h>
 #include <LibGC/HeapRegion.h>
 #include <LibGC/RootVector.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibWeb/Animations/RecordHandles.h>
@@ -59,7 +60,6 @@
 #include <LibWeb/DOM/NamedNodeMap.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/NodeIdentity.h>
-#include <LibWeb/DOM/NodeIterator.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/Range.h>
@@ -147,6 +147,7 @@
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
+#include <LibWeb/UIEvents/UIEvent.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XLink/AttributeNames.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
@@ -1644,15 +1645,6 @@ Node const* Node::parent_or_shadow_host_node() const
     return parent();
 }
 
-Slottable Node::as_slottable()
-{
-    VERIFY(is_slottable());
-
-    if (is_element())
-        return GC::Ref { static_cast<Element&>(*this) };
-    return GC::Ref { static_cast<Text&>(*this) };
-}
-
 GC::Ref<NodeList> Node::child_nodes()
 {
     auto& child_nodes = ensure_rare_data().child_nodes;
@@ -2435,6 +2427,12 @@ static_assert(IsTriviallyCopyable<GC::Ptr<Node>> && sizeof(GC::Ptr<Node>) == siz
 
 // The callbacks through which libweb_rust's DOM algorithms (see Rust/src/dom/hooks.rs) run the virtual hooks of nodes
 // and the steps whose state C++ keeps.
+extern "C" {
+// Defined in Bindings/Rust/src/dom/mutation_observer.rs.
+void web_mutation_observer_enqueue_records(JSVM*, size_t type, void* target, RustFFI::MutationRecordFacts const*, void* added_nodes, void* removed_nodes, void* previous_sibling, void* next_sibling, ReadonlySpan<RustFFI::InterestedObserver> interested_observers);
+void web_mutation_observer_append_to_transient_node_set(JSVM*, MutationObserver* observer, void* node);
+}
+
 class RustDOMHooks {
 public:
     // https://dom.spec.whatwg.org/#concept-node-insert
@@ -2856,17 +2854,6 @@ public:
         as<Document>(*document).live_range_boundary_points_set();
     }
 
-    // https://dom.spec.whatwg.org/#concept-node-filter
-    static RustFFI::NodeFilterCall call_node_filter(void const* filter, Node* node)
-    {
-        // 6. Let result be the return value of call a user object’s operation with traverser’s filter, "acceptNode",
-        //    and « node ».
-        auto result = (*static_cast<TraversalFilter const*>(filter))(*node);
-        if (!result.has_value())
-            return { .result = 0, .threw = true };
-        return { .result = to_underlying(*result), .threw = false };
-    }
-
     // https://dom.spec.whatwg.org/#concept-collection
     static Node* collection_named_item(Bindings::GCAllocatedWrappable const* collection, size_t key)
     {
@@ -2988,13 +2975,6 @@ public:
     // https://dom.spec.whatwg.org/#queue-a-mutation-record
     static void enqueue_mutation_records(Node* target, RustFFI::MutationRecordFacts const* facts, ReadonlySpan<GC::Ref<Node>> added_nodes, ReadonlySpan<GC::Ref<Node>> removed_nodes, Node* previous_sibling, Node* next_sibling, ReadonlySpan<RustFFI::InterestedObserver> interested_observers)
     {
-        auto const& type = mutation_record_type(facts->record_type);
-        auto attribute_name = optional_fly_string(facts->name);
-        auto attribute_namespace = optional_fly_string(facts->namespace_uri);
-        Optional<Utf16String> old_value;
-        if (!facts->old_value_is_null)
-            old_value = Utf16String::from_raw(facts->old_value);
-
         // NB: The observers come as pointers from libweb_rust's memory, which a collection would not keep in place.
         GC::DeferGC defer_gc(target->heap());
 
@@ -3003,19 +2983,18 @@ public:
         auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(*target);
 
         // 5. For each observer → mappedOldValue of interestedObservers:
+        //    1. Let record be a new MutationRecord object with its type set to type, target set to target, attributeName
+        //       set to name, attributeNamespace set to namespace, oldValue set to mappedOldValue, addedNodes set to
+        //       addedNodes, removedNodes set to removedNodes, previousSibling set to previousSibling, and nextSibling
+        //       set to nextSibling.
+        //    2. Enqueue record to observer’s record queue.
+        // NB: Rust makes the records, see Bindings/Rust/src/dom/mutation_observer.rs.
+        web_mutation_observer_enqueue_records(JS::HostABI::vm_to_abi(JS::VM::the()), mutation_record_type(facts->record_type).raw_identity(), static_cast<GC::Cell*>(target), facts, static_cast<GC::Cell*>(added_nodes_list.ptr()), static_cast<GC::Cell*>(removed_nodes_list.ptr()), static_cast<GC::Cell*>(previous_sibling), static_cast<GC::Cell*>(next_sibling), interested_observers);
+
         for (auto const& interested_observer : interested_observers) {
             auto& observer = *static_cast<MutationObserver*>(const_cast<void*>(interested_observer.observer));
 
-            // 1. Let record be a new MutationRecord object with its type set to type, target set to target, attributeName
-            //    set to name, attributeNamespace set to namespace, oldValue set to mappedOldValue, addedNodes set to
-            //    addedNodes, removedNodes set to removedNodes, previousSibling set to previousSibling, and nextSibling
-            //    set to nextSibling.
-            auto record = MutationRecord::create(type, *target, added_nodes_list, removed_nodes_list, previous_sibling, next_sibling, attribute_name, attribute_namespace, interested_observer.mapped_old_value ? old_value : Optional<Utf16String> {});
-
-            // 2. Enqueue record to observer’s record queue.
-            observer.enqueue_record({}, move(record));
-
-            // 3. Append observer to the surrounding agent’s pending mutation observers.
+            //    3. Append observer to the surrounding agent’s pending mutation observers.
             if (!surrounding_agent.pending_mutation_observers.contains_slow(GC::Ref { observer }))
                 surrounding_agent.pending_mutation_observers.append(observer);
         }
@@ -3030,7 +3009,7 @@ public:
         auto& observer = *static_cast<MutationObserver*>(const_cast<void*>(observer_pointer));
 
         // 6. Append a weak reference to node to observer’s transient node set.
-        observer.append_to_transient_node_set({}, *node);
+        web_mutation_observer_append_to_transient_node_set(JS::HostABI::vm_to_abi(JS::VM::the()), &observer, static_cast<GC::Cell*>(node));
 
         // 7. Append observer to the surrounding agent’s pending mutation observers.
         auto& surrounding_agent = HTML::relevant_similar_origin_window_agent(*node);
@@ -3451,11 +3430,11 @@ public:
     static RustFFI::HyperlinkActivationFacts hyperlink_activation_facts(Node* element, Event* event)
     {
         RustFFI::HyperlinkActivationFacts facts {};
-        if (auto const* mouse_event = as_if<UIEvents::MouseEvent>(*event)) {
+        if (auto mouse_event = UIEvents::mouse_event_attributes(*event); mouse_event.has_value()) {
             facts.is_mouse_event = true;
             facts.platform_ctrl_key = mouse_event->platform_ctrl_key();
-            facts.offset_x = CSSPixels { mouse_event->offset_x() }.raw_value();
-            facts.offset_y = CSSPixels { mouse_event->offset_y() }.raw_value();
+            facts.offset_x = CSSPixels { mouse_event->offset_x }.raw_value();
+            facts.offset_y = CSSPixels { mouse_event->offset_y }.raw_value();
         }
         facts.is_editable_or_editing_host = as<Element>(*element).is_editable_or_editing_host();
         facts.user_involvement = static_cast<u8>(HTML::user_navigation_involvement(*event));
@@ -4117,7 +4096,9 @@ public:
     static bool click_labeled_control(Node* label, Event* event, Node* control)
     {
         auto& document = label->document();
-        auto const& mouse_event = as<UIEvents::MouseEvent>(*event);
+        auto const& mouse_event = as<UIEvents::UIEvent>(*event);
+        auto mouse_event_attributes = UIEvents::mouse_event_attributes(mouse_event);
+        VERIFY(mouse_event_attributes.has_value());
 
         // NB: If a click was fired after a drag selection was made on the label element, do not propagate the click
         //     event to the input element. This allows the user to e.g. copy the label's text.
@@ -4128,7 +4109,7 @@ public:
         }
 
         auto& control_element = as<HTML::HTMLElement>(*control);
-        auto click_event = UIEvents::MouseEvent::create_from_mouse_event(mouse_event, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*label)));
+        auto click_event = UIEvents::create_mouse_event_from_mouse_event(mouse_event, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*label)));
 
         // NB: Ensure layout is up to date before accessing the control's committed box.
         Layout::ForcedReadScope read { document };
@@ -4137,9 +4118,8 @@ public:
         // Recompute offsetX/offsetY relative to the control element, since the original values are relative to the label.
         auto const* layout_node = control_element.layout_node(read);
         if (layout_node && Painting::has_committed_box(*layout_node)) {
-            auto offset = Painting::mouse_event_offset(*layout_node, { CSSPixels::nearest_value_for(mouse_event.client_x()), CSSPixels::nearest_value_for(mouse_event.client_y()) });
-            click_event->set_offset_x(AK::round(offset.x().to_double()));
-            click_event->set_offset_y(AK::round(offset.y().to_double()));
+            auto offset = Painting::mouse_event_offset(*layout_node, { CSSPixels::nearest_value_for(mouse_event_attributes->client_x), CSSPixels::nearest_value_for(mouse_event_attributes->client_y) });
+            UIEvents::set_mouse_event_offset(click_event, AK::round(offset.x().to_double()), AK::round(offset.y().to_double()));
         }
 
         click_event->set_bubbles(true);
@@ -4239,7 +4219,6 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .live_range_boundary_points_set = RustDOMHooks::live_range_boundary_points_set,
     .range_boundary_points_set = RustRangeHooks::range_boundary_points_set,
     .range_collapsed = RustRangeHooks::range_collapsed,
-    .call_node_filter = RustDOMHooks::call_node_filter,
     .collection_filter_matches = RustDOMHooks::collection_filter_matches,
     .collection_named_item = RustDOMHooks::collection_named_item,
     .ensure_rare_data = RustDOMHooks::ensure_rare_data,
@@ -4249,6 +4228,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
     .transient_registered_observer_added = RustDOMHooks::transient_registered_observer_added,
     .attribute_changed = RustAttributeHooks::attribute_changed,
     .synchronize_style_attribute = RustAttributeHooks::synchronize_style_attribute,
+    .ensure_attribute_map = [](Node* element) { (void)static_cast<Element&>(*element).attributes(); },
     .trusted_types_compliant_attribute_value = RustAttributeHooks::trusted_types_compliant_attribute_value,
     .character_data_replaced = RustCharacterDataHooks::character_data_replaced,
     .selection_range = RustCharacterDataHooks::selection_range,

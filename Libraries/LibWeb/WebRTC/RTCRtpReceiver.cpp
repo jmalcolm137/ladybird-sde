@@ -23,6 +23,8 @@ namespace Web::WebRTC {
 
 GC_DEFINE_ALLOCATOR(RTCRtpReceiver);
 
+// Called by Bindings/Rust/src/web_rtc/rtc_track_event.rs.
+
 GC::Ref<RTCRtpReceiver> RTCRtpReceiver::create(Bindings::MediaStreamTrackKind kind)
 {
     auto track = MediaCapture::MediaStreamTrack::create(kind);

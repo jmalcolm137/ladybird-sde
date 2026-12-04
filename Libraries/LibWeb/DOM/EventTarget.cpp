@@ -57,7 +57,7 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
+#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
@@ -1025,7 +1025,7 @@ bool EventTarget::dispatch_event(Event& event)
 
         // keydown, provided the key is neither the Esc key nor a shortcut key reserved by the user agent.
         if (event.type() == UIEvents::EventNames::keydown)
-            return static_cast<UIEvents::KeyboardEvent*>(&event)->key_code() != UIEvents::KeyCode::Key_Escape;
+            return UIEvents::keyboard_event_key_code(event) != static_cast<u32>(UIEvents::KeyCode::Key_Escape);
 
         // mousedown.
         if (event.type() == UIEvents::EventNames::mousedown)
@@ -1033,14 +1033,14 @@ bool EventTarget::dispatch_event(Event& event)
 
         // pointerdown, provided the event's pointerType is "mouse".
         if (event.type() == UIEvents::EventNames::pointerdown) {
-            if (auto* pointer_event = as_if<UIEvents::PointerEvent>(&event))
-                return pointer_event->pointer_type() == u"mouse"sv;
+            if (auto pointer_type = UIEvents::pointer_event_pointer_type(event); pointer_type.has_value())
+                return *pointer_type == u"mouse"sv;
         }
 
         // pointerup, provided the event's pointerType is not "mouse".
         if (event.type() == UIEvents::EventNames::pointerup) {
-            if (auto* pointer_event = as_if<UIEvents::PointerEvent>(&event))
-                return pointer_event->pointer_type() != u"mouse"sv;
+            if (auto pointer_type = UIEvents::pointer_event_pointer_type(event); pointer_type.has_value())
+                return *pointer_type != u"mouse"sv;
         }
 
         // touchend.

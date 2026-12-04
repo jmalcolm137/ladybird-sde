@@ -44,7 +44,7 @@ public:
     explicit TestHttpServer(HashMap<ByteString, Page> pages)
         : m_pages(move(pages))
     {
-        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0));
+        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0)).release();
 
         int reuse_address = 1;
         MUST(Core::System::setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)));
@@ -311,7 +311,8 @@ TEST_CASE(renderer_violation_reports)
     RefPtr<WebView::CanonicalNavigation> held_navigation;
     expect(spin_until_or_timeout([&] {
         held_navigation = target.uncommitted_navigation();
-        return held_navigation && held_navigation->state.has<WebView::CanonicalNavigation::CreatingNavigationParams>();
+        auto const* populating = held_navigation ? held_navigation->state.get_pointer<WebView::CanonicalNavigation::Populating>() : nullptr;
+        return populating && populating->loader->navigation_params_creation();
     },
                10'000),
         "the frame's navigation is fetching"sv);

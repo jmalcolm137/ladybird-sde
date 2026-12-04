@@ -117,9 +117,7 @@ public:
     // Takes the text directive user activation of the active document of the navigable, which this page hosts. The
     // steps get false if the page closes first.
     void take_text_directive_user_activation(Web::HTML::CrossProcessId navigable_id, Function<void(bool)> steps);
-    // Handles a navigation's response as a download if it is an attachment that RequestServer holds the body of. Returns
-    // whether it did, in which case the navigation creates no document.
-    bool handle_navigation_response_as_a_download(NavigationLoader&);
+    void handle_navigation_response_as_a_download(NavigationLoader&);
     // Starts creating the navigation params of a navigation of the navigable, from the source document that the request's
     // fetch client names. Returns null if the request names one and the source is not given.
     RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, Function<void(Web::HTML::NavigationPopulationResult)> completion_steps);
@@ -169,6 +167,7 @@ public:
 
     Web::Permissions::PermissionSnapshot set_permission_for_testing(Web::HTML::CrossProcessId document_id, String const& name, String const& state);
     void set_next_permission_prompt_outcome_for_testing(String const& name, String const& outcome, bool held);
+    void set_paste_confirmation_answer_for_testing(String const& answer, u32 reads);
     void set_system_microphone_authorization_for_testing(String const& authorization, String const& answer, bool held);
     void release_system_microphone_answer_for_testing();
     String microphone_state_for_testing() const;
@@ -234,8 +233,6 @@ private:
     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
     bool holds_container_of(CanonicalNavigable const& child_frame, StringView message_name);
     Optional<ViewImplementation&> view_for_network_activity(u64 request_id) const;
-    bool continue_navigation_population_in_selected_process(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id);
-    void did_create_navigation_params(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::NavigationPopulationResult);
     void for_each_hosted_document(Function<IterationDecision(CanonicalDocument&)> const&) const;
     Optional<CanonicalDocument&> document_with_hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
     StorageJar* storage_jar(Web::StorageAPI::StorageEndpointType) const;
@@ -309,6 +306,7 @@ private:
     virtual void did_set_cookie(Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::ParsedCookie, HTTP::Cookie::Source) override;
     void did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls);
     Messages::WebContentClient::ConnectToStorageAreaResponse connect_to_storage_area(Web::StorageAPI::StorageEndpointType storage_endpoint, Web::HTML::EnvironmentId environment_id);
+    Optional<u64> connect_to_indexed_db(Web::HTML::EnvironmentId const& environment_id);
     virtual void did_change_needs_beforeunload_check(bool needs_beforeunload_check) override;
     virtual void did_change_had_user_edits(bool had_user_edits) override;
     virtual void did_save_session_history_entry_state(Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryPersistedState persisted_state) override;
@@ -421,8 +419,6 @@ private:
     virtual void did_forward_pinch_event_to_child_frame(Web::HTML::CrossProcessId frame_id, Web::PinchEvent) override;
     virtual void did_destroy_child_frame(Web::HTML::CrossProcessId frame_id) override;
     Messages::WebContentClient::DidStartDownloadWithoutRequestResponse did_start_download_without_request(URL::URL url, ByteString suggested_filename, Optional<u64> total_size);
-    Messages::WebContentClient::DidStartDownloadResponse did_start_download(Web::HTML::CrossProcessId navigable_id, Optional<Utf16String> navigation_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data,
-        JsonValue network_response);
     virtual void did_receive_download_data(u64 download_id, ByteBuffer data) override;
     virtual void did_finish_download(u64 download_id) override;
     virtual void did_fail_download(u64 download_id, String error) override;

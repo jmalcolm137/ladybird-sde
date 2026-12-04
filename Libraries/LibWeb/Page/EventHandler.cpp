@@ -29,6 +29,7 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/Range.h>
+#include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
@@ -82,11 +83,9 @@
 #include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWeb/UIEvents/PointerTypes.h>
 #include <LibWeb/UIEvents/TextEvent.h>
-#include <LibWeb/UIEvents/TouchEvent.h>
-#include <LibWeb/UIEvents/WheelEvent.h>
+#include <LibWeb/UIEvents/Touch.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -724,7 +723,9 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
 
         if (delta.x().abs() >= DRAG_THRESHOLD || delta.y().abs() >= DRAG_THRESHOLD) {
             auto result = handle_drag_and_drop_event(DragEvent::Type::DragStart, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, buttons, modifiers, {});
+#if defined(AK_OS_MACOS)
             bool should_start_selection_from_preserved_mousedown = m_mousedown_preserved_selection && result != EventResult::Handled;
+#endif
 
             if (result == EventResult::Handled) {
                 m_navigable->page().cursor().request(Gfx::StandardCursor::Drag);
@@ -743,6 +744,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
             if (!has_committed_root_box())
                 return EventResult::Accepted;
 
+#if defined(AK_OS_MACOS)
             if (should_start_selection_from_preserved_mousedown) {
                 start_selection_from_preserved_mousedown(read, *document);
 
@@ -753,6 +755,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
                 if (!has_committed_root_box())
                     return EventResult::Accepted;
             }
+#endif
         }
     }
 
@@ -1012,10 +1015,12 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position,
     auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
     auto dispatched_pointer_up = dispatch_a_pointer_event_for_a_device_that_supports_hover(read, PointerEventType::PointerUp, *node, chrome_widget, coordinates, screen_position, {}, button, buttons, modifiers, click_count);
 
+#if defined(AK_OS_MACOS)
     // INTEROP: Blink, WebKit, and Gecko defer changing a selection clicked for a possible drag until an uncancelled
     //          mouseup. Blink and WebKit clear non-editable selections, while Gecko collapses them to a caret.
     if (m_mousedown_preserved_selection && dispatched_pointer_up.result == PointerEventDispatchResult::RunDefaultActions)
         finish_selection_from_preserved_mousedown(*document, visual_viewport_position);
+#endif
 
     // https://w3c.github.io/pointerevents/#the-click-auxclick-and-contextmenu-events
     // The target of click and auxclick events is the pointer capture target override of the pointerup event, if the
@@ -1418,7 +1423,7 @@ EventResult EventHandler::dispatch_wheel_event(Layout::BegunRead const& read, La
     auto const* offset_layout_node = Painting::has_committed_box(*layout_node) ? layout_node : &hit_layout_node;
     auto offset = Painting::mouse_event_offset(*offset_layout_node, viewport_position);
     auto cancelability = is_cancelable ? UIEvents::WheelEventIsCancelable::Yes : UIEvents::WheelEventIsCancelable::No;
-    auto event = UIEvents::WheelEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::wheel, screen_position, page_offset, viewport_position, offset, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, button, buttons, modifiers, cancelability).release_value_but_fixme_should_propagate_errors();
+    auto event = UIEvents::create_wheel_event_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::wheel, screen_position, page_offset, viewport_position, offset, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, button, buttons, modifiers, cancelability);
     return node->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
 }
 
@@ -1885,7 +1890,7 @@ EventHandler::KeyboardScrollSnapshot EventHandler::keyboard_scroll_snapshot() co
 
     // Remember the entire composed path even when scrolling is blocked: removing a listener on it can make the
     // next snapshot eligible. These weak dependencies let mutations elsewhere avoid invalidating keyboard routing.
-    auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
+    auto event = UIEvents::create_keyboard_event_from_platform_event(HTML::relevant_global_object(*document), UIEvents::EventNames::keydown, UIEvents::Key_Space, 0, ' ', false);
     DOM::EventTarget* event_target = focused_area.ptr();
     if (!event_target)
         event_target = document->body() ?: &document->root();
@@ -2191,7 +2196,7 @@ EventResult EventHandler::handle_keydown(UIEvents::KeyCode key, u32 modifiers, u
     // AD-HOC: For web compat and for interop with other engines, we make an exception here for the Enter key. See:
     //         https://github.com/w3c/uievents/issues/183#issuecomment-448091687 and
     //         https://github.com/w3c/uievents/issues/266#issuecomment-1887917756
-    if ((UIEvents::KeyboardEvent::produces_keypress(code_point) && !should_ignore_keydown_event(code_point, modifiers, should_insert_text))
+    if ((UIEvents::produces_keypress(code_point) && !should_ignore_keydown_event(code_point, modifiers, should_insert_text))
         || is_enter_key_or_interoperable_enter_key_combo(key, modifiers)) {
         dispatch_result = fire_keyboard_event(UIEvents::EventNames::keypress, m_navigable, key, modifiers, code_point, repeat, {}, physical_key);
         if (dispatch_result != EventResult::Accepted)
@@ -3372,11 +3377,11 @@ EventResult EventHandler::handle_keyboard_activation(Utf16FlyString const& event
 
 // An input method's keydown has the keyCode 229 and is part of a composition, so a page's key handling leaves it alone.
 // https://w3c.github.io/uievents/#determine-keydown-keyup-keyCode
-static void set_input_method_key_code(UIEvents::KeyboardEvent& event, u32 key_code)
+static void set_input_method_key_code(DOM::Event& event, u32 key_code)
 {
-    event.set_key_code(key_code);
+    UIEvents::set_keyboard_event_key_code(event, key_code);
     if (key_code == 229)
-        event.set_is_composing(true);
+        UIEvents::set_keyboard_event_is_composing(event, true);
 }
 
 EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, HTML::LocalNavigable& navigable, UIEvents::KeyCode key, u32 modifiers, u32 code_point, bool repeat, Optional<u32> key_code, UIEvents::KeyCode physical_key)
@@ -3399,7 +3404,7 @@ EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, 
             }
         }
 
-        auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat, physical_key);
+        auto event = UIEvents::create_keyboard_event_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat, physical_key);
         if (key_code.has_value())
             set_input_method_key_code(*event, *key_code);
         auto cancelled = !focused_area->dispatch_event(event);
@@ -3407,7 +3412,7 @@ EventResult EventHandler::fire_keyboard_event(Utf16FlyString const& event_name, 
     }
 
     // FIXME: De-duplicate this. This is just to prevent wasting a KeyboardEvent allocation when recursing into an (i)frame.
-    auto event = UIEvents::KeyboardEvent::create_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat, physical_key);
+    auto event = UIEvents::create_keyboard_event_from_platform_event(HTML::relevant_global_object(*document), event_name, key, modifiers, code_point, repeat, physical_key);
     if (key_code.has_value())
         set_input_method_key_code(*event, *key_code);
 
@@ -3440,10 +3445,12 @@ EventResult EventHandler::fire_text_input_event(HTML::LocalNavigable& navigable,
             }
         }
 
-        auto event = UIEvents::TextEvent::create(Utf16FlyString { UIEvents::EventNames::textInput }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
-        event->init_text_event(UIEvents::EventNames::textInput, true, true, navigable.active_window_proxy(), data);
-        event->set_composed(true);
-        // NB: init_text_event() initializes isTrusted to false.
+        UIEvents::UIEventInit event_init {};
+        event_init.bubbles = true;
+        event_init.cancelable = true;
+        event_init.composed = true;
+        event_init.view = navigable.active_window_proxy();
+        auto event = UIEvents::create_text_event(UIEvents::EventNames::textInput, event_init, data, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
         event->set_is_trusted(true);
         return focused_area->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
     }
@@ -3466,7 +3473,7 @@ EventResult EventHandler::input_event(Utf16FlyString const& event_name, Utf16Fly
         if (!document->focused_area() || !as_if<HTML::FormAssociatedTextControlElement>(*document->focused_area()))
             target_ranges.append(*deletion_range);
     }
-    UIEvents::InputEventInit input_event_init;
+    UIEvents::InputEventOptions input_event_init;
 
     code_point_or_string.visit(
         [&](u32 code_point) {
@@ -3491,11 +3498,11 @@ EventResult EventHandler::input_event(Utf16FlyString const& event_name, Utf16Fly
             }
         }
 
-        auto event = UIEvents::InputEvent::create_from_platform_event(event_name, input_event_init, move(target_ranges), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
+        auto event = UIEvents::create_input_event_from_platform_event(event_name, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
         return focused_area->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
     }
 
-    auto event = UIEvents::InputEvent::create_from_platform_event(event_name, input_event_init, move(target_ranges), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
+    auto event = UIEvents::create_input_event_from_platform_event(event_name, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*document)));
 
     if (auto* body = document->body())
         return body->dispatch_event(event) ? EventResult::Accepted : EventResult::Cancelled;
@@ -3585,16 +3592,16 @@ bool EventHandler::fire_click_events(GC::Ref<DOM::Node> node, MouseEventCoordina
 
     if (button == UIEvents::MouseButton::Primary) {
         // https://w3c.github.io/pointerevents/#click
-        run_activation_behavior = node->dispatch_event(UIEvents::PointerEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::click, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
+        run_activation_behavior = node->dispatch_event(UIEvents::create_pointer_event_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::click, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count));
 
         // https://w3c.github.io/uievents/#event-type-dblclick
         // This event type MUST be dispatched after the event type click if a click and
         // double click occur simultaneously, and after the event type mouseup otherwise.
         if (click_count == 2)
-            node->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::dblclick, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
+            node->dispatch_event(UIEvents::create_mouse_event_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::dblclick, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count));
     } else {
         // https://w3c.github.io/pointerevents/#auxclick
-        run_activation_behavior = node->dispatch_event(UIEvents::PointerEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::auxclick, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
+        run_activation_behavior = node->dispatch_event(UIEvents::create_pointer_event_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::auxclick, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, button, buttons, modifiers, click_count));
     }
 
     return run_activation_behavior;
@@ -4032,7 +4039,6 @@ Optional<Painting::CaretPosition> EventHandler::caret_position_for_mouse_selecti
     return caret_position;
 }
 
-#if defined(AK_OS_MACOS)
 bool EventHandler::select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position)
 {
     auto document = m_navigable->active_document();
@@ -4069,7 +4075,6 @@ bool EventHandler::select_word_for_dictionary_lookup(CSSPixelPoint visual_viewpo
 
     return select_word_at_position(read, *document, visual_viewport_position);
 }
-#endif
 
 static bool form_control_selection_contains_position(InputEventsTarget& target, Painting::CaretPosition const& caret_position)
 {
@@ -4116,30 +4121,6 @@ static bool selection_contains_position(DOM::Document& document, Painting::Caret
 }
 
 #if defined(AK_OS_MACOS)
-bool EventHandler::select_word_at_position(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position)
-{
-    auto caret_position = prepare_mouse_selection(document, visual_viewport_position);
-    if (!caret_position.has_value())
-        return false;
-
-    if (selection_contains_position(document, *caret_position))
-        return true;
-
-    auto user_select = user_select_used_value_for_caret_position(read, *caret_position);
-    if (user_select == CSS::UserSelect::None)
-        return false;
-
-    if (!fire_selectstart_event(read, document, visual_viewport_position, caret_position, user_select))
-        return false;
-
-    if (initiate_word_selection(read, document, *caret_position, user_select)) {
-        stop_updating_selection();
-        return true;
-    }
-    return false;
-}
-#endif
-
 void EventHandler::start_selection_from_preserved_mousedown(Layout::BegunRead const& read, DOM::Document& document)
 {
     m_mousedown_preserved_selection = false;
@@ -4194,6 +4175,7 @@ void EventHandler::finish_selection_from_preserved_mousedown(DOM::Document& docu
         document.set_needs_repaint(Badge<EventHandler> {}, InvalidateDisplayList::PaintCommands);
     }
 }
+#endif
 
 void EventHandler::run_activation_behavior(DOM::Node const& node, unsigned button, unsigned modifiers)
 {
@@ -4279,7 +4261,7 @@ void EventHandler::maybe_show_context_menu(GC::Ref<DOM::Node> node, MouseEventCo
     if ((modifiers & UIEvents::Mod_Shift) == 0) {
         // 1. Let menuevent = create a PointerEvent with "contextmenu", target
         // 2. If native is valid, then set MouseEvent attributes from native.
-        auto menuevent = UIEvents::PointerEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::contextmenu, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, UIEvents::MouseButton::Secondary, buttons, modifiers).release_value_but_fixme_should_propagate_errors();
+        auto menuevent = UIEvents::create_pointer_event_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), UIEvents::EventNames::contextmenu, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, UIEvents::MouseButton::Secondary, buttons, modifiers);
 
         // 3. Let result = dispatch menuevent at target.
         bool result = node->dispatch_event(menuevent);
@@ -4431,6 +4413,7 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
             .is_muted = media_element.muted(),
             .has_user_agent_controls = media_element.has_attribute(HTML::AttributeNames::controls),
             .is_looping = media_element.has_attribute(HTML::AttributeNames::loop),
+            .is_showing_statistics = media_element.is_showing_statistics(),
             .is_fullscreen = is_video && media_element.is_fullscreen_element(),
             .is_picture_in_picture = media_element.is_picture_in_picture_element(),
             .can_enter_picture_in_picture = is_video && video_element->can_enter_picture_in_picture(),
@@ -4819,6 +4802,46 @@ bool EventHandler::initiate_word_selection(Layout::BegunRead const& read, DOM::D
     return true;
 }
 
+bool EventHandler::select_word_at_position(Layout::BegunRead const& read, DOM::Document& document, CSSPixelPoint visual_viewport_position)
+{
+    auto caret_position = prepare_mouse_selection(document, visual_viewport_position);
+    if (!caret_position.has_value())
+        return false;
+
+    if (selection_contains_position(document, *caret_position))
+        return true;
+
+    auto user_select = user_select_used_value_for_caret_position(read, *caret_position);
+    if (user_select == CSS::UserSelect::None)
+        return false;
+
+    if (!fire_selectstart_event(read, document, visual_viewport_position, caret_position, user_select))
+        return false;
+
+    // NB: The caret position is merely the boundary closest to the pointer. Over the right half of a word's last
+    //     character, that is the end of the word, where the space after it starts. So select the word that ends there
+    //     if the pointer is on it.
+    auto word_position = *caret_position;
+    auto* text = as_if<DOM::Text>(word_position.boundary_node().ptr());
+    auto const* layout_text_node = as_if<Layout::TextNode>(word_position.boundary_layout_node(read));
+    if (text && layout_text_node && word_position.boundary.offset > 0) {
+        auto viewport_position = document.visual_viewport()->map_to_layout_viewport(visual_viewport_position);
+        auto word_contains_pointer = [&](size_t offset) {
+            auto word = word_boundaries_at(document, *text, *layout_text_node, offset);
+            auto range = DOM::Range::create(word.start_node, word.start_offset, word.end_node, word.end_offset);
+            return range_contains_viewport_position(*range, viewport_position);
+        };
+        if (!word_contains_pointer(word_position.boundary.offset) && word_contains_pointer(word_position.boundary.offset - 1))
+            --word_position.boundary.offset;
+    }
+
+    if (initiate_word_selection(read, document, word_position, user_select)) {
+        stop_updating_selection();
+        return true;
+    }
+    return false;
+}
+
 static size_t find_line_start(Utf16View const& view, size_t offset)
 {
     while (offset != 0 && view.code_unit_at(offset - 1) != '\n')
@@ -5178,7 +5201,7 @@ void EventHandler::stop_updating_selection()
     m_auto_scroll_handler = nullptr;
 }
 
-GC::Ref<UIEvents::PointerEvent> EventHandler::create_pointer_event(PointerState& pointer, DOM::Node& target, Utf16FlyString const& name, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position, i16 button, CSSPixelPoint movement) const
+GC::Ref<DOM::Event> EventHandler::create_pointer_event(PointerState& pointer, DOM::Node& target, Utf16FlyString const& name, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position, i16 button, CSSPixelPoint movement) const
 {
     UIEvents::PointerEventOptions options;
     options.view = m_navigable->active_window_proxy();
@@ -5211,7 +5234,7 @@ GC::Ref<UIEvents::PointerEvent> EventHandler::create_pointer_event(PointerState&
     options.bubbles = true;
     options.cancelable = true;
     options.composed = true;
-    auto event = UIEvents::PointerEvent::create_with_coalesced_events(name, move(options), coordinates.page_offset.x().to_double(), coordinates.page_offset.y().to_double(), coordinates.offset.x().to_double(), coordinates.offset.y().to_double(), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
+    auto event = UIEvents::create_pointer_event_with_coalesced_events(name, options, coordinates.page_offset.x().to_double(), coordinates.page_offset.y().to_double(), coordinates.offset.x().to_double(), coordinates.offset.y().to_double(), HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
     pointer.last_event = PointerEventSnapshot {
         .position = { coordinates, screen_position },
         .properties = pointer.properties,
@@ -5282,48 +5305,39 @@ void EventHandler::update_pointer_hover(Layout::BegunRead const& read, PointerSt
 bool EventHandler::dispatch_touch_event(PointerState& pointer, DOM::Node& target, Utf16FlyString const& name, MouseEventCoordinates const& coordinates, CSSPixelPoint screen_position)
 {
     auto original_target = GC::Ref<DOM::EventTarget> { target };
-    Bindings::TouchInit init {
-        .identifier = pointer.properties.pointer_id,
-        .target = original_target,
-    };
-    init.client_x = coordinates.viewport_position.x().to_double();
-    init.client_y = coordinates.viewport_position.y().to_double();
-    init.page_x = coordinates.page_offset.x().to_double();
-    init.page_y = coordinates.page_offset.y().to_double();
-    init.screen_x = screen_position.x().to_double();
-    init.screen_y = screen_position.y().to_double();
+    UIEvents::TouchData data { .identifier = pointer.properties.pointer_id };
+    data.client_x = coordinates.viewport_position.x().to_double();
+    data.client_y = coordinates.viewport_position.y().to_double();
+    data.page_x = coordinates.page_offset.x().to_double();
+    data.page_y = coordinates.page_offset.y().to_double();
+    data.screen_x = screen_position.x().to_double();
+    data.screen_y = screen_position.y().to_double();
     if (name == UIEvents::EventNames::touchcancel && pointer.touch) {
-        init.client_x = pointer.touch->client_x();
-        init.client_y = pointer.touch->client_y();
-        init.page_x = pointer.touch->page_x();
-        init.page_y = pointer.touch->page_y();
-        init.screen_x = pointer.touch->screen_x();
-        init.screen_y = pointer.touch->screen_y();
+        auto previous = pointer.touch->data();
+        data.client_x = previous.client_x;
+        data.client_y = previous.client_y;
+        data.page_x = previous.page_x;
+        data.page_y = previous.page_y;
+        data.screen_x = previous.screen_x;
+        data.screen_y = previous.screen_y;
     }
-    init.radius_x = pointer.properties.width / 2;
-    init.radius_y = pointer.properties.height / 2;
-    init.force = pointer.properties.pressure;
-    pointer.touch = UIEvents::Touch::create(init);
+    data.radius_x = pointer.properties.width / 2;
+    data.radius_y = pointer.properties.height / 2;
+    data.force = pointer.properties.pressure;
+    pointer.touch = UIEvents::Touch::create(original_target, data);
 
-    Bindings::TouchEventInit event_init;
-    event_init.bubbles = true;
-    event_init.cancelable = name != UIEvents::EventNames::touchcancel;
-    event_init.composed = true;
-    event_init.view = m_navigable->active_window_proxy();
-    event_init.alt_key = pointer.modifiers & UIEvents::Mod_Alt;
-    event_init.meta_key = pointer.modifiers & UIEvents::Mod_Super;
-    event_init.ctrl_key = pointer.modifiers & UIEvents::Mod_Ctrl;
-    event_init.shift_key = pointer.modifiers & UIEvents::Mod_Shift;
+    GC::RootVector<GC::Ref<UIEvents::Touch>> touches;
+    GC::RootVector<GC::Ref<UIEvents::Touch>> target_touches;
     for (auto const& entry : m_additional_pointers) {
         auto const& contact = entry.value->state;
         if (!contact.touch || !contact.buttons)
             continue;
-        event_init.touches.append(*contact.touch);
+        touches.append(*contact.touch);
         if (contact.touch->target() == original_target)
-            event_init.target_touches.append(*contact.touch);
+            target_touches.append(*contact.touch);
     }
-    event_init.changed_touches.append(*pointer.touch);
-    auto event = UIEvents::TouchEvent::create(name.to_utf16_string(), event_init, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
+    GC::Ref<UIEvents::Touch> changed_touch = *pointer.touch;
+    auto event = UIEvents::create_touch_event(name, name != UIEvents::EventNames::touchcancel, m_navigable->active_window_proxy(), pointer.modifiers, touches, target_touches, { &changed_touch, 1 }, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(target)));
 
     // https://w3c.github.io/touch-events/#cancelability
     // In particular, a user agent should generate only uncancelable touch events when it observes that there are no
@@ -5679,10 +5693,9 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
     // https://w3c.github.io/pointerevents/#mapping-for-devices-that-support-hover
     // pointercancel, then fire a mouseup event at the window.
     if (cancelled && pointer.is_primary && pointer.properties.pointer_type == PointerType::Pen && !pointer.prevent_mouse_event) {
-        auto mouse_event = UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*document), m_navigable->active_window_proxy(), UIEvents::EventNames::mouseup,
+        auto mouse_event = UIEvents::create_mouse_event_from_platform_event(HTML::relevant_global_object(*document), m_navigable->active_window_proxy(), UIEvents::EventNames::mouseup,
             screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {},
-            UIEvents::MouseButton::Primary, 0, pointer.modifiers, 1)
-                               .release_value_but_fixme_should_propagate_errors();
+            UIEvents::MouseButton::Primary, 0, pointer.modifiers, 1);
         document->window()->dispatch_event(mouse_event);
         if (m_navigable->active_document() != document)
             return EventResult::Handled;
@@ -5724,10 +5737,9 @@ EventResult EventHandler::handle_pointer_event(Web::MouseEvent const& input, CSS
             }
         }
         auto fire_mouse = [&](Utf16FlyString const& mouse_name, unsigned buttons, int detail) {
-            auto mouse_event = UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*document), m_navigable->active_window_proxy(), mouse_name,
+            auto mouse_event = UIEvents::create_mouse_event_from_platform_event(HTML::relevant_global_object(*document), m_navigable->active_window_proxy(), mouse_name,
                 screen_position, mouse_coordinates.page_offset, mouse_coordinates.viewport_position, mouse_coordinates.offset, {},
-                to_underlying(input.button), buttons, pointer.modifiers, detail)
-                                   .release_value_but_fixme_should_propagate_errors();
+                to_underlying(input.button), buttons, pointer.modifiers, detail);
             auto allowed = mouse_target && mouse_target->dispatch_event(mouse_event);
             if (mouse_target && m_navigable->active_document() == document)
                 pointer.handle_slider_mouse_event(mouse_name, mouse_coordinates.viewport_position, input.button);
@@ -5967,7 +5979,7 @@ void EventHandler::fire_pointer_capture_event(Layout::BegunRead const& read, Poi
             coordinates = compute_mouse_event_coordinates(coordinates.visual_viewport_position, coordinates.viewport_position, *target_layout_node);
     }
     auto event = pointer.properties.pointer_type == PointerType::Mouse
-        ? MUST(UIEvents::PointerEvent::create_from_platform_event(HTML::relevant_global_object(target), m_navigable->active_window_proxy(), event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, UIEvents::MouseButton::None, pointer.buttons, m_last_known_mouse_modifiers))
+        ? UIEvents::create_pointer_event_from_platform_event(HTML::relevant_global_object(target), m_navigable->active_window_proxy(), event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, {}, UIEvents::MouseButton::None, pointer.buttons, m_last_known_mouse_modifiers)
         : create_pointer_event(pointer, target, event_name, coordinates, screen_position, -1);
     // Bubbles: Yes. Cancelable: No. Composed: Yes.
     event->set_cancelable(false);
@@ -5985,7 +5997,7 @@ void EventHandler::release_pointer_capture_implicitly(Layout::BegunRead const& r
 }
 
 // https://html.spec.whatwg.org/multipage/interactive-elements.html#run-light-dismiss-activities
-static void light_dismiss_activities(UIEvents::PointerEvent const& event, GC::Ref<DOM::Node> const target)
+static void light_dismiss_activities(DOM::Event const& event, CSSPixelPoint client, GC::Ref<DOM::Node> const target)
 {
     // NB: libweb_rust runs light dismiss activities, see Rust/src/html/dialog.rs. The event's target is not set yet, so
     //     it is passed instead.
@@ -5995,7 +6007,8 @@ static void light_dismiss_activities(UIEvents::PointerEvent const& event, GC::Re
         event_type = DOM::RustFFI::LightDismissEventType::PointerDown;
     else if (event.type() == UIEvents::EventNames::pointerup)
         event_type = DOM::RustFFI::LightDismissEventType::PointerUp;
-    DOM::RustFFI::rust_html_run_light_dismiss_activities(target.ptr(), event_type, event.client_x(), event.client_y());
+    // NB: The clientX and clientY of a trusted pointer event are its client coordinates.
+    DOM::RustFFI::rust_html_run_light_dismiss_activities(target.ptr(), event_type, client.x().to_double(), client.y().to_double());
 }
 
 static void set_node_and_ancestors_being_activated(GC::Ptr<DOM::Node> node, bool activated)
@@ -6057,7 +6070,7 @@ EventHandler::DispatchedPointerEvent EventHandler::dispatch_a_pointer_event_for_
     // https://w3c.github.io/pointerevents/#the-button-property
     // Neither buttons nor touch/pen contact changed since last event
     auto pointer_button = type == PointerEventType::PointerMove ? UIEvents::MouseButton::None : static_cast<UIEvents::MouseButton>(button);
-    auto pointer_event = MUST(UIEvents::PointerEvent::create_from_platform_event(relevant_global_object, m_navigable->active_window_proxy(), pointer_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, pointer_button, buttons, modifiers));
+    auto pointer_event = UIEvents::create_pointer_event_from_platform_event(relevant_global_object, m_navigable->active_window_proxy(), pointer_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, pointer_button, buttons, modifiers);
 
     // https://w3c.github.io/pointerevents/#dfn-pointercancel
     // The event's cancelable attribute MUST be false.
@@ -6097,7 +6110,7 @@ EventHandler::DispatchedPointerEvent EventHandler::dispatch_a_pointer_event_for_
 
     // FIXME: This will be moved to the click event and need to track the targets of the pointerdown and pointerup events.
     //        https://github.com/w3c/pointerevents/pull/460
-    light_dismiss_activities(pointer_event, *node);
+    light_dismiss_activities(pointer_event, coordinates.viewport_position, *node);
 
     // 3. Dispatch the pointer event.
     m_mouse_pointer.last_position = PointerEventPosition { coordinates, screen_position };
@@ -6154,7 +6167,7 @@ EventHandler::DispatchedPointerEvent EventHandler::dispatch_a_pointer_event_for_
             }
             VERIFY_NOT_REACHED();
         }();
-        auto run_default_activation_behavior = mouse_event_target->dispatch_event(UIEvents::MouseEvent::create_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), mouse_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, button, buttons, modifiers, click_count).release_value_but_fixme_should_propagate_errors());
+        auto run_default_activation_behavior = mouse_event_target->dispatch_event(UIEvents::create_mouse_event_from_platform_event(HTML::relevant_global_object(*node), m_navigable->active_window_proxy(), mouse_event_name, screen_position, coordinates.page_offset, coordinates.viewport_position, coordinates.offset, movement, button, buttons, modifiers, click_count));
         m_mouse_pointer.handle_slider_mouse_event(mouse_event_name, coordinates.viewport_position, button);
         result = run_default_activation_behavior ? PointerEventDispatchResult::RunDefaultActions : PointerEventDispatchResult::CancelledByPage;
     }

@@ -40,7 +40,6 @@ use super::rooted_nodes::RootedNodes;
 use super::steps::children_changed_steps_do_nothing;
 use super::steps::element_has_list_owner;
 use super::strings::BorrowedString;
-use super::traversal::NodeFilterCall;
 use crate::html::close_watcher::CloseWatcherManagerField;
 use crate::html::media_data::MediaBufferedAhead;
 use crate::html::text_control::SelectionSource;
@@ -353,8 +352,6 @@ pub struct DomHooks {
     pub range_boundary_points_set: unsafe extern "C" fn(range: NonNull<RangeCell>),
     /// See [`range_collapsed`].
     pub range_collapsed: unsafe extern "C" fn(range: NonNull<RangeCell>),
-    /// See [`call_node_filter`].
-    pub call_node_filter: unsafe extern "C" fn(filter: *const c_void, node: RawNodeRef) -> NodeFilterCall,
     /// See [`collection_filter_matches`].
     pub collection_filter_matches: unsafe extern "C" fn(collection: &CollectionCell, node: RawNodeRef) -> bool,
     /// See [`collection_named_item`].
@@ -400,6 +397,8 @@ pub struct DomHooks {
     ),
     /// Writes the declarations of the element's inline style to its style attribute. Runs no script.
     pub synchronize_style_attribute: unsafe extern "C" fn(element: RawNodeRef),
+    /// Makes the element's NamedNodeMap, where it has none. Allocates, but runs no script.
+    pub ensure_attribute_map: unsafe extern "C" fn(element: RawNodeRef),
     /// Gets the Trusted Types-compliant attribute value for the attribute named `name` of the element, given the string
     /// whose raw word is `value`, into `verified_value`, as a reference that passes to the caller. Answers false where
     /// it threw, whose exception `exception` then holds. Can run script.
@@ -3390,8 +3389,8 @@ pub(crate) fn run_removing_steps(
 
 /// Step 3 of adopting `node`, which has no parent, into `document`, which is not `old_document`, its node document
 /// before the adoption: runs the steps for each of its shadow-including inclusive descendants, and moves what the
-/// systems whose state C++ keeps keep for the subtree, such as adopted style sheets, and the document registries
-/// of NodeIterators and live ranges, from `old_document` to `document`.
+/// systems whose state C++ keeps keep for the subtree, such as adopted style sheets, and the document registry of
+/// live ranges, from `old_document` to `document`.
 /// https://dom.spec.whatwg.org/#concept-node-adopt
 ///
 /// Can run script, allocate and change the tree.
@@ -3518,21 +3517,6 @@ pub(crate) fn range_boundary_points_set(main_thread: &mut MainThread<'_>, range:
 pub(crate) fn range_collapsed(main_thread: &mut MainThread<'_>, range: NonNull<RangeCell>) {
     // SAFETY: The callback is called on the main thread with a live range.
     unsafe { (hooks(main_thread).range_collapsed)(range) }
-}
-
-/// Calls `filter`, a DOM::TraversalFilter, with `node`: the user object operation "acceptNode" of a traverser's
-/// filter, step 6 of filtering. Answers the result, or that it threw, in which case C++ keeps the exception.
-/// https://dom.spec.whatwg.org/#concept-node-filter
-///
-/// Can run script, allocate and change the tree.
-#[inline]
-pub(crate) fn call_node_filter(
-    main_thread: &mut MainThread<'_>,
-    filter: NonNull<c_void>,
-    node: NodeRef,
-) -> NodeFilterCall {
-    // SAFETY: The callback is called on the main thread with a live filter and node.
-    unsafe { (hooks(main_thread).call_node_filter)(filter.as_ptr(), node) }
 }
 
 /// Whether the filter that C++ keeps for `collection` matches `node`.
@@ -3792,6 +3776,13 @@ pub(crate) fn attribute_changed(
 pub(crate) fn synchronize_style_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // SAFETY: The callback is called on the main thread with a live element.
     unsafe { (hooks(main_thread).synchronize_style_attribute)(element) }
+}
+
+/// Makes `element`'s NamedNodeMap, which holds the Attr nodes of its attributes, where it has none.
+#[inline]
+pub(crate) fn ensure_attribute_map(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // SAFETY: The callback is called on the main thread with a live element.
+    unsafe { (hooks(main_thread).ensure_attribute_map)(element) }
 }
 
 /// https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation

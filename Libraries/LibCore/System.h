@@ -12,6 +12,7 @@
 #include <AK/StringView.h>
 #include <LibCore/AddressInfoVector.h>
 #include <LibCore/Export.h>
+#include <LibCore/Handle.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -121,7 +122,7 @@ CORE_API ErrorOr<void> utimensat(int fd, StringView path, struct timespec const 
 CORE_API ErrorOr<void> access(StringView pathname, int mode, int flags = 0);
 ErrorOr<ByteString> readlink(StringView pathname);
 CORE_API ErrorOr<int> poll(Span<struct pollfd>, int timeout);
-// Use Core::Process::terminate_process() in portable code.
+// Use Core::Process::terminate() in portable code.
 CORE_API ErrorOr<void> kill(pid_t, int signal);
 CORE_API ErrorOr<void> chown(StringView pathname, uid_t uid, gid_t gid);
 ErrorOr<pid_t> posix_spawn(StringView path, posix_spawn_file_actions_t const* file_actions, posix_spawnattr_t const* attr, char* const arguments[], char* const envp[]);
@@ -154,7 +155,9 @@ CORE_API ErrorOr<void> release_address_space(void* address, size_t size);
 
 // Used for placing a SharedArrayBuffer's cross-process shared memory inside the primitive storage cage.
 
+#if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<void> close(int fd);
+#endif
 CORE_API ErrorOr<int> dup(int source_fd);
 // Whether a pipe's read end is read by this process's own code, or by another process's, such as a child that is given
 // it as its standard input. On Windows, a Notifier can only watch a read end that is read internally, and only one that
@@ -163,35 +166,39 @@ enum class PipeReadEnd : u8 {
     ReadInternally,
     ReadExternally,
 };
-CORE_API ErrorOr<Array<int, 2>> pipe2(int flags, PipeReadEnd = PipeReadEnd::ReadInternally);
+CORE_API ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd = PipeReadEnd::ReadInternally);
 #if defined(AK_OS_WINDOWS)
 // Two connected ends of a named pipe, each read and written, as socketpair() gives elsewhere.
-CORE_API ErrorOr<Array<int, 2>> duplex_pipe();
+CORE_API ErrorOr<Array<Handle, 2>> duplex_pipe();
 // A handle to the device that an event loop polls its sockets through. Polls are issued through it, and that is all it
 // is good for: it is not a socket. The device is opened by name, which a process in a sandbox may not be allowed to do.
-CORE_API ErrorOr<int> open_socket_poller();
+CORE_API ErrorOr<Handle> open_socket_poller();
 #endif
 CORE_API ErrorOr<void> set_close_on_exec(int fd, bool enabled);
+CORE_API ErrorOr<void> set_close_on_exec(Handle const&, bool enabled);
+CORE_API ErrorOr<void> set_close_on_exec(SocketHandle const&, bool enabled);
+#if !defined(AK_OS_WINDOWS)
 CORE_API bool is_socket(int fd);
+#endif
 
 // The socket section is portable: Winsock *is* the BSD socket API.
-CORE_API ErrorOr<int> socket(int domain, int type, int protocol);
-CORE_API ErrorOr<void> bind(int sockfd, struct sockaddr const*, socklen_t);
-CORE_API ErrorOr<void> listen(int sockfd, int backlog);
-ErrorOr<int> accept(int sockfd, struct sockaddr*, socklen_t*);
-ErrorOr<void> connect(int sockfd, struct sockaddr const*, socklen_t);
-CORE_API ErrorOr<size_t> send(int sockfd, ReadonlyBytes, int flags);
-ErrorOr<size_t> sendmsg(int sockfd, const struct msghdr*, int flags);
-ErrorOr<size_t> sendto(int sockfd, ReadonlyBytes, int flags, struct sockaddr const*, socklen_t);
-CORE_API ErrorOr<size_t> recv(int sockfd, Bytes, int flags);
-ErrorOr<size_t> recvmsg(int sockfd, struct msghdr*, int flags);
-ErrorOr<size_t> recvfrom(int sockfd, Bytes, int flags, struct sockaddr*, socklen_t*);
-ErrorOr<void> getsockopt(int sockfd, int level, int option, void* value, socklen_t* value_size);
-CORE_API ErrorOr<void> setsockopt(int sockfd, int level, int option, void const* value, socklen_t value_size);
-ErrorOr<void> getsockname(int sockfd, struct sockaddr*, socklen_t*);
-ErrorOr<void> getpeername(int sockfd, struct sockaddr*, socklen_t*);
-CORE_API ErrorOr<void> socketpair(int domain, int type, int protocol, int sv[2]);
-CORE_API ErrorOr<void> set_socket_blocking(int socket, bool enabled);
+CORE_API ErrorOr<SocketHandle> socket(int domain, int type, int protocol);
+CORE_API ErrorOr<void> bind(SocketHandle::NativeType sockfd, struct sockaddr const*, socklen_t);
+CORE_API ErrorOr<void> listen(SocketHandle::NativeType sockfd, int backlog);
+ErrorOr<SocketHandle> accept(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+ErrorOr<void> connect(SocketHandle::NativeType sockfd, struct sockaddr const*, socklen_t);
+CORE_API ErrorOr<size_t> send(SocketHandle::NativeType sockfd, ReadonlyBytes, int flags);
+ErrorOr<size_t> sendmsg(SocketHandle::NativeType sockfd, const struct msghdr*, int flags);
+ErrorOr<size_t> sendto(SocketHandle::NativeType sockfd, ReadonlyBytes, int flags, struct sockaddr const*, socklen_t);
+CORE_API ErrorOr<size_t> recv(SocketHandle::NativeType sockfd, Bytes, int flags);
+ErrorOr<size_t> recvmsg(SocketHandle::NativeType sockfd, struct msghdr*, int flags);
+ErrorOr<size_t> recvfrom(SocketHandle::NativeType sockfd, Bytes, int flags, struct sockaddr*, socklen_t*);
+ErrorOr<void> getsockopt(SocketHandle::NativeType sockfd, int level, int option, void* value, socklen_t* value_size);
+CORE_API ErrorOr<void> setsockopt(SocketHandle::NativeType sockfd, int level, int option, void const* value, socklen_t value_size);
+ErrorOr<void> getsockname(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+ErrorOr<void> getpeername(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+CORE_API ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol);
+CORE_API ErrorOr<void> set_socket_blocking(SocketHandle::NativeType socket, bool enabled);
 ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servname, struct addrinfo const& hints);
 
 // Process and miscellaneous helpers; operation-named, native on all platforms.
@@ -216,6 +223,6 @@ CORE_API ErrorOr<ByteString> current_executable_path();
 CORE_API int getpid();
 CORE_API ErrorOr<void> sleep_ms(u32 milliseconds);
 
-CORE_API ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_t source_offset, size_t source_length);
+CORE_API ErrorOr<size_t> transfer_file_through_socket(int source_fd, SocketHandle::NativeType target_socket, size_t source_offset, size_t source_length);
 
 }

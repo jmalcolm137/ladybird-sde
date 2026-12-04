@@ -154,7 +154,6 @@ enum class RequestDuplex : u8;
 enum class RequestMode : u8;
 enum class RequestPriority : u8;
 enum class RequestRedirect : u8;
-enum class ResizeObserverBoxOptions : u8;
 enum class ResponseType : u8;
 enum class ServiceWorkerState : u8;
 enum class ServiceWorkerUpdateViaCache : u8;
@@ -176,22 +175,12 @@ class MediaStreamTrack;
 
 namespace Web::WebRTC {
 
-class KeyFrameRequestEvent;
 class RTCCertificate;
 class RTCDataChannel;
-class RTCDataChannelEvent;
-class RTCDTMFSender;
-class RTCDTMFToneChangeEvent;
-class RTCDtlsTransport;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
 class RTCError;
-class RTCErrorEvent;
-class RTCIceCandidate;
-class RTCIceTransport;
 class RTCPeerConnection;
-class RTCPeerConnectionIceErrorEvent;
-class RTCPeerConnectionIceEvent;
 class RTCRtpReceiver;
 class RTCRtpScriptTransform;
 class RTCRtpScriptTransformer;
@@ -201,12 +190,6 @@ class RTCSctpTransport;
 class RTCSessionDescription;
 class RTCSFrameReceiverTransform;
 class RTCSFrameSenderTransform;
-class RTCStatsReport;
-class RTCTrackEvent;
-class RTCTransformEvent;
-class SFrameDecrypterStream;
-class SFrameEncrypterStream;
-class SFrameTransformErrorEvent;
 
 }
 
@@ -477,12 +460,9 @@ class HTMLCollection;
 class IDLEventListener;
 class LiveNodeList;
 class MutationObserver;
-class MutationRecord;
 class NamedNodeMap;
 class Node;
-class NodeFilter;
 class NodeIdentity;
-class NodeIterator;
 class NodeList;
 class ParentNode;
 class Position;
@@ -498,7 +478,6 @@ class StaticRange;
 class SubtreeInsertionScope;
 class SyntheticPseudoElement;
 class Text;
-class TreeWalker;
 class XMLDocument;
 
 enum class QuirksMode;
@@ -535,12 +514,6 @@ class MediaKeySystemAccess;
 
 }
 
-namespace Web::EntriesAPI {
-
-class FileSystemEntry;
-
-}
-
 namespace Web::EventTiming {
 
 class PerformanceEventTiming;
@@ -549,9 +522,7 @@ class PerformanceEventTiming;
 
 namespace Web::Fetch {
 
-class BodyMixin;
 class Headers;
-class HeadersIterator;
 class Request;
 class Response;
 
@@ -650,7 +621,6 @@ class CanvasHost;
 class CanvasRenderingContext2D;
 class CheckUnloadingCanceledState;
 class ClassicScript;
-class CloseEvent;
 class CustomElementDefinition;
 class CustomElementRegistry;
 class CustomStateSet;
@@ -765,14 +735,9 @@ class MimeTypeArray;
 class ModuleMap;
 class Navigable;
 class NavigableContainer;
-class NavigateEvent;
 class Navigation;
 struct NavigationAPIMethodTracker;
-class NavigationActivation;
-class NavigationDestination;
-class NavigationHistoryEntry;
 class NavigationObserver;
-class NavigationTransition;
 class Navigator;
 class OffscreenCanvas;
 class OffscreenCanvasRenderingContext2D;
@@ -787,7 +752,6 @@ class SanitizerConfiguration;
 class ScriptRegistry;
 class SessionHistoryEntry;
 class SharedResourceRequest;
-class SharedWorker;
 class SharedWorkerGlobalScope;
 class Storage;
 class TextTrack;
@@ -864,7 +828,6 @@ class WebUI;
 namespace Web::IntersectionObserver {
 
 class IntersectionObserver;
-class IntersectionObserverEntry;
 
 }
 
@@ -907,7 +870,6 @@ class MediaCapabilities;
 
 namespace Web::MediaSession {
 
-class ChapterInformation;
 class MediaMetadata;
 class MediaSession;
 
@@ -915,12 +877,8 @@ class MediaSession;
 
 namespace Web::MediaSourceExtensions {
 
-class ManagedMediaSource;
-class ManagedSourceBuffer;
 class MediaSource;
 class MediaSourceHandle;
-class SourceBuffer;
-class SourceBufferList;
 
 }
 
@@ -995,14 +953,6 @@ class IdleDeadline;
 
 }
 
-namespace Web::ResizeObserver {
-
-class ResizeObserver;
-
-using ObservedBox = Bindings::ResizeObserverBoxOptions;
-
-}
-
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
@@ -1017,7 +967,6 @@ class Selection;
 
 namespace Web::ServiceWorker {
 
-class Cache;
 class CacheStorage;
 class ServiceWorker;
 class ServiceWorkerContainer;
@@ -1047,7 +996,6 @@ class WritableStream;
 
 namespace Web::StorageAPI {
 
-class NavigatorStorage;
 class StorageManager;
 
 }
@@ -1096,13 +1044,10 @@ class SVGGeometryElement;
 class SVGGraphicsElement;
 class SVGImageElement;
 class SVGLength;
-class SVGLengthList;
 class SVGLineElement;
 class SVGMaskElement;
 class SVGMetadataElement;
 class SVGMPathElement;
-class SVGNumber;
-class SVGNumberList;
 class SVGPathElement;
 class SVGPatternElement;
 class SVGPolygonElement;
@@ -1115,7 +1060,6 @@ class SVGSVGElement;
 class SVGSwitchElement;
 class SVGSymbolElement;
 class SVGTitleElement;
-class SVGTransformList;
 class SVGUseElement;
 class SVGViewElement;
 
@@ -1123,15 +1067,8 @@ class SVGViewElement;
 
 namespace Web::UIEvents {
 
-class CompositionEvent;
-class InputEvent;
-class KeyboardEvent;
-class MouseEvent;
-class PointerEvent;
-class TextEvent;
+struct MouseEventData;
 class Touch;
-class TouchEvent;
-class TouchList;
 class UIEvent;
 
 }
@@ -1213,13 +1150,6 @@ namespace Web::WebLocks {
 
 class Lock;
 class LockManager;
-class NavigatorLocks;
-
-}
-
-namespace Web::WebSockets {
-
-class WebSocket;
 
 }
 
@@ -1240,14 +1170,5 @@ class TrustedScript;
 class TrustedScriptURL;
 class TrustedTypePolicy;
 class TrustedTypePolicyFactory;
-
-}
-
-namespace Web::XPath {
-
-class XPathEvaluator;
-class XPathExpression;
-class XPathNSResolver;
-class XPathResult;
 
 }

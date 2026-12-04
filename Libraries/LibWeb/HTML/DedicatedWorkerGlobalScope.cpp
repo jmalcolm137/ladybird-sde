@@ -31,6 +31,7 @@ GC_DEFINE_ALLOCATOR(DedicatedWorkerGlobalScope);
 DedicatedWorkerGlobalScope::DedicatedWorkerGlobalScope(GC::Ref<Web::Page> page)
     : WorkerGlobalScope(page)
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE);
 }
 
 DedicatedWorkerGlobalScope::~DedicatedWorkerGlobalScope() = default;
@@ -180,20 +181,6 @@ void DedicatedWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_rendering_update_timer);
 }
 
-// https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-postmessage-options
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, StructuredSerializeOptions const& options)
-{
-    // The postMessage(message, transfer) and postMessage(message, options) methods on DedicatedWorkerGlobalScope objects act as if,
-    // when invoked, it immediately invoked the respective postMessage(message, transfer) and postMessage(message, options)
-    // on the port, with the same arguments, and returned the same return value.
-    return m_internal_port->post_message(realm, message, options.transfer);
-}
-
-WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, Bindings::StructuredSerializeOptions const& options)
-{
-    return post_message(realm, message, StructuredSerializeOptions { .transfer = options.transfer });
-}
-
 // https://html.spec.whatwg.org/multipage/workers.html#dom-dedicatedworkerglobalscope-postmessage
 WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& realm, JS::Value message, GC::RootVector<GC::Ref<JS::Object>> const& transfer)
 {
@@ -201,11 +188,6 @@ WebIDL::ExceptionOr<void> DedicatedWorkerGlobalScope::post_message(JS::Realm& re
     // when invoked, it immediately invoked the respective postMessage(message, transfer) and postMessage(message, options)
     // on the port, with the same arguments, and returned the same return value.
     return m_internal_port->post_message(realm, message, transfer);
-}
-
-WebIDL::CallbackType* DedicatedWorkerGlobalScope::onmessage()
-{
-    return event_handler_attribute(EventNames::message);
 }
 
 void DedicatedWorkerGlobalScope::set_onmessage(WebIDL::CallbackType* callback)
@@ -218,26 +200,6 @@ void DedicatedWorkerGlobalScope::set_onmessage(WebIDL::CallbackType* callback)
     // The first time a MessagePort object's onmessage IDL attribute is set, the port's port message queue must be enabled,
     // as if the start() method had been called.
     m_internal_port->enable();
-}
-
-void DedicatedWorkerGlobalScope::set_onmessageerror(WebIDL::CallbackType* callback)
-{
-    set_event_handler_attribute(EventNames::messageerror, callback);
-}
-
-WebIDL::CallbackType* DedicatedWorkerGlobalScope::onmessageerror()
-{
-    return event_handler_attribute(EventNames::messageerror);
-}
-
-WebIDL::CallbackType* DedicatedWorkerGlobalScope::onrtctransform()
-{
-    return event_handler_attribute(EventNames::rtctransform);
-}
-
-void DedicatedWorkerGlobalScope::set_onrtctransform(WebIDL::CallbackType* callback)
-{
-    set_event_handler_attribute(EventNames::rtctransform, callback);
 }
 
 }

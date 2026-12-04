@@ -8,6 +8,7 @@
 
 #include <AK/AllOf.h>
 #include <AK/AnyOf.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/QuickSort.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
@@ -17,6 +18,7 @@
 #include <LibJS/Runtime/Date.h>
 #include <LibJS/Runtime/Promise.h>
 #include <LibMedia/MediaSupport.h>
+#include <LibMedia/PlaybackDebugInfo.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
 #include <LibMedia/Track.h>
 #include <LibMediaClient/Client.h>
@@ -25,6 +27,7 @@
 #include <LibMediaCodecs/VideoFrame.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Bindings/HTMLMediaElement.h>
+#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -79,8 +82,8 @@ namespace Web::HTML {
 
 // NB: The media elements are not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLMediaElement) == 1112);
-static_assert(sizeof(HTMLAudioElement) == 1112);
+static_assert(sizeof(HTMLMediaElement) == 784);
+static_assert(sizeof(HTMLAudioElement) == 784);
 static_assert(sizeof(HTMLSourceElement) == 320);
 #endif
 
@@ -95,7 +98,6 @@ enum class TextTrackEventTask : u8 {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/text_track_list.rs.
-void* web_rust_text_track_list_add_text_track(JSVM*, void* list, Bindings::TextTrackKind, FlatPtr label, FlatPtr language);
 void web_rust_text_track_list_time_marches_on(JSVM*, void* list, HTMLMediaElement::TimeMarchesOnReason);
 void web_rust_text_track_list_unset_active_flag_of_cues(void* list);
 
@@ -418,7 +420,7 @@ void HTMLMediaElement::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_playback_manager_failure_callback);
     if (m_remote_fetch_data)
         visitor.visit(m_remote_fetch_data->failure_callback);
-    if (m_controls.has_value())
+    if (m_controls)
         m_controls->visit_edges(visitor);
     if (m_screen_wake_lock.has_value())
         m_screen_wake_lock->visit_edges(visitor);
@@ -1093,12 +1095,6 @@ Bindings::CanPlayTypeResult HTMLMediaElement::can_play_type(Utf16View type) cons
     VERIFY_NOT_REACHED();
 }
 
-// https://html.spec.whatwg.org/multipage/media.html#dom-media-load
-WebIDL::ExceptionOr<void> HTMLMediaElement::load()
-{
-    return media_exception_to_exception_or(DOM::RustFFI::rust_html_media_load_element(this, true));
-}
-
 // https://html.spec.whatwg.org/multipage/media.html#dom-media-currenttime
 double HTMLMediaElement::current_time() const
 {
@@ -1153,13 +1149,11 @@ void HTMLMediaElement::set_official_playback_position(double position)
     update_ended_attribute();
 }
 
-JS::Object* HTMLMediaElement::get_start_date(JS::Object& relevant_global_object) const
+double HTMLMediaElement::timeline_offset_in_milliseconds() const
 {
-    // The getStartDate() method must return a new Date object representing the current timeline offset.
-    auto start_date_value = m_timeline_offset.has_value()
+    return m_timeline_offset.has_value()
         ? static_cast<double>(m_timeline_offset->milliseconds_since_epoch())
         : NAN;
-    return JS::Date::create(HTML::relevant_realm(relevant_global_object), start_date_value).ptr();
 }
 
 void HTMLMediaElement::set_duration(double duration, Optional<double> playback_position_before_the_change)
@@ -1234,13 +1228,6 @@ void HTMLMediaElement::update_volume()
 {
     if (m_playback_manager)
         m_playback_manager->set_volume(effective_media_volume());
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#dom-media-addtexttrack
-// https://html.spec.whatwg.org/multipage/media.html#dom-media-addtexttrack
-GC::Ref<TextTrack> HTMLMediaElement::add_text_track(Bindings::TextTrackKind kind, Utf16String const& label, Utf16String const& language)
-{
-    return *static_cast<TextTrack*>(web_rust_text_track_list_add_text_track(JS::HostABI::vm_to_abi(vm()), m_text_tracks.ptr(), kind, label.raw_identity(), language.raw_identity()));
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#media-element-load-algorithm
@@ -1536,11 +1523,6 @@ void HTMLMediaElement::stop_suspending_the_download_after_a_track_change()
     stop_suspending_the_download_after_first_frame();
 }
 
-void HTMLMediaElement::promote_current_resource_selection_to_explicit()
-{
-    set_media_flag(DOM::RustFFI::MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT, true);
-}
-
 // https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
 void HTMLMediaElement::load_remote_resource(ByteRange const& byte_range)
 {
@@ -1780,7 +1762,7 @@ void HTMLMediaElement::load_local_resource(MediaProvider const& media_provider, 
                 //        2. Set [[port to worker]] null.
                 //        3. Set [[port to main]] null.
 
-                media_source->set_assigned_to_media_element({}, *this);
+                media_source->set_assigned_to_media_element(*this);
                 m_attached_media_source = media_source;
                 update_pending_activity();
                 set_up_playback_manager_for_local(failure_callback);
@@ -1808,6 +1790,7 @@ void HTMLMediaElement::load_local_resource(MediaProvider const& media_provider, 
             // NB: The stream's tracks play through the playback manager like any other media, so that it keeps them in
             //     sync and the element's controls apply to them.
             m_playback_manager = document().page().client().create_media_playback_manager();
+            install_playback_debug_info_reporter();
             m_playback_manager->set_is_live();
             set_media_flag(DOM::RustFFI::MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK, false);
             set_media_flag(DOM::RustFFI::MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK, false);
@@ -2446,6 +2429,7 @@ void HTMLMediaElement::on_metadata_parsed(SourceType source_type)
 void HTMLMediaElement::set_up_playback_manager_for_remote()
 {
     m_playback_manager = document().page().client().create_media_playback_manager();
+    install_playback_debug_info_reporter();
 
     m_playback_manager->set_playback_rate(static_cast<float>(m_media_core.playback_rate));
 
@@ -2520,7 +2504,7 @@ void HTMLMediaElement::set_up_playback_manager_for_remote()
     });
 
     m_playback_manager->on_seekable_ranges_change = GC::weak_callback(*this, [](auto& self) {
-        if (self.m_controls.has_value())
+        if (self.m_controls)
             self.m_controls->seekable_ranges_changed();
     });
 }
@@ -2568,6 +2552,7 @@ void HTMLMediaElement::handle_playback_manager_error(Media::DecoderError&& error
 void HTMLMediaElement::set_up_playback_manager_for_local(GC::Ref<GC::Function<void(Utf16String)>> failure_callback)
 {
     m_playback_manager = document().page().client().create_media_playback_manager();
+    install_playback_debug_info_reporter();
 
     m_playback_manager->set_playback_rate(static_cast<float>(m_media_core.playback_rate));
 
@@ -2608,7 +2593,7 @@ void HTMLMediaElement::set_up_playback_manager_for_local(GC::Ref<GC::Function<vo
     });
 
     m_playback_manager->on_seekable_ranges_change = GC::weak_callback(*this, [](auto& self) {
-        if (self.m_controls.has_value())
+        if (self.m_controls)
             self.m_controls->seekable_ranges_changed();
     });
 }
@@ -2670,7 +2655,7 @@ void HTMLMediaElement::detach_attached_media_source()
 {
     if (!m_attached_media_source)
         return;
-    m_attached_media_source->detach_from_media_element({});
+    m_attached_media_source->detach_from_media_element();
     m_attached_media_source = nullptr;
     update_pending_activity();
 }
@@ -2860,18 +2845,6 @@ void HTMLMediaElement::set_seeking(bool seeking)
     DOM::RustFFI::rust_html_media_set_seeking(this, seeking);
 }
 
-// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
-void HTMLMediaElement::set_default_playback_rate(double new_value)
-{
-    DOM::RustFFI::rust_html_media_set_default_playback_rate(this, new_value);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#dom-media-playbackrate
-WebIDL::ExceptionOr<void> HTMLMediaElement::set_playback_rate(double new_value)
-{
-    return media_exception_to_exception_or(DOM::RustFFI::rust_html_media_set_playback_rate(this, new_value));
-}
-
 bool HTMLMediaElement::stalled() const
 {
     // FIXME: Implement stall timeout. https://html.spec.whatwg.org/multipage/media.html#stall-timeout
@@ -2948,16 +2921,6 @@ void HTMLMediaElement::dispatch_time_update_event()
 void HTMLMediaElement::time_marches_on(TimeMarchesOnReason reason)
 {
     web_rust_text_track_list_time_marches_on(JS::HostABI::vm_to_abi(vm()), m_text_tracks.ptr(), reason);
-}
-
-// https://html.spec.whatwg.org/multipage/media.html#list-of-newly-introduced-cues
-void HTMLMediaElement::text_track_cue_or_text_track_removed()
-{
-    // When a text track cue is removed from the list of cues of a text track that is in the list of text tracks for a
-    // media element, and whenever a text track is removed from the list of text tracks of a media element, if the
-    // media element's show poster flag is not set, then the user agent must run the time marches on steps.
-    if (!show_poster())
-        time_marches_on(TimeMarchesOnReason::Other);
 }
 
 double web_html_media_element_current_playback_position(HTMLMediaElement& element)
@@ -3095,30 +3058,196 @@ bool HTMLMediaElement::should_expose_user_interface() const
 
 void HTMLMediaElement::update_controls()
 {
-    // The controls also show the Picture-in-Picture placeholder, so they exist while either is shown.
-    if (!should_expose_user_interface() && !is_picture_in_picture_element()) {
+    // The controls also show the Picture-in-Picture placeholder and the statistics overlay, so they exist while any of
+    // them is shown.
+    if (!should_expose_user_interface() && !is_picture_in_picture_element() && !m_is_showing_statistics) {
         m_controls.clear();
         return;
     }
 
-    if (m_controls.has_value())
+    if (m_controls)
         m_controls->update_visibility();
     else
-        m_controls.emplace(*this, media_element_for_controls());
+        m_controls = make<MediaControls>(*this, media_element_for_controls());
 }
 
 void HTMLMediaElement::media_element_for_controls_changed()
 {
-    if (!m_controls.has_value())
+    if (!m_controls)
         return;
     m_controls.clear();
     update_controls();
 }
 
+void HTMLMediaElement::set_showing_statistics(bool showing)
+{
+    if (m_is_showing_statistics == showing)
+        return;
+    m_is_showing_statistics = showing;
+    update_controls();
+}
+
+// Only the few controls that show statistics listen, so they are kept here rather than on every media element.
+struct PlaybackDebugInfoListener {
+    GC::Weak<HTMLMediaElement> element;
+    WeakPtr<MediaControls> controls;
+};
+
+static Vector<PlaybackDebugInfoListener>& playback_debug_info_listeners()
+{
+    static NeverDestroyed<Vector<PlaybackDebugInfoListener>> listeners;
+    return *listeners;
+}
+
+bool HTMLMediaElement::has_playback_debug_info_listener() const
+{
+    return any_of(playback_debug_info_listeners(), [&](auto const& listener) { return listener.element.ptr().ptr() == this && listener.controls; });
+}
+
+void HTMLMediaElement::add_playback_debug_info_listener(MediaControls& controls)
+{
+    auto& listeners = playback_debug_info_listeners();
+    listeners.remove_all_matching([](auto const& listener) { return !listener.element || !listener.controls; });
+    if (any_of(listeners, [&](auto const& listener) { return listener.controls.ptr() == &controls; }))
+        return;
+    auto was_reporting = has_playback_debug_info_listener();
+    listeners.append({ *this, controls.make_weak_ptr() });
+    if (!was_reporting)
+        install_playback_debug_info_reporter();
+}
+
+void HTMLMediaElement::remove_playback_debug_info_listener(MediaControls& controls)
+{
+    if (!playback_debug_info_listeners().remove_first_matching([&](auto const& listener) { return listener.controls.ptr() == &controls; }))
+        return;
+    if (!has_playback_debug_info_listener())
+        install_playback_debug_info_reporter();
+}
+
+void HTMLMediaElement::install_playback_debug_info_reporter()
+{
+    if (!m_playback_manager)
+        return;
+    if (!has_playback_debug_info_listener()) {
+        m_playback_manager->set_debug_info_reporter(nullptr);
+        return;
+    }
+    m_playback_manager->set_debug_info_reporter([weak_element = GC::Weak { *this }](Media::PlaybackDebugInfo info) {
+        if (!weak_element)
+            return;
+        // A listener may stop listening in response.
+        auto listeners = playback_debug_info_listeners();
+        for (auto const& listener : listeners) {
+            if (listener.element.ptr() == weak_element.ptr() && listener.controls)
+                listener.controls->playback_debug_info_reported(info);
+        }
+    });
+}
+
 void HTMLMediaElement::set_picture_in_picture_window_controls_in_use(bool in_use)
 {
-    if (m_controls.has_value())
+    if (m_controls)
         m_controls->set_picture_in_picture_window_controls_in_use(in_use);
+}
+
+}
+
+// NB: The exports for the Rust bindings of HTMLMediaElement, declared on the Rust side in
+//     Libraries/LibWeb/Bindings/Rust/src/html/html_media_element.rs.
+namespace Web::HTML {
+
+enum class MediaProviderKind : u8 {
+    None,
+    MediaStream,
+    MediaSource,
+    Blob,
+};
+
+extern "C" {
+double web_html_media_element_current_time(HTMLMediaElement*);
+u8 web_html_media_element_can_play_type(HTMLMediaElement*, FlatPtr type);
+double web_html_media_element_timeline_offset(HTMLMediaElement*);
+void web_html_media_element_play(HTMLMediaElement*, WebIDL::Promise*);
+MediaProviderKind web_html_media_element_src_object(HTMLMediaElement*, void** provider);
+JSCompletion web_html_media_element_set_src_object(HTMLMediaElement*, MediaProviderKind, void* provider);
+void* web_html_media_element_text_tracks(HTMLMediaElement*);
+}
+
+double web_html_media_element_current_time(HTMLMediaElement* element)
+{
+    return element->current_time();
+}
+
+u8 web_html_media_element_can_play_type(HTMLMediaElement* element, FlatPtr type)
+{
+    auto string = Utf16String::from_raw(type);
+    switch (element->can_play_type(string)) {
+    case Bindings::CanPlayTypeResult::Empty:
+        return 0;
+    case Bindings::CanPlayTypeResult::Maybe:
+        return 1;
+    case Bindings::CanPlayTypeResult::Probably:
+        return 2;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+double web_html_media_element_timeline_offset(HTMLMediaElement* element)
+{
+    return element->timeline_offset_in_milliseconds();
+}
+
+void web_html_media_element_play(HTMLMediaElement* element, WebIDL::Promise* promise)
+{
+    element->play(*promise);
+}
+
+MediaProviderKind web_html_media_element_src_object(HTMLMediaElement* element, void** provider)
+{
+    *provider = nullptr;
+    return element->src_object().visit(
+        [](Empty) { return MediaProviderKind::None; },
+        [&](GC::Ref<MediaCapture::MediaStream> stream) {
+            *provider = static_cast<Bindings::RustInterfaceCell*>(stream.ptr());
+            return MediaProviderKind::MediaStream;
+        },
+        [&](GC::Ref<MediaSourceExtensions::MediaSource> source) {
+            *provider = static_cast<Bindings::RustInterfaceCell*>(source.ptr());
+            return MediaProviderKind::MediaSource;
+        },
+        [&](GC::Ref<FileAPI::Blob> blob) {
+            *provider = static_cast<Bindings::RustInterfaceCell*>(blob.ptr());
+            return MediaProviderKind::Blob;
+        });
+}
+
+JSCompletion web_html_media_element_set_src_object(HTMLMediaElement* element, MediaProviderKind kind, void* provider)
+{
+    auto* cell = static_cast<Bindings::RustInterfaceCell*>(provider);
+    MediaProvider media_provider;
+    switch (kind) {
+    case MediaProviderKind::None:
+        break;
+    case MediaProviderKind::MediaStream:
+        media_provider = GC::Ref { static_cast<MediaCapture::MediaStream&>(*cell) };
+        break;
+    case MediaProviderKind::MediaSource:
+        media_provider = GC::Ref { static_cast<MediaSourceExtensions::MediaSource&>(*cell) };
+        break;
+    case MediaProviderKind::Blob:
+        media_provider = GC::Ref { static_cast<FileAPI::Blob&>(*cell) };
+        break;
+    }
+    auto& vm = JS::VM::the();
+    auto result = element->set_src_object(move(media_provider));
+    if (result.is_exception())
+        return Bindings::completion_to_abi(*vm.current_realm(), result.release_error());
+    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+}
+
+void* web_html_media_element_text_tracks(HTMLMediaElement* element)
+{
+    return static_cast<Bindings::RustInterfaceCell*>(element->text_tracks().ptr());
 }
 
 }

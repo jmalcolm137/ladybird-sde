@@ -281,8 +281,12 @@ if (NOT APPLE AND USE_VULKAN_DMABUF_IMAGES)
 endif()
 
 if (HAS_DIRECTX)
-    target_sources(ladybird_impl PRIVATE WebContentViewWindows.cpp)
-    target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate d3d11)
+    target_sources(ladybird_impl PRIVATE FloatingSurfaceLayerWindows.cpp WebContentViewWindows.cpp)
+    target_link_libraries(ladybird_impl PRIVATE d3d11 dcomp dxgi)
+endif()
+
+if (WIN32)
+    target_link_libraries(ladybird_impl PRIVATE dwmapi)
 endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)
@@ -300,7 +304,7 @@ endif()
 create_ladybird_bundle(ladybird)
 
 if (WIN32)
-    ladybird_windows_bin(ladybird CONSOLE)
+    ladybird_windows_bin(ladybird MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/ladybird.manifest")
     qt_generate_deploy_script(
         TARGET ladybird
         OUTPUT_SCRIPT ladybird_deploy_script

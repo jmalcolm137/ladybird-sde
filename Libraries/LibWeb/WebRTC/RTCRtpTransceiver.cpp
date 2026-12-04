@@ -18,6 +18,8 @@ namespace Web::WebRTC {
 
 GC_DEFINE_ALLOCATOR(RTCRtpTransceiver);
 
+// Called by Bindings/Rust/src/web_rtc/rtc_track_event.rs.
+
 GC::Ref<RTCRtpTransceiver> RTCRtpTransceiver::create(RTCPeerConnection& connection, GC::Ref<RTCRtpSender> sender, GC::Ref<RTCRtpReceiver> receiver, Bindings::RTCRtpTransceiverDirection direction, Bindings::MediaStreamTrackKind kind)
 {
     return GC::Heap::the().allocate<RTCRtpTransceiver>(connection, sender, receiver, direction, kind);

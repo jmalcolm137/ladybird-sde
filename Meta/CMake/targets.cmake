@@ -31,7 +31,7 @@ endfunction()
 
 # What the objects of every library are compiled and linked with, whether the library is a target of its own or an
 # object library another one takes in: the clang plugin, AK, the warnings of the platform, and on Windows the
-# pthread and mman shims.
+# pthread shim.
 function(ladybird_library_setup name)
     target_link_libraries(${name} PUBLIC GenericClangPlugin)
     if ((APPLE AND NOT IOS) OR (LINUX AND NOT ANDROID))
@@ -45,9 +45,6 @@ function(ladybird_library_setup name)
     if (WIN32)
         target_include_directories(${name} PRIVATE ${PTHREAD_INCLUDE_DIR})
         target_link_libraries(${name} PRIVATE ${PTHREAD_LIBRARY})
-
-        target_include_directories(${name} PRIVATE ${MMAN_INCLUDE_DIR})
-        target_link_libraries(${name} PRIVATE ${MMAN_LIBRARY})
     endif()
 endfunction()
 
@@ -109,8 +106,15 @@ function(ladybird_subsystem_windows target_name)
 endfunction()
 
 function(ladybird_windows_bin target_name)
-    cmake_parse_arguments(LAGOM_WINDOWS_BIN "CONSOLE" "" "" ${ARGN})
+    cmake_parse_arguments(LAGOM_WINDOWS_BIN "CONSOLE" "MANIFEST" "" ${ARGN})
     ladybird_copy_runtime_dlls(${target_name})
+    if (WIN32)
+        set(manifest "${LADYBIRD_SOURCE_DIR}/Meta/CMake/utf8-code-page.manifest")
+        if (LAGOM_WINDOWS_BIN_MANIFEST)
+            set(manifest "${LAGOM_WINDOWS_BIN_MANIFEST}")
+        endif()
+        target_sources(${target_name} PRIVATE "${manifest}")
+    endif()
     if (NOT LAGOM_WINDOWS_BIN_CONSOLE)
         ladybird_subsystem_windows(${target_name})
     else()
@@ -205,9 +209,6 @@ function(ladybird_test test_src sub_dir)
     if (WIN32)
         target_include_directories(${LADYBIRD_TEST_NAME} PRIVATE ${PTHREAD_INCLUDE_DIR})
         target_link_libraries(${LADYBIRD_TEST_NAME} PRIVATE ${PTHREAD_LIBRARY})
-
-        target_include_directories(${LADYBIRD_TEST_NAME} PRIVATE ${MMAN_INCLUDE_DIR})
-        target_link_libraries(${LADYBIRD_TEST_NAME} PRIVATE ${MMAN_LIBRARY})
     endif()
 
     if (NOT LADYBIRD_TEST_NO_TEST)
@@ -255,6 +256,7 @@ function(ladybird_utility name)
 
     add_executable("${name}" ${LADYBIRD_UTILITY_SOURCES})
     target_link_libraries("${name}" PRIVATE AK LibCore ${LADYBIRD_UTILITY_LIBS})
+    ladybird_windows_bin(${name} CONSOLE)
     ladybird_generate_dsym(${name})
 endfunction()
 

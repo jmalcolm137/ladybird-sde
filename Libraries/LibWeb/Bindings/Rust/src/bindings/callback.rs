@@ -31,11 +31,32 @@ unsafe extern "C" {
         arguments: ak::Span<'_, Value>,
     ) -> RawNativeFunctionResult;
 
-    /// WebIDL::invoke_callback() of the WebIDL::CallbackType with the arguments and the "report" exception behavior.
-    fn web_bindings_invoke_callback_function_and_report(callback: *mut c_void, arguments: ak::Span<'_, Value>);
+    /// WebIDL::invoke_callback() of the WebIDL::CallbackType with the this value, if `has_this_value`, the arguments
+    /// and the "report" exception behavior.
+    fn web_bindings_invoke_callback_function_and_report(
+        callback: *mut c_void,
+        has_this_value: bool,
+        this_value: u64,
+        arguments: ak::Span<'_, Value>,
+    );
+
+    /// The realm of the callback context of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-callback-context
+    fn web_bindings_callback_context_realm(callback: *mut c_void) -> *mut c_void;
 
     /// The callback function object of the WebIDL::CallbackType.
     fn web_bindings_callback_function_callback(callback: *mut c_void) -> *mut c_void;
+
+    /// WebIDL::call_user_object_operation() of the WebIDL::CallbackType, a callback interface value, with the operation
+    /// named by the `operation_name_length` ASCII bytes at `operation_name`, no this value and the arguments.
+    fn web_bindings_call_user_object_operation(
+        callback: *mut c_void,
+        operation_name: *const u8,
+        operation_name_length: usize,
+        arguments: ak::Span<'_, Value>,
+    ) -> RawNativeFunctionResult;
+
+    /// The associated realm of the WebIDL::CallbackType, https://webidl.spec.whatwg.org/#dfn-associated-realm
+    fn web_bindings_callback_associated_realm(callback: *mut c_void) -> *mut c_void;
 
     /// WebIDL::invoke_promise_callback() of the WebIDL::CallbackType, whose return type is a promise type, with the this
     /// value, if `has_this_value`, and the arguments.
@@ -107,6 +128,14 @@ impl CallbackFunction {
         self.0.0.as_ptr()
     }
 
+    /// # Safety
+    ///
+    /// `callback` must be a live WebIDL::CallbackType of a callback function.
+    pub(crate) unsafe fn from_raw(callback: *mut c_void) -> Self {
+        // SAFETY: Guaranteed by the caller.
+        Self(unsafe { CallbackType::from_raw(callback) })
+    }
+
     /// The callback function value of a JS value, https://webidl.spec.whatwg.org/#js-callback-function
     pub(crate) fn from_js(vm: &Vm, value: Value) -> ThrowCompletionOr<Self> {
         CallbackType::from_js(vm, value, false).map(Self)
@@ -129,7 +158,38 @@ impl CallbackFunction {
     /// Invokes the callback function with the arguments and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function
     pub(crate) fn invoke_and_report(&self, arguments: &[Value]) {
         // SAFETY: The slot keeps the callback alive, and the values are live for the call.
-        unsafe { web_bindings_invoke_callback_function_and_report(self.0.0.as_ptr(), ak::Span::new(arguments)) };
+        unsafe {
+            web_bindings_invoke_callback_function_and_report(
+                self.0.0.as_ptr(),
+                false,
+                Value::UNDEFINED.to_raw(),
+                ak::Span::new(arguments),
+            );
+        }
+    }
+
+    /// Invokes the callback function with the this value, the arguments and "report", https://webidl.spec.whatwg.org/#invoke-a-callback-function
+    pub(crate) fn invoke_with_this_and_report(&self, this_value: Value, arguments: &[Value]) {
+        // SAFETY: The slot keeps the callback alive, and the values are live for the call.
+        unsafe {
+            web_bindings_invoke_callback_function_and_report(
+                self.0.0.as_ptr(),
+                true,
+                this_value.to_raw(),
+                ak::Span::new(arguments),
+            );
+        }
+    }
+
+    /// The realm of the callback context, https://webidl.spec.whatwg.org/#dfn-callback-context
+    pub(crate) fn callback_context_realm(&self) -> Gc<Realm> {
+        // SAFETY: The slot keeps the callback alive, and LibWeb returns the live realm of its callback context.
+        unsafe {
+            Gc::from_non_null(
+                NonNull::new(web_bindings_callback_context_realm(self.0.0.as_ptr()).cast())
+                    .expect("a callback context has a realm"),
+            )
+        }
     }
 
     pub(crate) fn callback_realm(&self) -> Gc<Realm> {
@@ -164,6 +224,47 @@ impl CallbackInterface {
     /// The WebIDL::CallbackType, which this keeps alive.
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.0.as_ptr()
+    }
+
+    /// Calls the user object's operation `operation_name`, an ASCII string, with the arguments,
+    /// https://webidl.spec.whatwg.org/#call-a-user-objects-operation
+    pub(crate) fn call_user_object_operation(
+        &self,
+        operation_name: &str,
+        arguments: &[Value],
+    ) -> ThrowCompletionOr<Value> {
+        // SAFETY: The slot keeps the callback alive, and the name and the values are live for the call.
+        unsafe {
+            web_bindings_call_user_object_operation(
+                self.0.0.as_ptr(),
+                operation_name.as_ptr(),
+                operation_name.len(),
+                ak::Span::new(arguments),
+            )
+        }
+        .into_completion()
+    }
+
+    /// The object of the callback interface value.
+    pub(crate) fn callback_object(&self) -> Gc<Object> {
+        // SAFETY: The slot keeps the callback alive, and LibWeb returns its live object.
+        unsafe {
+            Gc::from_non_null(
+                NonNull::new(web_bindings_callback_function_callback(self.0.0.as_ptr()).cast())
+                    .expect("a callback has an object"),
+            )
+        }
+    }
+
+    /// https://webidl.spec.whatwg.org/#dfn-associated-realm
+    pub(crate) fn associated_realm(&self) -> Gc<Realm> {
+        // SAFETY: The slot keeps the callback alive, and LibWeb returns its live associated realm.
+        unsafe {
+            Gc::from_non_null(
+                NonNull::new(web_bindings_callback_associated_realm(self.0.0.as_ptr()).cast())
+                    .expect("a callback has an associated realm"),
+            )
+        }
     }
 }
 

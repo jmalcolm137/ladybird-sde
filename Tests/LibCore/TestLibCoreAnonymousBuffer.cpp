@@ -100,6 +100,18 @@ TEST_CASE(reconstruct_from_anon_fd_shares_memory)
     EXPECT_EQ(mirrored, payload);
 }
 
+TEST_CASE(reconstruct_from_handle_shares_memory)
+{
+    auto original = MUST(Core::AnonymousBuffer::create_with_size(128));
+    auto mirror = MUST(Core::AnonymousBuffer::create_from_handle(MUST(original.handle().duplicate()), original.size()));
+    EXPECT(mirror.is_valid());
+    EXPECT_EQ(mirror.size(), original.size());
+
+    auto const payload = "written after the copy was made"sv;
+    memcpy(original.data<void>(), payload.characters_without_null_termination(), payload.length());
+    EXPECT_EQ((StringView { mirror.data<char const>(), payload.length() }), payload);
+}
+
 TEST_CASE(map_from_anon_fd_as_read_only)
 {
     auto original = MUST(Core::AnonymousBuffer::create_with_size(128));
@@ -186,7 +198,8 @@ TEST_CASE(snapshot_rejects_a_buffer_larger_than_its_backing_store)
 #ifndef AK_OS_WINDOWS
 TEST_CASE(failed_creation_from_an_fd_closes_the_fd)
 {
-    auto pipe_fds = MUST(Core::System::pipe2(0));
+    auto pipe_fds_ends = MUST(Core::System::pipe2(0));
+    Array<int, 2> pipe_fds { pipe_fds_ends[0].release(), pipe_fds_ends[1].release() };
     MUST(Core::System::close(pipe_fds[1]));
 
     // Pipes cannot be mapped, so creation fails and must close the fd it took ownership of.

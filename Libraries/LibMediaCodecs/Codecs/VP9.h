@@ -18,6 +18,18 @@ namespace Media::Codecs {
 
 class VP9 {
 public:
+    // The chroma subsampling field of a codecs parameter or a configuration record, which also says where 4:2:0 chroma
+    // is sited.
+    enum class ChromaSubsampling : u8 {
+        Vertical420 = 0,
+        Colocated420 = 1,
+        Subsampled422 = 2,
+        NotSubsampled444 = 3,
+    };
+    static MEDIACODECS_API Subsampling subsampling_of(ChromaSubsampling);
+    // 4:4:0 has no value in the field.
+    static MEDIACODECS_API Optional<ChromaSubsampling> chroma_subsampling_of(Subsampling);
+
     struct ColorParameters {
         Subsampling subsampling { Subsampling::yuv420() };
         CodingIndependentCodePoints cicp {
@@ -32,7 +44,8 @@ public:
 
     struct Parameters {
         u8 profile { 0 };
-        u8 level { 0 };
+        // The bitstream has no level, so only a configuration record or a codecs parameter gives one.
+        Optional<u8> level;
         u8 bit_depth { 0 };
         ColorParameters color_parameters;
 
@@ -46,6 +59,8 @@ public:
         u8 bit_depth { 8 };
         Gfx::IntSize size;
         ColorParameters color_parameters;
+
+        Parameters parameters() const { return { .profile = profile, .level = {}, .bit_depth = bit_depth, .color_parameters = color_parameters }; }
 
         bool operator==(FrameHeader const&) const = default;
     };

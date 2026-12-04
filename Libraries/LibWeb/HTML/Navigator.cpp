@@ -7,12 +7,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/System.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
 #include <LibJS/HostClassBuilder.h>
+#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Clipboard/Clipboard.h>
 #include <LibWeb/CredentialManagement/CredentialsContainer.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Geolocation/Geolocation.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -26,13 +30,50 @@
 #include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Loader/UserAgent.h>
 
 namespace Web::HTML {
 
 extern "C" {
 
+// The objects of a Navigator that web_html_navigator_object() reads.
+enum class NavigatorObject : u8 {
+    Clipboard,
+    Geolocation,
+    UserActivation,
+    ServiceWorker,
+    MediaCapabilities,
+    MediaSession,
+    MediaDevices,
+    Credentials,
+    Permissions,
+    Plugins,
+    MimeTypes,
+    BatteryPromise,
+};
+
+// The booleans of a Navigator that web_html_navigator_boolean() reads.
+enum class NavigatorBoolean : u8 {
+    PdfViewerEnabled,
+    Webdriver,
+};
+
 // Called by Bindings/Rust/src/html/navigator.rs.
 Window* web_html_navigator_window(JSObject* navigator_wrapper);
+Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window);
+void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject);
+bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean);
+JSCompletion web_html_navigator_send_beacon(JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
+
+// Called by Bindings/Rust/src/html/navigator_mixins.rs.
+void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
+void web_html_default_platform(void* context, void (*on_value)(void*, ReadonlyBytes));
+void web_html_preferred_languages(void* context, void (*on_language)(void*, ReadonlyBytes));
+bool web_html_global_privacy_control_enabled();
+u32 web_html_hardware_concurrency();
+u64 web_html_physical_memory_bytes();
+StorageAPI::StorageManager* web_html_environment_settings_object_storage_manager(EnvironmentSettingsObject*);
+WebLocks::LockManager* web_html_environment_settings_object_lock_manager(EnvironmentSettingsObject*);
 }
 
 GC_DEFINE_ALLOCATOR(Navigator);
@@ -49,11 +90,6 @@ Navigator::Navigator(Window& window)
 }
 
 Navigator::~Navigator() = default;
-
-EnvironmentSettingsObject& Navigator::navigator_storage_settings_object() const
-{
-    return relevant_settings_object(*m_window);
-}
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-pdfviewerenabled
 bool Navigator::pdf_viewer_enabled() const
@@ -233,9 +269,118 @@ GC::Ref<PermissionsAPI::Permissions> Navigator::permissions()
     return *m_permissions;
 }
 
+static Navigator& navigator_of(JSObject* navigator_wrapper)
+{
+    return *Bindings::impl_from<Navigator>(JS::HostABI::object_from_abi(navigator_wrapper));
+}
+
 Window* web_html_navigator_window(JSObject* navigator_wrapper)
 {
-    return &Bindings::impl_from<Navigator>(JS::HostABI::object_from_abi(navigator_wrapper))->window();
+    return &navigator_of(navigator_wrapper).window();
+}
+
+Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window)
+{
+    *current_window = &HTML::current_window();
+    return &navigator_of(navigator_wrapper).window();
+}
+
+void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject which)
+{
+    auto& navigator = navigator_of(navigator_wrapper);
+    switch (which) {
+    case NavigatorObject::Clipboard:
+        return navigator.clipboard().ptr();
+    case NavigatorObject::Geolocation:
+        return navigator.geolocation().ptr();
+    case NavigatorObject::UserActivation:
+        return navigator.user_activation().ptr();
+    case NavigatorObject::ServiceWorker:
+        return navigator.service_worker().ptr();
+    case NavigatorObject::MediaCapabilities:
+        return navigator.media_capabilities().ptr();
+    case NavigatorObject::MediaSession:
+        return navigator.media_session().ptr();
+    case NavigatorObject::MediaDevices:
+        return navigator.media_devices().ptr();
+    case NavigatorObject::Credentials:
+        return navigator.credentials().ptr();
+    case NavigatorObject::Permissions:
+        return navigator.permissions().ptr();
+    case NavigatorObject::Plugins:
+        return navigator.plugins().ptr();
+    case NavigatorObject::MimeTypes:
+        return navigator.mime_types().ptr();
+    case NavigatorObject::BatteryPromise:
+        return navigator.get_battery().ptr();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean which)
+{
+    auto& navigator = navigator_of(navigator_wrapper);
+    switch (which) {
+    case NavigatorBoolean::PdfViewerEnabled:
+        return navigator.pdf_viewer_enabled();
+    case NavigatorBoolean::Webdriver:
+        return navigator.webdriver();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+JSCompletion web_html_navigator_send_beacon(JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result)
+{
+    *result = false;
+    auto& vm = JS::VM::the();
+    auto sent = navigator_of(navigator_wrapper).send_beacon(Utf16String::from_raw(url), data);
+    if (sent.is_exception())
+        return Bindings::completion_to_abi(*vm.current_realm(), sent.release_error());
+    *result = sent.release_value();
+    return Bindings::completion_to_abi(*vm.current_realm(), JS::js_undefined());
+}
+
+void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))
+{
+    auto user_agent = Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, *settings);
+    on_value(context, user_agent.bytes());
+}
+
+void web_html_default_platform(void* context, void (*on_value)(void*, ReadonlyBytes))
+{
+    on_value(context, default_platform.bytes());
+}
+
+void web_html_preferred_languages(void* context, void (*on_language)(void*, ReadonlyBytes))
+{
+    auto loader_config = current_loader_config();
+    for (auto const& preferred_language : loader_config->config.preferred_languages)
+        on_language(context, preferred_language.bytes());
+}
+
+bool web_html_global_privacy_control_enabled()
+{
+    return current_loader_config()->config.enable_global_privacy_control;
+}
+
+u32 web_html_hardware_concurrency()
+{
+    return Core::System::hardware_concurrency();
+}
+
+u64 web_html_physical_memory_bytes()
+{
+    return Core::System::physical_memory_bytes();
+}
+
+StorageAPI::StorageManager* web_html_environment_settings_object_storage_manager(EnvironmentSettingsObject* settings)
+{
+    return settings->storage_manager().ptr();
+}
+
+WebLocks::LockManager* web_html_environment_settings_object_lock_manager(EnvironmentSettingsObject* settings)
+{
+    return settings->lock_manager().ptr();
 }
 
 }

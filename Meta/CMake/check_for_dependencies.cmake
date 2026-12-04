@@ -139,7 +139,6 @@ endif()
 
 if (WIN32)
     find_package(pthread REQUIRED)
-    find_package(mman REQUIRED)
 endif()
 
 find_package(Git REQUIRED)
@@ -202,8 +201,8 @@ if (ENABLE_GUI_TARGETS AND LADYBIRD_BUILD_QT_UI AND NOT ANDROID)
         list(APPEND LADYBIRD_QT_COMPONENTS Positioning)
     endif()
 
-    if (APPLE OR HAS_DIRECTX)
-        # The native presentation paths use platform GPU buffer handles directly instead of copying frames through CPU
+    if (APPLE)
+        # The native presentation path uses platform GPU buffer handles directly instead of copying frames through CPU
         # memory.
         list(APPEND LADYBIRD_QT_COMPONENTS GuiPrivate)
         set(QT_NO_PRIVATE_MODULE_WARNING ON)

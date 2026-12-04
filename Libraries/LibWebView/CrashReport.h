@@ -19,6 +19,7 @@
 namespace Core::CrashReportData {
 
 struct ReportFrame;
+struct ReportHeader;
 
 }
 
@@ -34,6 +35,7 @@ public:
     static bool is_supported();
 
     int fd() const { return m_file->fd(); }
+    Core::Handle const& handle() const { return m_file->handle(); }
     ByteString const& saved_name() const { return m_saved_name; }
 
     // What a report says of the build and system that crashed. A browser records it with its record, since a later
@@ -43,8 +45,9 @@ public:
     static void set_sandbox_is_disabled(DisableSandbox);
     ErrorOr<void> record_build_description(StringView description);
 
-    ErrorOr<void> save(int wait_status, ByteString const& directory = CrashReportStore::the().directory(),
+    ErrorOr<void> save(int exit_status, ByteString const& directory = CrashReportStore::the().directory(),
         Optional<UnixDateTime> crashed_at = {});
+    static Optional<int> exit_status_of_recorded_crash(Core::CrashReportData::ReportHeader const&);
 
     // The platform features a helper was launched with, which stay as they were for its lifetime. A report without them
     // says that the process has none.

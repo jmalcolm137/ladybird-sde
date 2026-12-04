@@ -32,13 +32,21 @@ use crate::bindings::services::{
 };
 use crate::bindings::{CallContext, WebIdlResult};
 
-/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
+/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed. It is one word, which
+/// the C++ steps of a [RustBindings] member read as the AK::Utf16String in a sequence of them.
+#[repr(transparent)]
 #[derive(Clone, Eq, PartialEq, Trace)]
 pub(crate) struct UsvString(Utf16String);
 
 impl UsvString {
     pub(crate) fn from_ascii(string: &[u8]) -> Self {
         Self(Utf16String::from_ascii(string))
+    }
+
+    /// The string, which is ASCII, such as the serialization of a URL.
+    pub(crate) fn from_ascii_string(string: Utf16String) -> Self {
+        debug_assert!(matches!(string.as_units(), Utf16StringUnits::Ascii(_)));
+        Self(string)
     }
 
     pub(crate) fn units(&self) -> Utf16StringUnits<'_> {
@@ -306,6 +314,13 @@ pub(crate) fn to_long(vm: &Vm, value: Value) -> ThrowCompletionOr<i32> {
     value.to_i32(vm)
 }
 
+/// A JS value converted to an octet, https://webidl.spec.whatwg.org/#js-octet
+pub(crate) fn to_octet(vm: &Vm, value: Value) -> ThrowCompletionOr<u8> {
+    // 1. Let x be ? ConvertToInt(V, 8, "unsigned").
+    // 2. Return the IDL octet value that represents the same numeric value as x.
+    value.to_u8(vm)
+}
+
 /// https://webidl.spec.whatwg.org/#js-short
 pub(crate) fn to_short(vm: &Vm, value: Value) -> ThrowCompletionOr<i16> {
     // 1. Let x be ? ConvertToInt(V, 16, "signed").
@@ -449,6 +464,16 @@ fn to_integer_clamping(vm: &Vm, value: Value, lower_bound: f64, upper_bound: f64
 )]
 pub(crate) fn to_long_long_clamping(vm: &Vm, value: Value) -> ThrowCompletionOr<i64> {
     Ok(to_integer_clamping(vm, value, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)? as i64)
+}
+
+/// A JS value converted to an unsigned short with [Clamp], https://webidl.spec.whatwg.org/#js-unsigned-short
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is an integer within the bounds of the type"
+)]
+pub(crate) fn to_unsigned_short_clamping(vm: &Vm, value: Value) -> ThrowCompletionOr<u16> {
+    Ok(to_integer_clamping(vm, value, 0.0, f64::from(u16::MAX))? as u16)
 }
 
 /// A JS value converted to an unsigned long with [Clamp], https://webidl.spec.whatwg.org/#js-unsigned-long
@@ -1246,6 +1271,13 @@ impl ToJs for Gc<Object> {
 impl ToJs for WebIdlPromise {
     fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
         Ok(Value::from_object(self.promise()))
+    }
+}
+
+/// https://webidl.spec.whatwg.org/#js-octet
+impl ToJs for u8 {
+    fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
+        Ok(Value::from_i32(i32::from(self)))
     }
 }
 

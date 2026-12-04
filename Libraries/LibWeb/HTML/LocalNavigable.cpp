@@ -39,6 +39,7 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/Range.h>
+#include <LibWeb/DOM/StaticRange.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/ClipboardSerializer.h>
 #include <LibWeb/Editing/EditingHistory.h>
@@ -68,7 +69,6 @@
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/NavigationHistoryEntry.h>
 #include <LibWeb/HTML/NavigationObserver.h>
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/NavigationParamsDescriptor.h>
@@ -203,70 +203,6 @@ static void stop_response_body_delivery(LocalNavigable::NavigationParamsVariant 
 {
     if (auto const* nav_params = navigation_params.get_pointer<GC::Ref<NavigationParams>>())
         stop_response_body_delivery(**nav_params);
-}
-
-static bool handle_navigation_response_as_download(GC::Ref<NavigationParams> navigation_params, bool source_allows_downloading, Optional<URL::Origin> interface_origin)
-{
-    auto response = navigation_params->response;
-    if (!response || !response->body())
-        return true;
-
-    JsonValue network_response = navigation_params->webdriver_bidi_network_response;
-    if (auto& state = navigation_params->webdriver_bidi_network_response_state; state) {
-        if (state->owner != NavigationResponseNetworkEventState::Owner::Renderer)
-            network_response = JsonValue {};
-        else
-            state->owner = NavigationResponseNetworkEventState::Owner::Download;
-    }
-    auto report_download_rejected = [&] {
-        if (network_response.is_object() && navigation_params->navigable)
-            WebDriver::BiDi::network_navigation_response_finished(
-                *navigation_params->navigable, network_response.as_object(),
-                *response->record(), nullptr, "Navigation download was rejected"sv);
-    };
-
-    // FIXME: Implement the WebDriver BiDi download will begin/end hooks.
-    //        uaAllowsDownloading is currently always true.
-    auto target_allows_downloading = !has_flag(navigation_params->final_sandboxing_flag_set, SandboxingFlagSet::SandboxedDownloads);
-    if (!source_allows_downloading || !target_allows_downloading) {
-        report_download_rejected();
-        stop_response_body_delivery(*navigation_params);
-        return true;
-    }
-
-    VERIFY(navigation_params->navigable);
-    auto active_window = navigation_params->navigable->active_window();
-    if (!active_window) {
-        report_download_rejected();
-        stop_response_body_delivery(*navigation_params);
-        return true;
-    }
-
-    auto download_url = response->url().value_or(navigation_params->request ? navigation_params->request->current_url() : URL::about_blank());
-    if (auto const& network_transport = response->network_transport(); network_transport.has_value()) {
-        auto const& lease = network_transport->handle->transfer_lease();
-        // A request that another client adopted has no lease to hand over.
-        if (!lease.has_value()) {
-            report_download_rejected();
-            stop_response_body_delivery(*navigation_params);
-            return true;
-        }
-        auto suggested_filename = suggested_download_filename(download_url, *response->header_list(), {}, interface_origin);
-
-        // A download the UI process starts reads the bytes released here before the rest of the request.
-        ByteBuffer initial_data;
-        for (auto const& received : response->release_body_for_transfer())
-            initial_data.append(received.bytes());
-
-        auto download_id = navigation_params->navigable->page().client().page_did_start_download(navigation_params->navigable->id(), navigation_params->id, download_url, suggested_filename, response_content_length(*response->header_list()), lease->source_client_id, lease->source_request_id, move(initial_data),
-            move(network_response));
-        if (!download_id.has_value())
-            stop_response_body_delivery(*navigation_params);
-        return true;
-    }
-
-    navigation_params->navigable->handle_as_a_download(*response, download_url, nullptr, {}, interface_origin);
-    return true;
 }
 
 void PopulateSessionHistoryEntryDocumentOutput::apply_to(NonnullRefPtr<SessionHistoryEntry> entry)
@@ -692,8 +628,9 @@ static Vector<NonnullRefPtr<SessionHistoryEntry>> retained_session_history_entri
     append(navigable.active_session_history_entry());
 
     if (auto window = navigable.active_window()) {
-        for (auto const& navigation_entry : window->navigation()->entries())
-            append(navigation_entry->session_history_entry());
+        window->navigation()->for_each_entry([&](auto& entry) {
+            append(entry);
+        });
     }
 
     return entries;
@@ -886,10 +823,10 @@ void LocalNavigable::update_nonchanging_navigable_history_step_state(HistoryObje
         }
 
         // 2. Set document's history object's index to scriptHistoryIndex.
-        document->history()->m_index = script_history_index;
+        document->history()->set_index(script_history_index);
 
         // 3. Set document's history object's length to scriptHistoryLength.
-        document->history()->m_length = script_history_length;
+        document->history()->set_length(script_history_length);
 
         // 4. Increment completedNonchangingJobs.
         on_complete->function()();
@@ -912,10 +849,8 @@ void LocalNavigable::queue_navigation_api_state_clear_task()
         auto navigation = navigable->active_window()->navigation();
 
         // 2. Set navigation's ongoing navigate event to null.
-        navigation->set_ongoing_navigate_event(nullptr);
-
         // 3. Set navigation's ongoing API method tracker to null.
-        navigation->set_ongoing_api_method_tracker(nullptr);
+        navigation->clear_ongoing_navigate_event_and_api_method_tracker();
     }));
 }
 
@@ -1195,6 +1130,7 @@ ReplicatedNavigableState LocalNavigable::replicated_state() const
         .active_document_url = m_active_document->url(),
         .active_document_origin = m_active_document->origin(),
         .active_document_sandboxing_flag_set = m_active_document->active_sandboxing_flag_set(),
+        .active_document_iframe_referrer_policy = m_active_document->internal_ancestor_origin_objects_list_iframe_referrer_policy(),
         .active_document_is_fully_active = m_active_document->is_fully_active(),
         .active_window_has_sticky_activation = active_window_has_sticky_activation(),
         .top_level_creation_url = settings.top_level_creation_url.value(),
@@ -1828,6 +1764,11 @@ CrossProcessId DocumentToCreate::id() const
     return *m_navigation_params->document_id;
 }
 
+ReferrerPolicy::ReferrerPolicy DocumentToCreate::iframe_element_referrer_policy() const
+{
+    return m_navigation_params->iframe_element_referrer_policy;
+}
+
 // AD-HOC: The UI process learns the id before the document is created. A window reused from the initial about:blank
 //         keeps its environment settings object.
 EnvironmentId const& DocumentToCreate::environment_id() const
@@ -2004,38 +1945,27 @@ static GC::Ref<DocumentToCreate> navigation_error_document(LocalNavigable& navig
     }));
 }
 
-static void load_document_or_handle_download(GC::Ref<NavigationParams> navigation_params, ReadonlyBytes sniff_bytes, URL::URL const& url, bool source_allows_downloading, Optional<URL::Origin> source_interface_origin, PopulateSessionHistoryEntryDocumentOutput& output)
+// AD-HOC: Match other browsers and show a UA error page for an empty HTTP error response to a top-level navigation.
+static void create_an_http_error_document(GC::Ref<NavigationParams> navigation_params, URL::URL const& url, PopulateSessionHistoryEntryDocumentOutput& output)
 {
-    // AD-HOC: Match other browsers and show a UA error page for an empty HTTP error response to a top-level navigation.
-    if (navigation_params->navigable->is_top_level_traversable() && navigation_params->response->status() >= 400 && navigation_params->response->status() <= 599 && sniff_bytes.is_empty()) {
-        stop_response_body_delivery(*navigation_params);
+    stop_response_body_delivery(*navigation_params);
 
-        if (navigation_params->reserved_environment)
-            navigation_params->reserved_environment->discard_environment();
+    if (navigation_params->reserved_environment)
+        navigation_params->reserved_environment->discard_environment();
 
-        output.save_extra_document_state = false;
+    output.save_extra_document_state = false;
 
-        auto error_message = Utf16String::formatted("HTTP error: {} {}", navigation_params->response->status(), navigation_params->response->status_message());
+    auto error_message = Utf16String::formatted("HTTP error: {} {}", navigation_params->response->status(), navigation_params->response->status_message());
 
-        output.document_to_create = navigation_error_document(
-            *navigation_params->navigable,
-            navigation_params->id,
-            navigation_params->navigation_timing_type,
-            navigation_params->user_involvement,
-            output.inline_content_origin.value(),
-            navigation_params->document_id,
-            output.redirected_url.value_or(url),
-            error_message);
-
-        return;
-    }
-
-    output.document_to_create = load_document(navigation_params, sniff_bytes, output.pdf_viewer_origin);
-
-    if (!output.document_to_create) {
-        output.download_handled = handle_navigation_response_as_download(navigation_params, source_allows_downloading, source_interface_origin);
-        output.save_extra_document_state = false;
-    }
+    output.document_to_create = navigation_error_document(
+        *navigation_params->navigable,
+        navigation_params->id,
+        navigation_params->navigation_timing_type,
+        navigation_params->user_involvement,
+        output.inline_content_origin.value(),
+        navigation_params->document_id,
+        output.redirected_url.value_or(url),
+        error_message);
 }
 
 ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_history_entry_population(URL::URL url, NavigationPopulationRequest const& request, NavigationPopulationResult result, GC::Ref<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps)
@@ -2062,16 +1992,13 @@ ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_hi
     if (auto* params = navigation_params.get_pointer<GC::Ref<NavigationParams>>())
         (*params)->document_id = output->document_id;
 
-    auto source_allows_downloading = request.source_snapshot_params.allows_downloading;
-    auto source_interface_origin = request.source_snapshot_params.fetch_client.has_value()
-        ? Optional<URL::Origin> { request.source_snapshot_params.fetch_client->origin }
-        : Optional<URL::Origin> {};
     auto user_involvement = request.user_involvement;
     auto navigation_id = request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { request.navigation_id };
     auto navigation_timing_type = request.navigation_timing_type;
+    auto response_handling = move(result.response_handling);
 
     // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run these steps:
-    queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, source_allows_downloading, source_interface_origin, user_involvement, navigation_id, navigation_params, navigation_timing_type, output, completion_steps), [](LocalNavigable& self, auto& url, auto& source_allows_downloading, auto& source_interface_origin, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& navigation_timing_type, auto& output, auto& completion_steps) {
+    queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, user_involvement, navigation_id, navigation_params, navigation_timing_type, response_handling, output, completion_steps), [](LocalNavigable& self, auto& url, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& navigation_timing_type, auto& response_handling, auto& output, auto& completion_steps) {
         // 1. If navigable's ongoing navigation no longer equals navigationId, then run completionSteps and abort these steps.
         // NB: A reload history job keeps the traversal marker while its document is populated.
         auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && self.ongoing_navigation().has<Traversal>();
@@ -2137,53 +2064,25 @@ ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_hi
 
         // 5. Otherwise, if navigationParams's response has a `Content-Disposition` header specifying the attachment
         //    disposition type, then:
-        else if (auto nav_params = navigation_params.get<GC::Ref<NavigationParams>>();
-            HTTP::parse_content_disposition(*nav_params->response->header_list()).is_attachment) {
-            output->download_handled = handle_navigation_response_as_download(nav_params, source_allows_downloading, source_interface_origin);
+        // NB: The UI process handled the response as a download, for this step or for loading a document in step 6.
+        else if (response_handling.template has<NavigationResponseHandledAsADownload>()) {
+            output->download_handled = true;
             output->save_extra_document_state = false;
         }
 
         // 6. Otherwise, if navigationParams's response's status is not 204 and is not 205, then set entry's document state's document to the result of
         //    loading a document given navigationParams, sourceSnapshotParams, and entry's document state's initiator origin.
-        else if (auto const& response = navigation_params.get<GC::Ref<NavigationParams>>()->response; response->status() != 204 && response->status() != 205) {
+        // NB: The UI process decided what loading a document creates.
+        else if (auto const* loads_a_document = response_handling.template get_pointer<NavigationResponseLoadsADocument>()) {
             auto nav_params = navigation_params.get<GC::Ref<NavigationParams>>();
-            auto body = nav_params->response->body();
-
-            // Get sniff bytes for MIME type detection. For streaming responses where bytes
-            // haven't arrived yet, we must wait asynchronously.
-            auto sniff_bytes = body ? body->sniff_bytes_if_available() : Optional<Fetch::Infrastructure::Body::SniffBytes> { Fetch::Infrastructure::Body::SniffBytes {} };
-            if (!sniff_bytes.has_value()) {
-                // Async path: bytes not yet available, wait for them
-                nav_params->response->release_navigation_hold_up_to(Fetch::Infrastructure::MAX_SNIFF_BYTES);
-                body->wait_for_sniff_bytes(GC::create_function(self.heap(), GC::captures(output, nav_params, navigation_params, completion_steps, source_allows_downloading, source_interface_origin, url, navigation_id, navigation_timing_type), [](auto& output, auto& nav_params, auto& navigation_params, auto& completion_steps, auto& source_allows_downloading, auto& source_interface_origin, auto& url, auto& navigation_id, auto& navigation_timing_type, Fetch::Infrastructure::Body::SniffBytes sniff_bytes) {
-                    // AD-HOC: The document may have been destroyed between when the fetch started and when the
-                    //         bytes arrived. A response that failed mid-sniff must not be loaded as a document
-                    //         off its partial bytes either.
-                    // AD-HOC: A navigation that a newer one superseded during the wait does not act on its
-                    //         response either, which would otherwise start a download the user replaced.
-                    auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && nav_params->navigable->ongoing_navigation().template has<Traversal>();
-                    auto is_superseded = navigation_id.has_value() && nav_params->navigable->ongoing_navigation() != navigation_id && !is_reload_traversal;
-                    if (!is_superseded && nav_params->navigable->active_browsing_context() && sniff_bytes.outcome == Fetch::Infrastructure::Body::SniffOutcome::Complete) {
-                        load_document_or_handle_download(nav_params, sniff_bytes.bytes, url, source_allows_downloading, source_interface_origin, *output);
-                    } else {
-                        stop_response_body_delivery(navigation_params);
-                        if (sniff_bytes.outcome == Fetch::Infrastructure::Body::SniffOutcome::Failed)
-                            output->save_extra_document_state = false;
-                    }
-                    output->navigation_params = navigation_params;
-                    report_a_document_with_an_origin_of_its_own(*nav_params->navigable, output);
-                    completion_steps->function()(output);
-                }));
-                return;
-            }
-
-            // Sync path: bytes available immediately
-            if (sniff_bytes->outcome == Fetch::Infrastructure::Body::SniffOutcome::Complete) {
-                load_document_or_handle_download(nav_params, sniff_bytes->bytes, url, source_allows_downloading, source_interface_origin, *output);
+            if (auto type = MimeSniff::MimeType::parse(loads_a_document->type); type.has_value()) {
+                output->document_to_create = load_document(nav_params, loads_a_document->algorithm, *type, output->pdf_viewer_origin);
             } else {
                 stop_response_body_delivery(navigation_params);
                 output->save_extra_document_state = false;
             }
+        } else if (response_handling.template has<NavigationResponseCreatesAnHTTPErrorPage>()) {
+            create_an_http_error_document(navigation_params.get<GC::Ref<NavigationParams>>(), url, *output);
         } else {
             stop_response_body_delivery(navigation_params);
         }
@@ -2713,10 +2612,10 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
     auto history = active_document()->history();
 
     // 10. Let scriptHistoryIndex be history's index.
-    auto script_history_index = history->m_index;
+    auto script_history_index = history->index();
 
     // 11. Let scriptHistoryLength be history's length.
-    auto script_history_length = history->m_length;
+    auto script_history_length = history->length();
 
     // 12. If historyHandling is "push", then:
     if (history_handling == HistoryHandlingBehavior::Push) {
@@ -2912,8 +2811,7 @@ GC::Ptr<DocumentToCreate> LocalNavigable::evaluate_javascript_url(URL::URL const
     navigation_params->agent_cluster_cross_origin_isolation_mode = active_document()->relevant_settings_object().agent_cluster_cross_origin_isolation_mode();
 
     // 17. Return the result of loading an HTML document given navigationParams.
-    // NB: The response body is a known byte sequence, so we can pass it directly for sniffing.
-    return load_document(navigation_params, result_utf8.bytes());
+    return load_document(navigation_params, DocumentLoadingAlgorithm::HTML, MimeSniff::MimeType::create("text"_string, "html"_string));
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
@@ -3186,6 +3084,7 @@ void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable> navigable, His
             .user_involvement = user_involvement,
             .environment_id = pending_document ? Optional<Web::HTML::EnvironmentId> { pending_document->environment_id() } : Optional<Web::HTML::EnvironmentId> {},
             .document_id = pending_document ? Optional<CrossProcessId> { pending_document->id() } : Optional<CrossProcessId> {},
+            .iframe_element_referrer_policy = pending_document ? pending_document->iframe_element_referrer_policy() : ReferrerPolicy::ReferrerPolicy::EmptyString,
         },
         {
             .pending_document = pending_document,
@@ -3253,10 +3152,10 @@ void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_
     // 7. If historyHandling is "push", then:
     if (history_handling == HistoryHandlingBehavior::Push) {
         // 1. Increment document's history object's index.
-        document.history()->m_index++;
+        document.history()->set_index(document.history()->index() + 1);
 
         // 2. Set document's history object's length to its index + 1.
-        document.history()->m_length = document.history()->m_index + 1;
+        document.history()->set_length(document.history()->index() + 1);
     }
 
     // 8. If serializedData is not null, then restore the history object state given document and newEntry.
@@ -4839,7 +4738,7 @@ void LocalNavigable::inform_the_navigation_api_about_aborting_navigation()
     // NOTE: This is a loop, since abort the ongoing navigation can run JavaScript (e.g., via the navigateerror event),
     //       which might start a new navigation. Since such a newly-started navigation will be superseded by the
     //       completion of this navigation, it gets signaled to the navigation API as aborted.
-    while (navigation->ongoing_navigate_event()) {
+    while (navigation->has_ongoing_navigate_event()) {
         // 1. Abort the ongoing navigation given navigation.
         navigation->abort_the_ongoing_navigation();
     }
@@ -5040,7 +4939,7 @@ bool LocalNavigable::dispatch_composition_event(Utf16FlyString const& event_name
     if (!target)
         target = &document->root();
 
-    UIEvents::CompositionEventInit event_init {};
+    UIEvents::UIEventInit event_init {};
     // https://w3c.github.io/uievents/#event-type-compositionstart
     //   Bubbles: Yes, Cancelable: Yes
     // https://w3c.github.io/uievents/#event-type-compositionupdate
@@ -5052,13 +4951,13 @@ bool LocalNavigable::dispatch_composition_event(Utf16FlyString const& event_name
     // INTEROP: All engines also mark composition events as composed (Blink ComposedMode::kComposed, WebKit
     //          IsComposed::Yes). So, they cross shadow boundaries — like the keyboard events they accompany.
     event_init.composed = true;
-    // https://w3c.github.io/uievents/#dom-compositionevent-data
-    // data holds the value of the characters generated by an input method.
-    event_init.data = Utf16String::from_utf16(data);
     // UIEvent.view: Window
     event_init.view = document->window() ? GC::Ptr<HTML::WindowProxy> { document->window()->window() } : nullptr;
 
-    auto event = UIEvents::CompositionEvent::create(event_name, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object(*document)));
+    // https://w3c.github.io/uievents/#dom-compositionevent-data
+    // data holds the value of the characters generated by an input method.
+    auto event_data = Utf16String::from_utf16(data);
+    auto event = UIEvents::create_composition_event(event_name, event_init, event_data, HighResolutionTime::current_high_resolution_time(relevant_global_object(*document)));
     return target->dispatch_event(event);
 }
 
@@ -5177,9 +5076,7 @@ static bool input_method_target_is_still(DOM::Document& document, InputEventsTar
 // only the matching input event.
 static void dispatch_composition_beforeinput(DOM::Document& document, Utf16View text)
 {
-    UIEvents::InputEventInit input_event_init {};
-    input_event_init.bubbles = true;
-    input_event_init.composed = true;
+    UIEvents::InputEventOptions input_event_init;
     input_event_init.input_type = UIEvents::InputTypes::insertCompositionText;
     input_event_init.data = Utf16String::from_utf16(text);
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
@@ -5194,7 +5091,7 @@ static void dispatch_composition_beforeinput(DOM::Document& document, Utf16View 
         if (auto range = selection->range())
             target_ranges.append(GC::Heap::the().allocate<DOM::StaticRange>(range->start_container(), range->start_offset(), range->end_container(), range->end_offset()));
     }
-    auto beforeinput = UIEvents::InputEvent::create_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(relevant_global_object(document)));
+    auto beforeinput = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(relevant_global_object(document)));
     // https://w3c.github.io/input-events/#event-order-during-composition
     // The beforeinput and input events:
     // - Are not cancellable

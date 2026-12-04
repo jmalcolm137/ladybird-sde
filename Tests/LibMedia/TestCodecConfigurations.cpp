@@ -479,6 +479,20 @@ TEST_CASE(aac_elementary_stream_descriptor_omits_an_empty_configuration_record)
     EXPECT_EQ(descriptor.span(), expected.span());
 }
 
+TEST_CASE(vp9_chroma_subsampling_field_has_a_value_for_each_layout_but_4_4_0)
+{
+    using Media::Codecs::VP9;
+    for (auto layout : { Media::Subsampling::yuv420(), Media::Subsampling::yuv422(), Media::Subsampling::yuv444() }) {
+        auto value = VP9::chroma_subsampling_of(layout);
+        EXPECT(value.has_value());
+        if (value.has_value())
+            EXPECT(VP9::subsampling_of(value.value()) == layout);
+    }
+    EXPECT(VP9::chroma_subsampling_of(Media::Subsampling::yuv422()) == VP9::ChromaSubsampling::Subsampled422);
+    EXPECT(VP9::subsampling_of(VP9::ChromaSubsampling::Vertical420) == Media::Subsampling::yuv420());
+    EXPECT(!VP9::chroma_subsampling_of(Media::Subsampling { false, true }).has_value());
+}
+
 TEST_CASE(vp9_frame_header_reads_a_keyframe_format)
 {
     // The head of vp9_in_webm.webm's keyframe, whose color space field is unknown.
@@ -1616,6 +1630,28 @@ TEST_CASE(av1_metadata_obus_give_the_mastering_display_and_content_light_levels)
         EXPECT_APPROXIMATE(volume.white_point.y, 21561 / 65536.0);
         EXPECT_APPROXIMATE(volume.maximum_luminance, 1000.0);
         EXPECT_APPROXIMATE(volume.minimum_luminance, 82 / 16384.0);
+    }
+}
+
+TEST_CASE(av1_configuration_obus_give_the_content_light_levels_to_frames_without_their_own)
+{
+    // clang-format off
+    auto configuration = to_array<u8>({
+        0x81, 0x08, 0x0c, 0x00, // av1C: version 1, main profile, level 4.0, 8-bit 4:2:0
+        0x2a, 0x06, // metadata
+        0x01, 0x03, 0xed, 0x01, 0x3b, // HDR_CLL: 1005 and 315
+        0x80, // trailing bits
+    });
+    // clang-format on
+    Media::Codecs::HighDynamicRangeMetadataTracker tracker { Media::CodecID::AV1, configuration };
+
+    auto timestamp = AK::Duration::zero();
+    Media::CodedFrame frame(Media::CodecID::AV1, timestamp, timestamp, AK::Duration::from_milliseconds(33), Media::FrameFlags::Keyframe, MUST(FixedArray<u8>::create(to_array<u8>({ 0x12, 0x00 }).span())));
+    auto const& metadata = tracker.apply_coded_frame(frame);
+    EXPECT(metadata.content_light_level_information.has_value());
+    if (metadata.content_light_level_information.has_value()) {
+        EXPECT_EQ(metadata.content_light_level_information->maximum_content_light_level, 1005);
+        EXPECT_EQ(metadata.content_light_level_information->maximum_frame_average_light_level, 315);
     }
 }
 

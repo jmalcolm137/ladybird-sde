@@ -49,7 +49,7 @@ namespace Web::HTML {
 
 // NB: The video element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLVideoElement) == 1408);
+static_assert(sizeof(HTMLVideoElement) == 1080);
 #endif
 
 HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
@@ -529,26 +529,6 @@ void HTMLVideoElement::run_disable_picture_in_picture_steps()
     //         the picture-in-picture parallel queue, given the document and no promise.
     if (is_picture_in_picture_element())
         document().page().picture_in_picture_controller().enqueue_exit(document(), nullptr);
-}
-
-WebIDL::CallbackType* HTMLVideoElement::onenterpictureinpicture()
-{
-    return event_handler_attribute(HTML::EventNames::enterpictureinpicture);
-}
-
-void HTMLVideoElement::set_onenterpictureinpicture(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::enterpictureinpicture, event_handler);
-}
-
-WebIDL::CallbackType* HTMLVideoElement::onleavepictureinpicture()
-{
-    return event_handler_attribute(HTML::EventNames::leavepictureinpicture);
-}
-
-void HTMLVideoElement::set_onleavepictureinpicture(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::leavepictureinpicture, event_handler);
 }
 
 // https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback

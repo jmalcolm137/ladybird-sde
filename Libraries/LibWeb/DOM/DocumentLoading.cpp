@@ -8,7 +8,6 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Debug.h>
-#include <AK/FlyString.h>
 #include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/Utf16FlyString.h>
@@ -47,8 +46,8 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XML/XMLDocumentBuilder.h>
+#include <LibWebCommon/HTML/DocumentLoading.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
-#include <LibWebCommon/MimeSniff/Resource.h>
 #include <LibXML/Parser/Parser.h>
 
 namespace Web {
@@ -542,102 +541,65 @@ bool can_load_document_with_type(MimeSniff::MimeType const& type)
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#loading-a-document
 // AD-HOC: This returns the document to create in place of the Document, which is created once navigationParams's
 //         navigable's active document is unloaded.
-GC::Ptr<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> navigation_params, ReadonlyBytes sniff_bytes, Optional<URL::Origin> pdf_viewer_origin)
+GC::Ref<HTML::DocumentToCreate> load_document(GC::Ref<HTML::NavigationParams> navigation_params, HTML::DocumentLoadingAlgorithm algorithm, MimeSniff::MimeType const& type, Optional<URL::Origin> pdf_viewer_origin)
 {
     // To load a document given navigation params navigationParams, source snapshot params sourceSnapshotParams,
     // and origin initiatorOrigin, perform the following steps. They return a Document or null.
 
     // 1. Let type be the computed type of navigationParams's response.
-    auto supplied_type = Fetch::Infrastructure::extract_mime_type(navigation_params->response->header_list());
-    auto type = MimeSniff::Resource::sniff(
-        sniff_bytes,
-        MimeSniff::SniffingConfiguration {
-            .sniffing_context = MimeSniff::SniffingContext::Browsing,
-            .supplied_type = move(supplied_type) });
+    // NB: The UI process computed it.
 
     VERIFY(navigation_params->response->body());
 
     // 2. If the user agent has been configured to process resources of the given type using some mechanism other than
     //    rendering the content in a navigable, then skip this step.
     //    Otherwise, if the type is one of the following types:
-
+    // NB: The UI process chose the algorithm, and handles the other types itself.
+    switch (algorithm) {
     // -> an HTML MIME type
-    if (type.is_html()) {
+    case HTML::DocumentLoadingAlgorithm::HTML:
         // Return the result of loading an HTML document, given navigationParams.
         return HTML::DocumentToCreate::create(navigation_params, GC::create_function(GC::Heap::the(), [](HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
             return load_html_document(navigation_params).release_value_but_fixme_should_propagate_errors();
         }));
-    }
 
     // -> an XML MIME type that is not an explicitly supported XML MIME type
-    //    FIXME: that is not an explicitly supported XML MIME type
-    if (type.is_xml()) {
+    case HTML::DocumentLoadingAlgorithm::XML:
         // Return the result of loading an XML document given navigationParams and type.
         return HTML::DocumentToCreate::create(navigation_params, GC::create_function(GC::Heap::the(), GC::captures(type), [](auto& type, HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
             return load_xml_document(navigation_params, type).release_value_but_fixme_should_propagate_errors();
         }));
-    }
 
     // -> a JavaScript MIME type
     // -> a JSON MIME type that is not an explicitly supported JSON MIME type
     // -> "text/css"
     // -> "text/plain"
     // -> "text/vtt"
-    if (type.is_javascript()
-        || type.is_json()
-        || type.essence() == "text/css"_string
-        || type.essence() == "text/plain"_string
-        || type.essence() == "text/vtt"_string) {
+    case HTML::DocumentLoadingAlgorithm::Text:
         // Return the result of loading a text document given navigationParams and type.
         return HTML::DocumentToCreate::create(navigation_params, GC::create_function(GC::Heap::the(), GC::captures(type), [](auto& type, HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
             return load_text_document(navigation_params, type).release_value_but_fixme_should_propagate_errors();
         }));
-    }
-
-    // -> "multipart/x-mixed-replace"
-    if (type.essence() == "multipart/x-mixed-replace"_string) {
-        // FIXME: Return the result of loading a multipart/x-mixed-replace document, given navigationParams,
-        //        sourceSnapshotParams, and initiatorOrigin.
-    }
 
     // -> a supported image, video, or audio type
-    if (type.is_image()
-        || type.is_audio_or_video()) {
+    case HTML::DocumentLoadingAlgorithm::Media:
         // Return the result of loading a media document given navigationParams and type.
         return HTML::DocumentToCreate::create(navigation_params, GC::create_function(GC::Heap::the(), GC::captures(type), [](auto& type, HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
             return load_media_document(navigation_params, type).release_value_but_fixme_should_propagate_errors();
         }));
-    }
 
     // -> "application/pdf"
     // -> "text/pdf"
     // AD-HOC: The PDF viewer runs with an opaque origin of its own, which the UI process gives it. That keeps the
     //         viewers of different PDFs apart, and gives them no storage.
-    if ((type.essence() == "application/pdf"_string
-            || type.essence() == "text/pdf"_string)
-        && pdf_viewer_origin.has_value()) {
+    case HTML::DocumentLoadingAlgorithm::PDF:
         return HTML::DocumentToCreate::create(
             navigation_params, GC::create_function(GC::Heap::the(), [](HTML::NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
                 return load_pdf_document(navigation_params);
             }),
             pdf_viewer_origin.release_value());
     }
-
-    // Otherwise, proceed onward.
-
-    // FIXME: 3. If, given type, the new resource is to be handled by displaying some sort of inline content, e.g., a
-    //    native rendering of the content or an error message because the specified type is not supported, then
-    //    return the result of creating a document for inline content that doesn't have a DOM given navigationParams's
-    //    navigable, navigationParams's id, navigationParams's navigation timing type, and navigationParams's user involvement.
-
-    // FIXME: 4. Otherwise, the document's type is such that the resource will not affect navigationParams's navigable,
-    //        e.g., because the resource is to be handed to an external application or because it is an unknown type
-    //        that will be processed by handle as a download. Hand-off to external software given navigationParams's
-    //        response, navigationParams's navigable, navigationParams's final sandboxing flag set,
-    //        sourceSnapshotParams's has transient activation, and initiatorOrigin.
-
-    // 5. Return null.
-    return nullptr;
+    VERIFY_NOT_REACHED();
 }
 
 }

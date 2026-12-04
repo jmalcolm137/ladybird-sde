@@ -17,8 +17,9 @@ use libjs_rust::api::{FunctionObject, Gc, Realm, Trace, Value};
 
 use crate::bindings::CallContext;
 use crate::bindings::callback::CallbackInterface;
+use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::interface::{Interface, Ref, Wrappable, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Interface, InterfaceCell, Ref, Wrappable, cell_from_abi, cell_into_abi};
 
 unsafe extern "C" {
     fn web_bindings_create_event_target() -> *mut c_void;
@@ -68,7 +69,27 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn web_bindings_set_has_pending_activity(realm: *mut c_void, event_target: *mut c_void, has_pending_activity: bool);
     fn web_bindings_set_event_owner(event: *mut c_void, interface_name: u16, owner: *mut c_void);
-    fn web_bindings_set_mouse_event_owner(event: *mut c_void, interface_name: u16, owner: *mut c_void);
+    fn web_bindings_create_rust_ui_event(
+        realm: *mut c_void,
+        r#type: usize,
+        bubbles: bool,
+        cancelable: bool,
+        composed: bool,
+        view: *mut c_void,
+        detail: i32,
+        kind: UIEventKind,
+    ) -> *mut c_void;
+    fn web_bindings_set_ui_event_owner(
+        event: *mut c_void,
+        interface_name: u16,
+        owner: *mut c_void,
+        which: Option<unsafe extern "C" fn(owner: &InterfaceCell) -> u32>,
+    );
+    fn web_bindings_ui_event_set_view(event: *mut c_void, view: *mut c_void);
+    fn web_bindings_ui_event_set_view_and_detail(event: *mut c_void, view: *mut c_void, detail: i32);
+    fn web_bindings_event_set_target(event: *mut c_void, target: *mut c_void);
+    fn web_bindings_event_related_target(event: *mut c_void) -> *mut c_void;
+    fn web_bindings_event_set_related_target(event: *mut c_void, related_target: *mut c_void);
     fn web_bindings_event_set_is_trusted(event: *mut c_void, is_trusted: bool);
     fn web_bindings_dispatch_event(target: *mut c_void, event: *mut c_void) -> bool;
     fn web_bindings_dispatch_event_with_legacy_output_did_listeners_throw_flag(
@@ -76,6 +97,7 @@ unsafe extern "C" {
         event: *mut c_void,
     ) -> bool;
     fn web_bindings_event_canceled(event: *mut c_void) -> bool;
+    fn web_bindings_event_set_canceled(event: *mut c_void);
     fn web_bindings_event_dispatched(event: *mut c_void) -> bool;
     fn web_bindings_event_type(event: *mut c_void) -> usize;
     fn web_bindings_event_is_trusted(event: *mut c_void) -> bool;
@@ -83,6 +105,16 @@ unsafe extern "C" {
     fn web_bindings_event_cancelable(event: *mut c_void) -> bool;
     fn web_bindings_initialize_event(event: *mut c_void, r#type: usize, bubbles: bool, cancelable: bool);
     fn web_bindings_event_retarget_against_current_target(event: *mut c_void, object: *mut c_void) -> *mut c_void;
+}
+
+/// The kind of a RustUIEvent, by which C++ tells mouse and pointer events apart, Bindings::RustUIEvent::Kind.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names, reason = "the variants are the names of the interfaces")]
+pub(crate) enum UIEventKind {
+    UIEvent,
+    MouseEvent,
+    PointerEvent,
 }
 
 /// The EventTarget that an object owns.
@@ -234,6 +266,16 @@ impl CppEvent {
         Self(CppCell::from_lent(event))
     }
 
+    /// An Event of LibWeb's C++ code, which this keeps alive.
+    ///
+    /// # Safety
+    ///
+    /// `event` must be a live Event.
+    pub(crate) unsafe fn from_raw(event: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live Event.
+        Self(unsafe { CppCell::from_raw(event) })
+    }
+
     pub(crate) fn create(realm: Gc<Realm>, r#type: &str, bubbles: bool, cancelable: bool, composed: bool) -> Self {
         // SAFETY: The realm is live, the type is lent for the call, and LibWeb returns a live event.
         Self(unsafe {
@@ -271,12 +313,102 @@ impl CppEvent {
         unsafe { web_bindings_set_event_owner(self.as_ptr(), T::INTERFACE_NAME, cell_into_abi(owner)) };
     }
 
+    /// The related target of the event, an EventTarget that the event keeps alive.
+    pub(crate) fn related_target(&self) -> Option<NonNull<c_void>> {
+        // SAFETY: The event is live.
+        NonNull::new(unsafe { web_bindings_event_related_target(self.as_ptr()) })
+    }
+
+    /// Sets the related target of the event, which must be an EventTarget.
+    pub(crate) fn set_related_target(&self, related_target: Option<CppInterface>) {
+        // SAFETY: The event and the related target are live.
+        unsafe {
+            web_bindings_event_set_related_target(
+                self.as_ptr(),
+                related_target.map_or(core::ptr::null_mut(), |target| target.wrapper().as_ptr().cast()),
+            );
+        }
+    }
+
+    /// A new RustUIEvent in the realm, for an object of an interface that inherits from UIEvent to own.
+    #[allow(clippy::too_many_arguments, reason = "the members of a UIEventInit")]
+    pub(crate) fn create_ui_event_for_owner(
+        realm: Gc<Realm>,
+        r#type: &Utf16String,
+        bubbles: bool,
+        cancelable: bool,
+        composed: bool,
+        view: Option<CppInterface>,
+        detail: i32,
+        kind: UIEventKind,
+    ) -> Self {
+        // SAFETY: The realm and the view are live, the type is lent for the call, and LibWeb returns a live event.
+        Self(unsafe {
+            CppCell::from_raw(web_bindings_create_rust_ui_event(
+                realm.as_ptr().cast(),
+                r#type.raw_identity(),
+                bubbles,
+                cancelable,
+                composed,
+                view.map_or(core::ptr::null_mut(), |view| view.wrapper().as_ptr().cast()),
+                detail,
+                kind,
+            ))
+        })
+    }
+
     /// # Safety
     ///
-    /// This event must be a RustMouseEvent.
-    pub(crate) unsafe fn set_mouse_event_owner<T: Interface>(&self, owner: Ref<T>) {
-        // SAFETY: The RustMouseEvent and its owner are live.
-        unsafe { web_bindings_set_mouse_event_owner(self.as_ptr(), T::INTERFACE_NAME, cell_into_abi(owner)) };
+    /// This event must be a RustUIEvent, and `which` must answer the which attribute of an object of `T`, if it is
+    /// not the one of UIEvent.
+    pub(crate) unsafe fn set_ui_event_owner<T: Interface>(
+        &self,
+        owner: Ref<T>,
+        which: Option<unsafe extern "C" fn(owner: &InterfaceCell) -> u32>,
+    ) {
+        // SAFETY: The RustUIEvent and its owner are live.
+        unsafe { web_bindings_set_ui_event_owner(self.as_ptr(), T::INTERFACE_NAME, cell_into_abi(owner), which) };
+    }
+
+    /// Sets the view of the UIEvent.
+    ///
+    /// # Safety
+    ///
+    /// This event must be a RustUIEvent.
+    pub(crate) unsafe fn set_ui_event_view(&self, view: Option<CppInterface>) {
+        // SAFETY: The RustUIEvent and the view are live.
+        unsafe {
+            web_bindings_ui_event_set_view(
+                self.as_ptr(),
+                view.map_or(core::ptr::null_mut(), |view| view.wrapper().as_ptr().cast()),
+            );
+        }
+    }
+
+    /// Sets the view and the detail of the UIEvent.
+    ///
+    /// # Safety
+    ///
+    /// This event must be a RustUIEvent.
+    pub(crate) unsafe fn set_ui_event_view_and_detail(&self, view: Option<CppInterface>, detail: i32) {
+        // SAFETY: The RustUIEvent and the view are live.
+        unsafe {
+            web_bindings_ui_event_set_view_and_detail(
+                self.as_ptr(),
+                view.map_or(core::ptr::null_mut(), |view| view.wrapper().as_ptr().cast()),
+                detail,
+            );
+        }
+    }
+
+    /// Sets the target of the event.
+    ///
+    /// # Safety
+    ///
+    /// `target` must be a live EventTarget or null.
+    pub(crate) unsafe fn set_target(&self, target: *mut c_void) {
+        // SAFETY: The event is live, and the caller passes a live EventTarget or null.
+        unsafe { web_bindings_event_set_target(self.as_ptr(), target) };
     }
 
     pub(crate) fn as_ptr(&self) -> *mut c_void {
@@ -329,6 +461,12 @@ impl CppEvent {
     pub(crate) fn canceled(&self) -> bool {
         // SAFETY: The event is live.
         unsafe { web_bindings_event_canceled(self.as_ptr()) }
+    }
+
+    /// Sets the canceled flag, https://dom.spec.whatwg.org/#canceled-flag
+    pub(crate) fn set_canceled(&self) {
+        // SAFETY: The event is live.
+        unsafe { web_bindings_event_set_canceled(self.as_ptr()) };
     }
 
     /// https://dom.spec.whatwg.org/#dispatch-flag

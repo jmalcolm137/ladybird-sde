@@ -646,12 +646,12 @@ ErrorOr<void> utimensat(int fd, StringView path, struct timespec const times[2],
     return {};
 }
 
-ErrorOr<int> socket(int domain, int type, int protocol)
+ErrorOr<SocketHandle> socket(int domain, int type, int protocol)
 {
     auto fd = ::socket(domain, type, protocol);
     if (fd < 0)
         return Error::from_syscall("socket"sv, errno);
-    return fd;
+    return SocketHandle::adopt(fd);
 }
 
 ErrorOr<void> set_socket_blocking(int socket, bool enabled)
@@ -674,12 +674,12 @@ ErrorOr<void> listen(int sockfd, int backlog)
     return {};
 }
 
-ErrorOr<int> accept(int sockfd, struct sockaddr* address, socklen_t* address_length)
+ErrorOr<SocketHandle> accept(int sockfd, struct sockaddr* address, socklen_t* address_length)
 {
     auto fd = ::accept(sockfd, address, address_length);
     if (fd < 0)
         return Error::from_syscall("accept"sv, errno);
-    return fd;
+    return SocketHandle::adopt(fd);
 }
 
 ErrorOr<void> connect(int sockfd, struct sockaddr const* address, socklen_t address_length)
@@ -787,14 +787,15 @@ ErrorOr<void> getpeername(int sockfd, struct sockaddr* address, socklen_t* addre
     return {};
 }
 
-ErrorOr<void> socketpair(int domain, int type, int protocol, int sv[2])
+ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol)
 {
+    int sv[2] {};
     if (::socketpair(domain, type, protocol, sv) < 0)
         return Error::from_syscall("socketpair"sv, errno);
-    return {};
+    return Array<SocketHandle, 2> { SocketHandle::adopt(sv[0]), SocketHandle::adopt(sv[1]) };
 }
 
-ErrorOr<Array<int, 2>> pipe2(int flags, PipeReadEnd)
+static ErrorOr<Array<int, 2>> create_pipe(int flags)
 {
     Array<int, 2> fds;
 
@@ -832,6 +833,12 @@ ErrorOr<Array<int, 2>> pipe2(int flags, PipeReadEnd)
 #endif
 
     return fds;
+}
+
+ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
+{
+    auto fds = TRY(create_pipe(flags));
+    return Array<Handle, 2> { Handle::adopt(fds[0]), Handle::adopt(fds[1]) };
 }
 
 ErrorOr<void> access(StringView pathname, int mode, int flags)
@@ -997,6 +1004,16 @@ ErrorOr<void> set_close_on_exec(int fd, bool enabled)
 
     TRY(fcntl(fd, F_SETFD, flags));
     return {};
+}
+
+ErrorOr<void> set_close_on_exec(Handle const& handle, bool enabled)
+{
+    return set_close_on_exec(handle.fd(), enabled);
+}
+
+ErrorOr<void> set_close_on_exec(SocketHandle const& socket, bool enabled)
+{
+    return set_close_on_exec(socket.fd(), enabled);
 }
 
 ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_t source_offset, size_t source_length)

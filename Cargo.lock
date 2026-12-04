@@ -2259,6 +2259,7 @@ dependencies = [
  "libipc_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
+ "libxml_rust",
  "rayon",
  "rustc-demangle",
  "serde_json",
@@ -2273,6 +2274,7 @@ dependencies = [
  "cbindgen",
  "ladybird_allocator",
  "libhttp_rust",
+ "libipc_rust",
  "liburl_rust",
  "rustc-demangle",
 ]

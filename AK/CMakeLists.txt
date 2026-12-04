@@ -4,13 +4,10 @@ set(SOURCES
     ByteString.cpp
     ByteStringImpl.cpp
     CircularBuffer.cpp
-    CountingStream.cpp
     Demangle.cpp
     Error.cpp
     FFIHelpers.cpp
-    FlyString.cpp
     Format.cpp
-    GenericLexer.cpp
     Hex.cpp
     JsonArray.cpp
     JsonObject.cpp

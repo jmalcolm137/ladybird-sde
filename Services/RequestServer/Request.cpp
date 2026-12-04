@@ -87,12 +87,6 @@ static bool response_has_unsupported_content_encoding(HTTP::HeaderList const& he
     return false;
 }
 
-Request::TransferredBodyFile::~TransferredBodyFile()
-{
-    if (fd != -1)
-        (void)Core::System::close(fd);
-}
-
 static void log_network_activity(URL::URL const& url, ByteString const& method, void* curl_easy_handle, int curl_result_code, bool is_revalidation, RequestType type)
 {
     if constexpr (!REQUESTSERVER_WIRE_DEBUG)
@@ -579,8 +573,8 @@ NonnullOwnPtr<Request> Request::import(
     request->m_reason_phrase = move(exported.reason_phrase);
     request->m_response_headers = HTTP::HeaderList::create(move(exported.response_headers));
     request->m_import = Import {};
-    request->m_import->body_fd = exported.body.take_fd();
-    request->m_import->status_fd = exported.status.take_fd();
+    request->m_import->body = exported.body.take_socket();
+    request->m_import->status = exported.status.take_socket();
     request->m_import->may_rely_on_certificate_exception = exported.may_rely_on_certificate_exception;
     request->transition_to_state(State::ReadImported);
     return request;
@@ -594,6 +588,9 @@ Request::~Request()
     }
 
     MUST(free_curl_structs());
+
+    m_response_body_state = ResponseBodyState::Failed;
+    finish_response_body_prefix_reads();
 
     // Held readers would block subsequent requests for the same URL.
     if (m_disk_cache.has_value())
@@ -1155,12 +1152,22 @@ void Request::handle_read_cache_state()
 
     transfer_headers_to_client_if_needed();
 
+    if (m_transfer_lease.has_value()) {
+        auto prefix = m_cache_entry_reader->read_body_prefix(maximum_response_body_prefix_size);
+        if (prefix.is_error()) {
+            m_network_error = Requests::NetworkError::CacheReadFailed;
+            transition_to_state(State::Error);
+            return;
+        }
+        keep_response_body_prefix(prefix.value());
+    }
+
     if (m_cache_entry_reader->body_size() < static_cast<u64>(PAGE_SIZE)) {
         if (inform_client_request_started().is_error())
             return;
 
         m_cache_entry_reader->send_to(
-            m_client_request_pipe->writer_fd(),
+            m_client_request_pipe->writer().native(),
             weak_callback(*this, [](auto& self, auto bytes_sent) {
                 self.m_bytes_transferred_to_client = bytes_sent;
                 self.m_curl_result_code = CURLE_OK;
@@ -1185,7 +1192,7 @@ void Request::handle_read_cache_state()
 
     auto file = body_file.release_value();
     m_transferred_body_file.emplace();
-    m_transferred_body_file->fd = file.fd;
+    m_transferred_body_file->handle = move(file.handle);
     m_transferred_body_file->offset = file.offset;
     m_transferred_body_file->size = file.size;
 
@@ -1273,6 +1280,7 @@ void Request::handle_serve_substitution_state()
         return;
     transfer_headers_to_client_if_needed();
 
+    keep_response_body_prefix(content.value());
     auto write_result = m_response_buffer.write_some(content.value());
     if (write_result.is_error()) {
         dbgln("Request::handle_serve_substitution_state: Failed to write content to response buffer: {}", write_result.error());
@@ -1714,6 +1722,9 @@ void Request::handle_complete_state()
         auto timing_info = acquire_timing_info();
         transfer_headers_to_client_if_needed();
 
+        m_response_body_state = ResponseBodyState::Ended;
+        finish_response_body_prefix_reads();
+
         // Finalize the disk cache entry before notifying WebContent that the request is complete, so that a large body
         // can be handed over as a file from the cache.
         close_disk_cache_entry(DiskCacheEntryOutcome::Complete);
@@ -1735,6 +1746,9 @@ void Request::handle_error_state()
     // A transfer lease can keep this request alive long after it has failed.
     close_disk_cache_entry(DiskCacheEntryOutcome::Incomplete);
 
+    m_response_body_state = ResponseBodyState::Failed;
+    finish_response_body_prefix_reads();
+
     if (m_export.has_value()) {
         write_export_result();
     } else if (delivers_response_to_client()) {
@@ -1743,6 +1757,49 @@ void Request::handle_error_state()
     }
 
     m_client->request_complete({}, *this);
+}
+
+void Request::release_transfer_lease()
+{
+    m_transfer_lease.clear();
+    m_response_body_prefix.clear();
+    auto reads = move(m_response_body_prefix_reads);
+    for (auto& read : reads)
+        read.on_read({});
+}
+
+void Request::read_response_body_prefix(size_t byte_count, Function<void(Optional<ReadonlyBytes>)> on_read)
+{
+    if (!m_transfer_lease.has_value()) {
+        on_read({});
+        return;
+    }
+    m_response_body_prefix_reads.append({ min(byte_count, maximum_response_body_prefix_size), move(on_read) });
+    finish_response_body_prefix_reads();
+}
+
+void Request::keep_response_body_prefix(ReadonlyBytes bytes)
+{
+    if (!m_transfer_lease.has_value() || m_response_body_prefix.size() >= maximum_response_body_prefix_size)
+        return;
+    auto byte_count = min(bytes.size(), maximum_response_body_prefix_size - m_response_body_prefix.size());
+    m_response_body_prefix.append(bytes.trim(byte_count));
+    finish_response_body_prefix_reads();
+}
+
+void Request::finish_response_body_prefix_reads()
+{
+    m_response_body_prefix_reads.remove_all_matching([&](auto& read) {
+        auto has_bytes_to_read = m_response_body_prefix.size() >= read.byte_count;
+        if (!has_bytes_to_read && m_response_body_state == ResponseBodyState::Arriving)
+            return false;
+        if (!has_bytes_to_read && m_response_body_state == ResponseBodyState::Failed) {
+            read.on_read({});
+            return true;
+        }
+        read.on_read(m_response_body_prefix.bytes().trim(read.byte_count));
+        return true;
+    });
 }
 
 // The outcome of an exported transfer, as written to its status socket.
@@ -1754,7 +1811,7 @@ struct ExportedRequestResult {
 };
 
 Request::Export::Export(Export&& other)
-    : status_fd(exchange(other.status_fd, -1))
+    : status(move(other.status))
     , notifier(move(other.notifier))
 {
 }
@@ -1763,7 +1820,7 @@ Request::Export& Request::Export::operator=(Export&& other)
 {
     if (this != &other) {
         close();
-        status_fd = exchange(other.status_fd, -1);
+        status = move(other.status);
         notifier = move(other.notifier);
     }
     return *this;
@@ -1780,15 +1837,12 @@ void Request::Export::close()
         notifier->close();
         notifier = nullptr;
     }
-    if (status_fd != -1) {
-        (void)Core::System::close(status_fd);
-        status_fd = -1;
-    }
+    status.close();
 }
 
 Request::Import::Import(Import&& other)
-    : body_fd(exchange(other.body_fd, -1))
-    , status_fd(exchange(other.status_fd, -1))
+    : body(move(other.body))
+    , status(move(other.status))
     , body_notifier(move(other.body_notifier))
     , status_notifier(move(other.status_notifier))
     , body_ended(other.body_ended)
@@ -1814,10 +1868,6 @@ Request::Import::~Import()
         body_notifier->close();
     if (status_notifier)
         status_notifier->close();
-    if (body_fd != -1)
-        (void)Core::System::close(body_fd);
-    if (status_fd != -1)
-        (void)Core::System::close(status_fd);
 }
 
 ErrorOr<Requests::ExportedRequest> Request::export_response()
@@ -1827,16 +1877,15 @@ ErrorOr<Requests::ExportedRequest> Request::export_response()
     if (!m_client_request_pipe.has_value() || !m_sent_response_headers_to_client)
         return Error::from_string_literal("The response head has not arrived yet");
 
-    int status_fds[2] {};
-    TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0, status_fds));
-    TRY(Core::System::set_socket_blocking(status_fds[0], false));
-    TRY(Core::System::set_socket_blocking(status_fds[1], false));
-    auto status = IPC::File::adopt_fd(status_fds[1]);
-    auto body = IPC::File::adopt_fd(TRY(Core::System::dup(m_client_request_pipe->reader_fd())));
+    auto status_sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM, 0));
+    TRY(Core::System::set_socket_blocking(status_sockets[0].native(), false));
+    TRY(Core::System::set_socket_blocking(status_sockets[1].native(), false));
+    auto status = IPC::File::adopt_socket(move(status_sockets[1]));
+    auto body = IPC::File::adopt_socket(TRY(m_client_request_pipe->reader().duplicate()));
 
     m_export = Export {};
-    m_export->status_fd = status_fds[0];
-    m_export->notifier = Core::Notifier::construct(status_fds[0], Core::NotificationType::Read);
+    m_export->status = move(status_sockets[0]);
+    m_export->notifier = Core::Notifier::construct(m_export->status, Core::NotificationType::Read);
     m_export->notifier->on_activation = weak_callback(*this, [](auto& self) { self.importer_went_away(); });
 
     Requests::ExportedRequest exported {
@@ -1853,7 +1902,7 @@ ErrorOr<Requests::ExportedRequest> Request::export_response()
         .status = move(status),
     };
 
-    m_transfer_lease.clear();
+    release_transfer_lease();
     m_client->async_request_transferred(m_request_id);
 
     // A transfer that is already over has its whole body in the pipe.
@@ -1865,7 +1914,7 @@ ErrorOr<Requests::ExportedRequest> Request::export_response()
 
 void Request::write_export_result()
 {
-    if (!m_export.has_value() || m_export->status_fd == -1)
+    if (!m_export.has_value() || !m_export->status.is_valid())
         return;
 
     ExportedRequestResult result {
@@ -1874,7 +1923,7 @@ void Request::write_export_result()
         .has_network_error = m_network_error.has_value(),
         .network_error = m_network_error.value_or(Requests::NetworkError::Unknown),
     };
-    (void)Core::System::send(m_export->status_fd, { &result, sizeof(result) }, MSG_NOSIGNAL);
+    (void)Core::System::send(m_export->status.native(), { &result, sizeof(result) }, MSG_NOSIGNAL);
     m_export->close();
 }
 
@@ -1882,7 +1931,7 @@ void Request::write_export_result()
 void Request::importer_went_away()
 {
     u8 byte;
-    auto result = Core::System::recv(m_export->status_fd, { &byte, 1 }, 0);
+    auto result = Core::System::recv(m_export->status.native(), { &byte, 1 }, 0);
     if (!result.is_error() && result.value() != 0)
         return;
     if (result.is_error() && first_is_one_of(result.error().code(), EAGAIN, EWOULDBLOCK))
@@ -1919,12 +1968,12 @@ void Request::handle_read_imported_state()
 
     transfer_headers_to_client_if_needed();
 
-    (void)Core::System::set_socket_blocking(m_import->body_fd, false);
-    (void)Core::System::set_socket_blocking(m_import->status_fd, false);
+    (void)Core::System::set_socket_blocking(m_import->body.native(), false);
+    (void)Core::System::set_socket_blocking(m_import->status.native(), false);
 
-    m_import->body_notifier = Core::Notifier::construct(m_import->body_fd, Core::NotificationType::Read);
+    m_import->body_notifier = Core::Notifier::construct(m_import->body, Core::NotificationType::Read);
     m_import->body_notifier->on_activation = weak_callback(*this, [](auto& self) { self.read_imported_body(); });
-    m_import->status_notifier = Core::Notifier::construct(m_import->status_fd, Core::NotificationType::Read);
+    m_import->status_notifier = Core::Notifier::construct(m_import->status, Core::NotificationType::Read);
     m_import->status_notifier->on_activation = weak_callback(*this, [](auto& self) { self.read_imported_status(); });
 }
 
@@ -1932,7 +1981,7 @@ void Request::read_imported_body()
 {
     u8 buffer[64 * KiB];
     while (true) {
-        auto result = Core::System::recv(m_import->body_fd, { buffer, sizeof(buffer) }, 0);
+        auto result = Core::System::recv(m_import->body.native(), { buffer, sizeof(buffer) }, 0);
         if (result.is_error()) {
             if (first_is_one_of(result.error().code(), EAGAIN, EWOULDBLOCK))
                 return;
@@ -1948,6 +1997,7 @@ void Request::read_imported_body()
         mark_activity();
         ReadonlyBytes bytes { buffer, static_cast<size_t>(result.value()) };
         write_to_disk_cache(bytes);
+        keep_response_body_prefix(bytes);
         if (auto write_result = m_response_buffer.write_some(bytes); write_result.is_error()) {
             m_network_error = Requests::NetworkError::Unknown;
             transition_to_state(State::Error);
@@ -1965,7 +2015,7 @@ void Request::read_imported_body()
 void Request::read_imported_status()
 {
     u8 buffer[sizeof(ExportedRequestResult)];
-    auto result = Core::System::recv(m_import->status_fd, { buffer, sizeof(buffer) }, 0);
+    auto result = Core::System::recv(m_import->status.native(), { buffer, sizeof(buffer) }, 0);
     if (result.is_error() && first_is_one_of(result.error().code(), EAGAIN, EWOULDBLOCK))
         return;
 
@@ -2102,6 +2152,7 @@ size_t Request::on_data_received(void* buffer, size_t size, size_t nmemb, void* 
     if (request.m_type == RequestType::BackgroundRevalidation)
         return total_size;
 
+    request.keep_response_body_prefix(bytes);
     auto result = [&] -> ErrorOr<void> {
         TRY(request.m_response_buffer.write_some(bytes));
         return request.write_queued_bytes_without_blocking();
@@ -2170,7 +2221,10 @@ ErrorOr<void> Request::transfer_to_client(ConnectionFromClient& client, u64 requ
 
     m_client = &client;
     m_request_id = request_id;
-    m_transfer_lease = move(transfer_lease);
+    if (transfer_lease.has_value())
+        m_transfer_lease = move(transfer_lease);
+    else
+        release_transfer_lease();
 
     if (m_client_request_pipe.has_value())
         TRY(send_request_pipe_to_client());
@@ -2219,8 +2273,8 @@ ErrorOr<void> Request::transfer_to_client(ConnectionFromClient& client, u64 requ
 ErrorOr<void> Request::send_transferred_body_file_to_client()
 {
     VERIFY(m_transferred_body_file.has_value());
-    auto fd = TRY(Core::System::dup(m_transferred_body_file->fd));
-    m_client->async_request_body_file_available(m_request_id, IPC::File::adopt_fd(fd), m_transferred_body_file->offset, m_transferred_body_file->size);
+    auto handle = TRY(m_transferred_body_file->handle.duplicate());
+    m_client->async_request_body_file_available(m_request_id, IPC::File::adopt_handle(move(handle)), m_transferred_body_file->offset, m_transferred_body_file->size);
     return {};
 }
 
@@ -2251,8 +2305,8 @@ ErrorOr<void> Request::inform_client_request_started()
 ErrorOr<void> Request::send_request_pipe_to_client()
 {
     VERIFY(m_client_request_pipe.has_value());
-    auto reader_fd = TRY(Core::System::dup(m_client_request_pipe->reader_fd()));
-    m_client->async_request_started(m_request_id, IPC::File::adopt_fd(reader_fd));
+    auto reader = TRY(m_client_request_pipe->reader().duplicate());
+    m_client->async_request_started(m_request_id, IPC::File::adopt_socket(move(reader)));
     return {};
 }
 
@@ -2360,7 +2414,7 @@ void Request::close_disk_cache_entry(DiskCacheEntryOutcome outcome)
     } else if (delivers_response_to_client() && !m_export.has_value() && m_cache_entry_writer->body_size() >= static_cast<u64>(PAGE_SIZE)) {
         // The client may still be reading the response through its pipe, which this file doesn't replace.
         if (auto body_file = m_cache_entry_writer->flush_and_take_body_file(m_request_headers); !body_file.is_error())
-            m_client->async_request_cached_body_file_available(m_request_id, IPC::File::adopt_fd(body_file.value().fd), body_file.value().offset, body_file.value().size);
+            m_client->async_request_cached_body_file_available(m_request_id, IPC::File::adopt_handle(move(body_file.value().handle)), body_file.value().offset, body_file.value().size);
     } else {
         (void)m_cache_entry_writer->flush(m_request_headers);
     }
@@ -2371,7 +2425,7 @@ void Request::close_disk_cache_entry(DiskCacheEntryOutcome outcome)
 ErrorOr<void> Request::write_queued_bytes_without_blocking()
 {
     if (!m_client_writer_notifier) {
-        m_client_writer_notifier = Core::Notifier::construct(m_client_request_pipe->writer_fd(), Core::NotificationType::Write);
+        m_client_writer_notifier = Core::Notifier::construct(m_client_request_pipe->writer(), Core::NotificationType::Write);
         m_client_writer_notifier->set_enabled(false);
 
         m_client_writer_notifier->on_activation = weak_callback(*this, [](auto& self) {

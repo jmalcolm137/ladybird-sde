@@ -24,7 +24,6 @@
 #include <LibWeb/HTML/Scripting/ImportMap.h>
 #include <LibWeb/HTML/Timer.h>
 #include <LibWeb/PerformanceTimeline/PerformanceEntry.h>
-#include <LibWeb/WebSockets/WebSocket.h>
 
 namespace Web::HTML {
 
@@ -60,8 +59,6 @@ public:
     void create_image_bitmap(JS::Realm&, ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise>) const;
     void create_image_bitmap(JS::Realm&, ImageBitmapSource image, WebIDL::Long sx, WebIDL::Long sy, WebIDL::Long sw, WebIDL::Long sh, ImageBitmapOptions options, GC::Ref<WebIDL::Promise>) const;
 
-    WebIDL::ExceptionOr<JS::Value> structured_clone(JS::Realm&, JS::Value, Bindings::StructuredSerializeOptions const&);
-
     enum class CheckIfPerformanceBufferIsFull {
         No,
         Yes,
@@ -77,9 +74,6 @@ public:
     void remove_strong_reference_to_broadcast_channel(GC::Ref<DOM::EventTarget>);
 
     void close_all_idb_connections();
-
-    void register_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket>);
-    void unregister_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket>);
 
     enum class AffectedAnyWebSockets {
         No,
@@ -191,8 +185,6 @@ private:
     GC::Ptr<TrustedTypes::TrustedTypePolicyFactory> m_trusted_type_policy_factory;
 
     bool m_in_error_reporting_mode { false };
-
-    WebSockets::WebSocket::List m_registered_web_sockets;
 
     // Objects with pending activity, such as a WebSocket with a listener for events still to come, which this global
     // keeps alive. They're held here rather than rooted, so they can't keep their global alive.

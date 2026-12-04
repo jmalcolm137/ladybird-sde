@@ -36,8 +36,6 @@
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
-#include <LibWeb/Fetch/BindingsGlue.h>
-#include <LibWeb/Fetch/FetchMethod.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
@@ -223,20 +221,10 @@ extern "C" {
 bool web_canvas_2d_read_back_video_frame(void* video_wrapper, Optional<Gfx::DecodedImageFrame>* out_frame);
 // Defined in Bindings/Rust/src/html/exports.rs.
 void web_rust_event_source_forcibly_close_all(JSVM*, void* realm);
-JSCompletion web_rust_structured_clone(JSVM*, void* realm, JSValue, JSObject* const* transfer, size_t count);
 // Defined in Bindings/Rust/src/performance_timeline/exports.rs.
 HighResolutionTime::Performance* web_rust_performance_timeline_performance(JSVM*, void* realm);
 void web_rust_performance_timeline_queue_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*);
 void web_rust_performance_timeline_add_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
-}
-
-// https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-WebIDL::ExceptionOr<JS::Value> WindowOrWorkerGlobalScopeMixin::structured_clone(JS::Realm& realm, JS::Value value, Bindings::StructuredSerializeOptions const& options)
-{
-    Vector<JSObject*> transfer;
-    for (auto const& object : options.transfer)
-        transfer.append(JS::HostABI::object_to_abi(object.ptr()));
-    return TRY(JS::HostABI::completion_from_abi<JS::Value>(web_rust_structured_clone(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::value_to_abi(value), transfer.data(), transfer.size())));
 }
 
 static Compositor::CompositorHost* compositor_host_for(JS::Object& global_object)
@@ -1091,16 +1079,6 @@ void WindowOrWorkerGlobalScopeMixin::close_all_idb_connections()
     IndexedDB::close_all_database_connections(relevant_realm(*this));
 }
 
-void WindowOrWorkerGlobalScopeMixin::register_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.append(web_socket);
-}
-
-void WindowOrWorkerGlobalScopeMixin::unregister_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.remove(web_socket);
-}
-
 void WindowOrWorkerGlobalScopeMixin::set_has_pending_activity(DOM::EventTarget& object, bool has_pending_activity)
 {
     if (has_pending_activity)
@@ -1114,16 +1092,15 @@ bool WindowOrWorkerGlobalScopeMixin::has_pending_activity(DOM::EventTarget const
     return m_objects_with_pending_activity.contains(const_cast<DOM::EventTarget&>(object));
 }
 
+// Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
+extern "C" bool web_web_socket_make_disappear_all(JSVM*, void* realm);
+
 WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeMixin::make_disappear_all_web_sockets()
 {
-    auto affected_any_web_sockets = AffectedAnyWebSockets::No;
-
-    for (auto& web_socket : m_registered_web_sockets) {
-        web_socket.make_disappear();
-        affected_any_web_sockets = AffectedAnyWebSockets::Yes;
-    }
-
-    return affected_any_web_sockets;
+    // NB: The WebSockets of the realm are in Rust, which makes them disappear.
+    if (web_web_socket_make_disappear_all(JS::HostABI::vm_to_abi(JS::VM::the()), &relevant_realm(*this)))
+        return AffectedAnyWebSockets::Yes;
+    return AffectedAnyWebSockets::No;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
@@ -1481,7 +1458,7 @@ GC::Ref<Crypto::Crypto> WindowOrWorkerGlobalScopeMixin::crypto()
 GC::Ref<ServiceWorker::CacheStorage> WindowOrWorkerGlobalScopeMixin::caches()
 {
     if (!m_cache_storage)
-        m_cache_storage = GC::Heap::the().allocate<ServiceWorker::CacheStorage>();
+        m_cache_storage = ServiceWorker::CacheStorage::create();
     return GC::Ref { *m_cache_storage };
 }
 
@@ -1543,16 +1520,6 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(EnvironmentSe
     auto origin = settings.creation_url.origin();
     auto top_level_origin = settings.top_level_origin.value_or(origin);
     return current_loader_config()->config.exposes_experimental_interface(top_level_origin, origin, name);
-}
-
-}
-
-namespace Web::Bindings {
-
-WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> fetch(JS::Realm& realm, HTML::WindowOrWorkerGlobalScopeMixin& global_scope, Fetch::RequestInfo const& input, RequestInit const& init)
-{
-    (void)global_scope;
-    return Fetch::fetch(realm, input, init);
 }
 
 }
