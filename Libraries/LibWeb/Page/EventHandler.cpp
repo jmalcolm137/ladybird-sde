@@ -801,9 +801,7 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
 
         if (delta.x().abs() >= DRAG_THRESHOLD || delta.y().abs() >= DRAG_THRESHOLD) {
             auto result = handle_drag_and_drop_event(DragEvent::Type::DragStart, visual_viewport_position, screen_position, UIEvents::MouseButton::Primary, buttons, modifiers, {});
-#if defined(AK_OS_MACOS)
             bool should_start_selection_from_preserved_mousedown = m_mousedown_preserved_selection && result != EventResult::Handled;
-#endif
 
             if (result == EventResult::Handled) {
                 m_navigable->page().cursor().request(Gfx::StandardCursor::Drag);
@@ -822,7 +820,6 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
             if (!has_committed_root_box())
                 return EventResult::Accepted;
 
-#if defined(AK_OS_MACOS)
             if (should_start_selection_from_preserved_mousedown) {
                 start_selection_from_preserved_mousedown(read, *document);
 
@@ -833,7 +830,6 @@ EventResult EventHandler::handle_mousemove(CSSPixelPoint visual_viewport_positio
                 if (!has_committed_root_box())
                     return EventResult::Accepted;
             }
-#endif
         }
     }
 
@@ -1123,12 +1119,10 @@ EventResult EventHandler::handle_mouseup(CSSPixelPoint visual_viewport_position,
     auto coordinates = compute_mouse_event_coordinates(visual_viewport_position, viewport_position, *layout_node);
     auto dispatched_pointer_up = dispatch_a_pointer_event_for_a_device_that_supports_hover(read, PointerEventType::PointerUp, *node, chrome_widget, coordinates, screen_position, {}, button, buttons, modifiers, click_count);
 
-#if defined(AK_OS_MACOS)
     // INTEROP: Blink, WebKit, and Gecko defer changing a selection clicked for a possible drag until an uncancelled
     //          mouseup. Blink and WebKit clear non-editable selections, while Gecko collapses them to a caret.
     if (m_mousedown_preserved_selection && dispatched_pointer_up.result == PointerEventDispatchResult::RunDefaultActions)
         finish_selection_from_preserved_mousedown(*document, visual_viewport_position);
-#endif
 
     // NB: If the middle button was used to scroll, suppress click and activation behavior.
     auto click_target = target_for_click_event(m_mousedown_target, *node, dispatched_pointer_up.pointer_capture_target);
@@ -4001,19 +3995,6 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
         return;
 #endif
 
-    // A press inside an existing selection starts a drag of that selection. Check this before the focusing steps below,
-    // which may collapse the selection before a caret position can be compared with it. An Alt press starts a new
-    // selection instead, as pressing inside a draggable element with Alt does (the link a drag of which Alt suppresses).
-    if (click_count == 1 && !(modifiers & (UIEvents::KeyModifier::Mod_Shift | UIEvents::KeyModifier::Mod_Alt))) {
-        if (auto selection = document.get_selection(); selection && !selection->is_collapsed()) {
-            auto caret_position = document.caret_position_from_point(read, visual_viewport_position);
-            if (caret_position.has_value() && selection_contains_position(document, *caret_position)) {
-                m_mousedown_preserved_selection = true;
-                return;
-            }
-        }
-    }
-
     auto caret_position = prepare_mouse_selection(document, visual_viewport_position);
     if (!caret_position.has_value())
         return;
@@ -4035,12 +4016,15 @@ void EventHandler::run_mousedown_default_actions(Layout::BegunRead const& read, 
     if (user_select == CSS::UserSelect::None)
         return;
 
-#if defined(AK_OS_MACOS)
-    if (m_mousedown_target_is_drag_candidate && click_count == 1 && !(modifiers & UIEvents::KeyModifier::Mod_Shift) && selection_contains_position(document, *caret_position)) {
+    // A press inside an existing selection may start a drag of it, so leave the selection for the mouse-up (which
+    // collapses it when the press was only a click) or for the drag. An Alt press starts a new selection instead,
+    // as pressing inside a draggable element with Alt does.
+    if (m_mousedown_target_is_drag_candidate && click_count == 1
+        && !(modifiers & (UIEvents::KeyModifier::Mod_Shift | UIEvents::KeyModifier::Mod_Alt))
+        && selection_contains_position(document, *caret_position)) {
         m_mousedown_preserved_selection = true;
         return;
     }
-#endif
 
     if (!fire_selectstart_event(read, document, visual_viewport_position, caret_position, user_select))
         return;
@@ -4331,7 +4315,6 @@ static bool selection_contains_position(DOM::Document& document, Painting::Caret
     return contains_position.value();
 }
 
-#if defined(AK_OS_MACOS)
 void EventHandler::start_selection_from_preserved_mousedown(Layout::BegunRead const& read, DOM::Document& document)
 {
     m_mousedown_preserved_selection = false;
@@ -4386,7 +4369,6 @@ void EventHandler::finish_selection_from_preserved_mousedown(DOM::Document& docu
         document.set_needs_repaint(Badge<EventHandler> {}, InvalidateDisplayList::PaintCommands);
     }
 }
-#endif
 
 void EventHandler::run_activation_behavior(DOM::Node const& node, unsigned button, unsigned modifiers)
 {
