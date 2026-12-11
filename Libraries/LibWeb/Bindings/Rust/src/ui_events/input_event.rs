@@ -22,6 +22,7 @@ use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::data_transfer::DataTransfer;
 
@@ -83,7 +84,7 @@ impl InputEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: InputEventInit<'_>,
     ) -> WebIdlResult<Ref<Self>> {
@@ -131,29 +132,26 @@ impl InputEvent {
     }
 
     // https://w3c.github.io/uievents/#dom-inputevent-data
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn data(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.data.clone())
     }
 
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
-    pub(crate) fn is_composing(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_composing(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.is_composing)
     }
 
     // https://w3c.github.io/uievents/#dom-inputevent-inputtype
-    pub(crate) fn input_type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn input_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(Utf16String::from(&self.input_type))
     }
 
-    pub(crate) fn data_transfer(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DataTransfer>>> {
+    pub(crate) fn data_transfer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DataTransfer>>> {
         Ok(self.data_transfer)
     }
 
     // https://w3c.github.io/input-events/#dom-inputevent-gettargetranges
-    pub(crate) fn get_target_ranges<'vm>(
-        &self,
-        cx: &mut CallContext<'vm>,
-    ) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
+    pub(crate) fn get_target_ranges<'vm>(&self, cx: &CallContext<'vm>) -> WebIdlResult<MarkedVec<'vm, CppInterface>> {
         // getTargetRanges() returns an array of StaticRanges representing the content that the event will modify if it
         // is not canceled. The returned StaticRanges MUST cover only the code points that the browser would normally
         // replace, even if they are only part of a grapheme cluster.
@@ -173,7 +171,6 @@ impl InputEvent {
 /// ranges, StaticRange objects, C++ lends.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn web_ui_events_initialize_input_event(
-    vm: &Vm,
     event: &LentCppCell<cpp_class::Event>,
     has_data: bool,
     data: Utf16String,
@@ -181,6 +178,7 @@ pub(crate) extern "C" fn web_ui_events_initialize_input_event(
     input_type: LentUtf16FlyString<'_>,
     target_ranges: ak::Span<'_, NonNull<c_void>>,
 ) {
+    let vm = event.vm();
     InputEvent::create(
         vm,
         CppEvent::from_lent(event),

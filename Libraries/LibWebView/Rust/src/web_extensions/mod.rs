@@ -1,0 +1,18 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! WebExtensions, as the browser loads them.
+
+pub mod extension_uuids;
+pub mod ffi;
+#[cfg(test)]
+mod ffi_test_stubs;
+pub mod manifest;
+pub mod messages;
+pub mod registry;
+pub mod resource_path;
+pub mod ui_text;
+pub mod web_accessible_resources;

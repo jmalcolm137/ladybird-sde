@@ -21,8 +21,21 @@ if (NOT DEFINED CACHE{RUST_TARGET_TRIPLE})
     set(RUST_TARGET_TRIPLE "${host_triple}" CACHE INTERNAL "Rust target triple")
 endif()
 
+# SDE: Warnings are errors with the toolchain rust-toolchain.toml pins. A distribution build uses the distribution's
+# rustc, which may be newer and warn about things the pinned one does not (a method deprecated since), so with any
+# other rustc they stay warnings rather than fail a build of unchanged code.
+set(RUSTC_WARNINGS_AS_ERRORS -Dwarnings)
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../../rust-toolchain.toml" rust_toolchain_channel REGEX "^channel *= *\"")
+string(REGEX REPLACE "^channel *= *\"([^\"]*)\".*" "\\1" rust_toolchain_channel "${rust_toolchain_channel}")
+execute_process(COMMAND "${RUST_RUSTC}" --version OUTPUT_VARIABLE rustc_version_line OUTPUT_STRIP_TRAILING_WHITESPACE)
+string(REGEX MATCH "^rustc ([0-9]+\\.[0-9]+\\.[0-9]+)" _ "${rustc_version_line}")
+if (rust_toolchain_channel AND CMAKE_MATCH_1 AND NOT CMAKE_MATCH_1 STREQUAL rust_toolchain_channel)
+    message(STATUS "rustc ${CMAKE_MATCH_1} is not the pinned ${rust_toolchain_channel}; Rust warnings are not errors")
+    set(RUSTC_WARNINGS_AS_ERRORS)
+endif()
+
 # Compiler flags shared by Rust libraries, binaries, and tests.
-set(RUSTC_TARGET_FLAGS -Dwarnings ${RUSTC_TARGET_CPU_FLAGS} ${RUSTC_TARGET_FRAME_POINTER_FLAGS})
+set(RUSTC_TARGET_FLAGS ${RUSTC_WARNINGS_AS_ERRORS} ${RUSTC_TARGET_CPU_FLAGS} ${RUSTC_TARGET_FRAME_POINTER_FLAGS})
 list(JOIN RUSTC_TARGET_FLAGS " " RUSTC_TARGET_FLAGS)
 
 # import_rust_crate(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name [PANIC_UNWIND] [NO_DEFAULT_FEATURES]

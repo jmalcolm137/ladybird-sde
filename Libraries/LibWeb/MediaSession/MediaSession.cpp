@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/MediaSession/ActiveMediaSessionTracker.h>
 #include <LibWeb/MediaSession/MediaMetadata.h>
@@ -16,11 +15,12 @@ namespace Web::MediaSession {
 
 extern "C" {
 // Defined in Bindings/Rust/src/media_session/.
-MediaSession* web_rust_media_session_create(JSVM*, HTML::Window*);
+MediaSession* web_rust_media_session_create(HTML::Window*);
 MediaMetadata* web_rust_media_session_metadata(MediaSession const*);
 Bindings::MediaSessionPlaybackState web_rust_media_session_playback_state(MediaSession const*);
 bool web_rust_media_session_position_state(MediaSession const*, double* duration, double* playback_rate, double* position, i64* last_position_updated_time);
 WebIDL::CallbackType* web_rust_media_session_action_handler(MediaSession const*, Bindings::MediaSessionAction);
+void web_rust_media_session_run_action_handler(MediaSession const*, MediaSession::ActionDetails const*);
 u32 web_rust_media_session_supported_actions(MediaSession const*);
 size_t web_rust_media_metadata_title(MediaMetadata const*);
 size_t web_rust_media_metadata_artist(MediaMetadata const*);
@@ -45,7 +45,7 @@ i64 web_media_session_monotonic_now()
 
 GC::Ref<MediaSession> MediaSession::create(HTML::Window& window)
 {
-    return *web_rust_media_session_create(JS::HostABI::vm_to_abi(window.vm()), &window);
+    return *web_rust_media_session_create(&window);
 }
 
 GC::Ptr<MediaMetadata> MediaSession::metadata() const
@@ -72,6 +72,19 @@ Optional<MediaSessionPositionState> MediaSession::position_state() const
 GC::Ptr<WebIDL::CallbackType> MediaSession::action_handler(Bindings::MediaSessionAction action) const
 {
     return web_rust_media_session_action_handler(this, action);
+}
+
+// NB: Bindings/Rust/src/media_session/media_session.rs numbers the actions in this order, and lays the details out
+//     like this.
+static_assert(to_underlying(Bindings::MediaSessionAction::Voiceactivity) == 16);
+static_assert(sizeof(Bindings::MediaSessionAction) == 1);
+static_assert(offsetof(MediaSession::ActionDetails, fast_seek) == 4);
+static_assert(offsetof(MediaSession::ActionDetails, seek_offset) == 8);
+static_assert(offsetof(MediaSession::ActionDetails, seek_time) == 16);
+
+void MediaSession::run_action_handler(ActionDetails const& details) const
+{
+    web_rust_media_session_run_action_handler(this, &details);
 }
 
 Vector<Bindings::MediaSessionAction> MediaSession::supported_actions() const

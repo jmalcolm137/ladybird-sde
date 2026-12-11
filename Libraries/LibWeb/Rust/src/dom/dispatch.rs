@@ -13,6 +13,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::ControlFlow;
+use std::collections::VecDeque;
 
 use super::element_steps;
 use super::element_steps::ActivationBehaviorStep;
@@ -42,13 +43,16 @@ use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use crate::dom::element_core::BUTTON_TYPE_STATE_RESET;
+use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::html::attr_associated::ReflectedElementAttribute;
 use crate::html::attr_associated::get_the_attr_associated_element;
+use crate::html::button::is_button;
 use crate::html::button::popover_target_element;
 use crate::html::form_controls::is_disabled_form_control as is_disabled_form_control_element;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
 use crate::html::label;
+use crate::html::radio_button_group::forget_legacy_pre_activation_state;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -96,6 +100,8 @@ pub struct EventHooks {
         invocation_target_in_shadow_tree: bool,
         legacy_output_did_listeners_throw: &mut bool,
     ),
+    /// See [`listener_is_of_world_of_event`].
+    pub listener_is_of_world_of_event: unsafe extern "C" fn(event: RawEventRef, listener: RawEventListenerRef) -> bool,
     /// See [`event_listener_list_changed`].
     pub event_listener_list_changed:
         unsafe extern "C" fn(target: RawEventTargetRef, listener: RawEventListenerRef, added: bool),
@@ -112,12 +118,8 @@ pub struct EventHooks {
     pub set_touch_target_list: unsafe extern "C" fn(event: RawEventRef, touch_targets: ak::Span<'_, EventTargetMember>),
     /// See [`set_target_of_coalesced_events`].
     pub set_target_of_coalesced_events: unsafe extern "C" fn(event: RawEventRef),
-    /// See [`run_legacy_pre_activation_behavior`].
-    pub run_legacy_pre_activation_behavior: unsafe extern "C" fn(activation_target: RawEventTargetRef),
     /// See [`run_activation_behavior`].
     pub run_activation_behavior: unsafe extern "C" fn(event: RawEventRef, activation_target: RawEventTargetRef),
-    /// See [`run_legacy_canceled_activation_behavior`].
-    pub run_legacy_canceled_activation_behavior: unsafe extern "C" fn(activation_target: RawEventTargetRef),
 }
 
 /// The registered table, which C++ sets once, before any event exists, and never changes after that.
@@ -169,6 +171,19 @@ fn run_listener(
             legacy_output_did_listeners_throw,
         );
     }
+}
+
+/// Whether the callback of `listener` is of the wrapper world of `event`, which is for one world, which C++ tells as only
+/// the Rust bindings know the world of the event and of the callback.
+///
+/// Runs no script.
+fn listener_is_of_world_of_event(
+    main_thread: &mut MainThread<'_>,
+    event: EventRef,
+    listener: EventListenerRef,
+) -> bool {
+    // SAFETY: The callback is called on the main thread with a live event, and a listener a clone of a list keeps alive.
+    unsafe { (hooks(main_thread).listener_is_of_world_of_event)(event, listener) }
 }
 
 /// The steps that follow from adding `listener` to `target`'s event listener list, if `added`, or from removing it,
@@ -244,8 +259,8 @@ fn set_target_of_coalesced_events(main_thread: &mut MainThread<'_>, event: Event
 }
 
 /// An activation target of an event, with the activation behavior that Rust has for its class, if any, which the
-/// dispatch runs without asking C++ of the target's activation behavior: an element of such a class has no
-/// legacy-pre-activation or legacy-canceled-activation behavior.
+/// dispatch runs without asking C++ of the target's activation behavior: an element of such a class has the
+/// legacy-pre-activation and legacy-canceled-activation behaviors that Rust has for its class, if any.
 #[derive(Clone, Copy)]
 struct ActivationTarget {
     target: EventTargetRef,
@@ -294,6 +309,16 @@ fn run_legacy_pre_activation_behavior(
     activation_event_target: EventTargetRef,
 ) -> bool {
     if activation_target.rust_activation_behavior.is_some() {
+        if let Some((legacy_pre_activation_behavior, _)) =
+            element_steps::legacy_activation_behaviors(activation_target.target.class_id())
+        {
+            let node = activation_target
+                .target
+                .as_node()
+                .expect("only a node has activation behavior in Rust");
+            legacy_pre_activation_behavior(main_thread, node);
+            return false;
+        }
         // NB: Keep the original interactive ancestry if listeners remove or reparent the clicked node.
         let Some(label) = activation_target
             .target
@@ -304,23 +329,26 @@ fn run_legacy_pre_activation_behavior(
         };
         return label::is_interactive_descendant_event_target(main_thread, label, activation_event_target.as_node());
     }
-    // SAFETY: The callback is called on the main thread with a live target.
-    unsafe { (hooks(main_thread).run_legacy_pre_activation_behavior)(activation_target.target) };
+    // NB: No class with activation behavior in C++ has a legacy-pre-activation behavior.
     false
 }
 
-/// Whether `button`, a button element, has a form owner that it submits or resets as it is activated.
+/// Whether `button` has a form owner that it submits or resets as it is activated.
 fn button_submits_or_resets_its_form(main_thread: &MainThread<'_>, button: NodeRef) -> bool {
-    form_owner(button).is_some()
-        && (is_submit_button(main_thread, button)
-            || button
-                .element_core()
-                .expect("a button element is an element")
-                .class_state()
-                == BUTTON_TYPE_STATE_RESET)
+    form_owner(button).is_some() && (is_submit_button(main_thread, button) || is_reset_button(button))
 }
 
-/// The link above `button`, a button element, in the path of `event`, as the activation target that the button leaves
+/// Whether `button` is a button element in the Reset state or an input element in the Reset Button state.
+fn is_reset_button(button: NodeRef) -> bool {
+    let state = button.element_core().expect("a button is an element").class_state();
+    match button.class_id() {
+        NodeClassId::HTMLButtonElement => state == BUTTON_TYPE_STATE_RESET,
+        NodeClassId::HTMLInputElement => state == INPUT_TYPE_STATE_RESET_BUTTON,
+        _ => false,
+    }
+}
+
+/// The link above `button` in the path of `event`, as the activation target that the button leaves
 /// the activation to, if any: the link, or an enabled button between them that submits or resets its form.
 ///
 /// Runs no script, and leaves the tree as it is.
@@ -382,11 +410,7 @@ fn activation_target_after_listeners(
     event: EventRef,
     activation_target: ActivationTarget,
 ) -> ActivationTarget {
-    let Some(button) = activation_target
-        .target
-        .as_node()
-        .filter(|node| node.class_id() == NodeClassId::HTMLButtonElement)
-    else {
+    let Some(button) = activation_target.target.as_node().filter(|node| is_button(*node)) else {
         return activation_target;
     };
     if !event.core().bubbles() {
@@ -397,7 +421,8 @@ fn activation_target_after_listeners(
     };
     if is_disabled_form_control_element(main_thread, button)
         || button_submits_or_resets_its_form(main_thread, button)
-        || get_the_attr_associated_element(main_thread, button, ReflectedElementAttribute::CommandFor).is_some()
+        || (button.class_id() == NodeClassId::HTMLButtonElement
+            && get_the_attr_associated_element(main_thread, button, ReflectedElementAttribute::CommandFor).is_some())
         || popover_target_element(main_thread, button).is_some()
     {
         return activation_target;
@@ -430,11 +455,17 @@ fn run_activation_behavior(
 ///
 /// Can run script, allocate and change the tree.
 fn run_legacy_canceled_activation_behavior(main_thread: &mut MainThread<'_>, activation_target: ActivationTarget) {
-    if activation_target.rust_activation_behavior.is_some() {
-        return;
+    if activation_target.rust_activation_behavior.is_some()
+        && let Some((_, legacy_canceled_activation_behavior)) =
+            element_steps::legacy_activation_behaviors(activation_target.target.class_id())
+    {
+        let node = activation_target
+            .target
+            .as_node()
+            .expect("only a node has activation behavior in Rust");
+        legacy_canceled_activation_behavior(main_thread, node);
     }
-    // SAFETY: The callback is called on the main thread with a live target.
-    unsafe { (hooks(main_thread).run_legacy_canceled_activation_behavior)(activation_target.target) }
+    // NB: No class with activation behavior in C++ has a legacy-canceled-activation behavior.
 }
 
 /// What dispatch reads of the event that does not change while its path is built.
@@ -537,6 +568,13 @@ fn retarget(a: Option<EventTargetRef>, b: Option<EventTargetRef>) -> Option<Even
         // 2. Set A to A's root's host.
         a = EventTargetRef::from(a_root.host()?);
     }
+}
+
+/// https://dom.spec.whatwg.org/#retarget, for a node against a node.
+pub(crate) fn retarget_node(a: NodeRef, b: NodeRef) -> NodeRef {
+    retarget(Some(EventTargetRef::from(a)), Some(EventTargetRef::from(b)))
+        .and_then(EventTargetRef::as_node)
+        .expect("retargeting a node returns a node")
 }
 
 /// Whether `target` is a node whose root is a shadow root.
@@ -936,11 +974,18 @@ pub(crate) fn dispatch(
     //          event listeners have run, since a click listener can give the button a submit, reset, command, or
     //          popover action.
     if let Some(current_activation_target) = activation_target {
-        activation_target = Some(activation_target_after_listeners(
-            main_thread,
-            event,
-            current_activation_target,
-        ));
+        let new_activation_target = activation_target_after_listeners(main_thread, event, current_activation_target);
+        // NB: An input that leaves its activation to the link runs neither its activation behavior nor its
+        //     legacy-canceled-activation behavior, so what its legacy-pre-activation behavior saved is forgotten here.
+        if new_activation_target.target != current_activation_target.target
+            && let Some(input) = current_activation_target
+                .target
+                .as_node()
+                .filter(|node| node.class_id() == NodeClassId::HTMLInputElement)
+        {
+            forget_legacy_pre_activation_state(input);
+        }
+        activation_target = Some(new_activation_target);
     }
 
     // NB: The last target of the event, which finalizing event timing uses, is cleared by the next steps.
@@ -1173,6 +1218,14 @@ fn inner_invoke(
             return ControlFlow::Continue(());
         }
 
+        // NB: An event that reports an exception or a promise rejection of script of one wrapper world is not
+        //     dispatched to the listeners of any other world, so that script of a world never sees what script of
+        //     another world threw or rejected with. Such a listener is skipped as one of another type would be, before
+        //     anything of invoking it happens, such as removing a listener whose once is true.
+        if event.core().is_for_one_world() && !listener_is_of_world_of_event(main_thread, event, listener) {
+            return ControlFlow::Continue(());
+        }
+
         // 2. Set found to true.
         found = true;
 
@@ -1267,49 +1320,40 @@ pub unsafe extern "C" fn rust_dom_dispatch(
     .as_ptr()
 }
 
-/// Where C++ puts a target of the composed path of an event: before or after the targets it already has.
-#[repr(u8)]
+/// Where a target goes in the composed path of an event: before or after the targets it already has.
 #[derive(Clone, Copy)]
-pub enum ComposedPathPosition {
+enum ComposedPathPosition {
     Prepend,
     Append,
 }
 
-/// Hands each target of the composed path of `event` to `add`, which puts it at `position` in `composed_path`.
+/// The composed path of `event`, whose targets the event keeps alive for as long as it is not dispatched anew.
 /// https://dom.spec.whatwg.org/#dom-event-composedpath
 ///
 /// # Safety
 ///
-/// The event must be live, `add` must not run script or change the event, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_event_composed_path(
-    event: &EventCell,
-    composed_path: *mut core::ffi::c_void,
-    add: unsafe extern "C" fn(
-        composed_path: *mut core::ffi::c_void,
-        target: RawEventTargetRef,
-        position: ComposedPathPosition,
-    ),
-) {
+/// The event must be live, and the call must be made on the main thread.
+pub(crate) unsafe fn event_composed_path(event: &EventCell) -> VecDeque<EventTargetRef> {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     // SAFETY: The event is live.
     let event = unsafe { EventRef::from_cell(event, &main_thread) };
-    // NB: Each target is read from the path anew before it is handed to C++, which keeps it alive in the composed path.
-    let add = |target: EventTargetRef, position: ComposedPathPosition| {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { add(composed_path, target, position) };
+
+    // 1. Let composedPath be an empty list.
+    let mut composed_path = VecDeque::new();
+    let mut add = |target: EventTargetRef, position: ComposedPathPosition| match position {
+        ComposedPathPosition::Prepend => composed_path.push_front(target),
+        ComposedPathPosition::Append => composed_path.push_back(target),
     };
     // SAFETY: The event is alive, which keeps the targets of its path alive.
     let invocation_target = |index: usize| unsafe { event.core().path().items()[index].invocation_target() };
 
-    // 1. Let composedPath be an empty list.
     // 2. Let path be this’s path.
     let path_size = event.core().path().items().len();
 
     // 3. If path is empty, then return composedPath.
     if path_size == 0 {
-        return;
+        return composed_path;
     }
 
     // 4. Let currentTarget be this’s currentTarget attribute value.
@@ -1430,6 +1474,7 @@ pub unsafe extern "C" fn rust_dom_event_composed_path(
     }
 
     // 17. Return composedPath.
+    composed_path
 }
 
 /// The "get the parent" of `target` given an event that is not being dispatched, whose path's first invocation target

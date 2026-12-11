@@ -52,14 +52,15 @@ public:
 
     static ErrorOr<NonnullOwnPtr<File>> open(StringView filename, OpenMode, mode_t = 0644);
     static ErrorOr<NonnullOwnPtr<File>> adopt_handle(Handle, OpenMode, ShouldCloseFileDescriptor = ShouldCloseFileDescriptor::Yes);
-    static ErrorOr<NonnullOwnPtr<File>> adopt_fd(int fd, OpenMode, ShouldCloseFileDescriptor = ShouldCloseFileDescriptor::Yes);
 
 #if !defined(AK_OS_WINDOWS)
+    static ErrorOr<NonnullOwnPtr<File>> adopt_fd(int fd, OpenMode, ShouldCloseFileDescriptor = ShouldCloseFileDescriptor::Yes);
     static ErrorOr<NonnullOwnPtr<File>> open_regular_file_or_directory(StringView canonical_path);
 #endif
 
     static ErrorOr<NonnullOwnPtr<File>> standard_input();
     static ErrorOr<NonnullOwnPtr<File>> standard_output();
+    static ErrorOr<NonnullOwnPtr<File>> standard_error();
     File(File&& other) { operator=(move(other)); }
 
     File& operator=(File&& other)
@@ -86,11 +87,14 @@ public:
 
     ErrorOr<struct stat> stat() const;
 
+    ErrorOr<bool> try_lock_until_closed();
+
     static ErrorOr<struct stat> stat(StringView path);
     static ErrorOr<struct stat> fstat(Handle const&);
-    static ErrorOr<struct stat> fstat(int fd);
 
 #if !defined(AK_OS_WINDOWS)
+    static ErrorOr<struct stat> fstat(int fd);
+
     // Sets the blocking mode of the file. If blocking mode is disabled, reads
     // will fail with EAGAIN when there's no data available to read, and writes
     // will fail with EAGAIN when the data cannot be written without blocking
@@ -102,6 +106,7 @@ public:
     Handle const& handle() const { return m_handle; }
     [[nodiscard]] Handle leak_handle() { return move(m_handle); }
 
+#if !defined(AK_OS_WINDOWS)
     int leak_fd()
     {
         m_should_close_file_descriptor = ShouldCloseFileDescriptor::No;
@@ -109,6 +114,7 @@ public:
     }
 
     int fd() const;
+#endif
 
     virtual ~File() override
     {

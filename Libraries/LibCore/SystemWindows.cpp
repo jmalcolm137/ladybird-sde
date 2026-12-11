@@ -17,7 +17,6 @@
 #include <AK/Checked.h>
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
-#include <LibCore/MappedFile.h>
 #include <LibCore/Process.h>
 #include <LibCore/SocketAddress.h>
 #include <LibCore/System.h>
@@ -28,8 +27,6 @@
 #include <ws2tcpip.h>
 
 namespace Core::System {
-
-int windows_socketpair(SOCKET socks[2], int make_overlapped);
 
 ErrorOr<void> set_socket_blocking(SocketHandle::NativeType socket, bool enabled)
 {
@@ -81,16 +78,6 @@ ErrorOr<void> commit_memory(void* address, size_t size, [[maybe_unused]] MemoryT
     return {};
 }
 
-ErrorOr<void> protect_memory_readonly(void* address, size_t size)
-{
-    if (size == 0)
-        return {};
-    DWORD previous_protection;
-    if (!VirtualProtect(address, size, PAGE_READONLY, &previous_protection))
-        return Error::from_windows_error();
-    return {};
-}
-
 ErrorOr<void> decommit_memory(void* address, size_t size, [[maybe_unused]] MemoryTag tag)
 {
     if (size == 0)
@@ -112,21 +99,6 @@ ErrorOr<void> release_address_space(void* address, size_t size)
 int getpid()
 {
     return GetCurrentProcessId();
-}
-
-ErrorOr<int> dup(int handle)
-{
-    if (handle < 0) {
-        return Error::from_windows_error(ERROR_INVALID_HANDLE);
-    }
-    // NB: Winsock has a call of its own for copying a socket, which opens the process that the copy is for by its ID.
-    //     A process in a sandbox may be kept from opening anything that way, itself included. A socket is a handle like
-    //     any other, though, and Winsock takes up a handle to a socket that it has not seen before the first time it is
-    //     used, as it does for the sockets that a process inherits or is handed.
-    HANDLE new_handle = 0;
-    if (!DuplicateHandle(GetCurrentProcess(), to_handle(handle), GetCurrentProcess(), &new_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return Error::from_windows_error();
-    return to_fd(new_handle);
 }
 
 ErrorOr<void> bind(SocketHandle::NativeType sockfd, struct sockaddr const* name, socklen_t name_size)
@@ -216,18 +188,6 @@ ErrorOr<void> setsockopt(SocketHandle::NativeType sockfd, int level, int option,
     if (::setsockopt(sockfd, level, option, static_cast<char const*>(value), value_size) == SOCKET_ERROR)
         return Error::from_windows_error();
     return {};
-}
-
-ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol)
-{
-    if (domain != AF_LOCAL || type != SOCK_STREAM || protocol != 0)
-        return Error::from_string_literal("Unsupported argument value");
-
-    SOCKET socks[2] = {};
-    if (windows_socketpair(socks, true))
-        return Error::from_windows_error();
-
-    return Array<SocketHandle, 2> { SocketHandle::adopt(socks[0]), SocketHandle::adopt(socks[1]) };
 }
 
 // A security descriptor that admits only the user this process runs as, where the default would let every user on
@@ -336,6 +296,73 @@ ErrorOr<Array<Handle, 2>> duplex_pipe()
     return Array<Handle, 2> { Handle::adopt(server, Handle::IO::Overlapped), Handle::adopt(client, Handle::IO::Overlapped) };
 }
 
+extern "C" NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE, ULONG, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, PLARGE_INTEGER);
+
+#ifndef FILE_PIPE_BYTE_STREAM_TYPE
+#    define FILE_PIPE_BYTE_STREAM_TYPE 0x00000000
+#endif
+#ifndef FILE_PIPE_BYTE_STREAM_MODE
+#    define FILE_PIPE_BYTE_STREAM_MODE 0x00000000
+#endif
+#ifndef FILE_PIPE_QUEUE_OPERATION
+#    define FILE_PIPE_QUEUE_OPERATION 0x00000000
+#endif
+
+static ErrorOr<HANDLE> named_pipe_root()
+{
+    struct Root {
+        HANDLE handle { nullptr };
+        NTSTATUS status { STATUS_SUCCESS };
+    };
+    static Root const s_root = [] {
+        static constexpr wchar_t root_name[] = L"\\Device\\NamedPipe\\";
+        UNICODE_STRING name {
+            .Length = sizeof(root_name) - sizeof(wchar_t),
+            .MaximumLength = sizeof(root_name),
+            .Buffer = const_cast<PWSTR>(root_name),
+        };
+        OBJECT_ATTRIBUTES attributes {};
+        InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, nullptr, nullptr);
+        IO_STATUS_BLOCK io_status {};
+        Root root;
+        root.status = NtOpenFile(&root.handle, GENERIC_READ | SYNCHRONIZE, &attributes, &io_status, FILE_SHARE_READ | FILE_SHARE_WRITE, 0);
+        return root;
+    }();
+    if (!NT_SUCCESS(s_root.status))
+        return Error::from_windows_error(RtlNtStatusToDosError(s_root.status));
+    return s_root.handle;
+}
+
+ErrorOr<Array<Handle, 2>> unnamed_pipe(PipeDirection direction, size_t buffer_size)
+{
+    auto* root = TRY(named_pipe_root());
+    auto quota = static_cast<ULONG>(min(buffer_size, static_cast<size_t>(NumericLimits<ULONG>::max())));
+    bool is_duplex = direction == PipeDirection::Duplex;
+
+    UNICODE_STRING no_name {};
+    OBJECT_ATTRIBUTES attributes {};
+    InitializeObjectAttributes(&attributes, &no_name, OBJ_CASE_INSENSITIVE, root, nullptr);
+    IO_STATUS_BLOCK io_status {};
+    LARGE_INTEGER default_timeout { .QuadPart = -120 * 10'000'000LL };
+
+    HANDLE server = nullptr;
+    ULONG server_access = is_duplex ? GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE : GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    ULONG server_share = is_duplex ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
+    auto status = NtCreateNamedPipeFile(&server, server_access, &attributes, &io_status, server_share, FILE_CREATE, 0, FILE_PIPE_BYTE_STREAM_TYPE, FILE_PIPE_BYTE_STREAM_MODE, FILE_PIPE_QUEUE_OPERATION, 1, is_duplex ? quota : 0, quota, &default_timeout);
+    if (!NT_SUCCESS(status))
+        return Error::from_windows_error(RtlNtStatusToDosError(status));
+    auto server_end = Handle::adopt(server, Handle::IO::Overlapped);
+
+    InitializeObjectAttributes(&attributes, &no_name, OBJ_CASE_INSENSITIVE, server, nullptr);
+    HANDLE client = nullptr;
+    ULONG client_access = is_duplex ? GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE : GENERIC_READ | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+    status = NtOpenFile(&client, client_access, &attributes, &io_status, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_NON_DIRECTORY_FILE);
+    if (!NT_SUCCESS(status))
+        return Error::from_windows_error(RtlNtStatusToDosError(status));
+
+    return Array<Handle, 2> { Handle::adopt(client, Handle::IO::Overlapped), move(server_end) };
+}
+
 ErrorOr<void> sleep_ms(u32 milliseconds)
 {
     Sleep(milliseconds);
@@ -361,13 +388,6 @@ u64 physical_memory_bytes()
 ErrorOr<ByteString> current_executable_path()
 {
     return TRY(Process::get_name()).to_byte_string();
-}
-
-ErrorOr<void> set_close_on_exec(int handle, bool enabled)
-{
-    if (!SetHandleInformation(to_handle(handle), HANDLE_FLAG_INHERIT, enabled ? 0 : HANDLE_FLAG_INHERIT))
-        return Error::from_windows_error();
-    return {};
 }
 
 ErrorOr<void> set_close_on_exec(Handle const& handle, bool enabled)
@@ -433,18 +453,18 @@ ErrorOr<Handle> open_socket_poller()
     return Handle::adopt(poller, Handle::IO::Overlapped);
 }
 
-ErrorOr<bool> isatty(int handle)
+ErrorOr<bool> isatty(Handle const& handle)
 {
     // GetFileType() cannot answer this: it reports FILE_TYPE_CHAR for every character device, including NUL.
     // Only real consoles have a console mode.
     DWORD mode = 0;
-    return GetConsoleMode(to_handle(handle), &mode) != 0;
+    return GetConsoleMode(handle.native(), &mode) != 0;
 }
 
-ErrorOr<TerminalSize> terminal_size(int fd)
+ErrorOr<TerminalSize> terminal_size(Handle const& handle)
 {
     CONSOLE_SCREEN_BUFFER_INFO info {};
-    if (!GetConsoleScreenBufferInfo(to_handle(fd), &info))
+    if (!GetConsoleScreenBufferInfo(handle.native(), &info))
         return Error::from_windows_error();
     return TerminalSize {
         static_cast<size_t>(info.srWindow.Right - info.srWindow.Left + 1),
@@ -452,12 +472,12 @@ ErrorOr<TerminalSize> terminal_size(int fd)
     };
 }
 
-ErrorOr<void> enable_ansi_escape_sequence_processing(int fd)
+ErrorOr<void> enable_ansi_escape_sequence_processing(Handle const& handle)
 {
     DWORD mode = 0;
-    if (!GetConsoleMode(to_handle(fd), &mode))
+    if (!GetConsoleMode(handle.native(), &mode))
         return Error::from_windows_error();
-    if (!SetConsoleMode(to_handle(fd), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    if (!SetConsoleMode(handle.native(), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
         return Error::from_windows_error();
     return {};
 }
@@ -484,18 +504,6 @@ ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servnam
         TRY(addresses.try_append(*result));
 
     return AddressInfoVector { move(addresses), results };
-}
-
-ErrorOr<size_t> transfer_file_through_socket(int source_fd, SocketHandle::NativeType target_socket, size_t source_offset, size_t source_length)
-{
-    // FIXME: We could use TransmitFile (https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
-    //        here. But in order to transmit a subset of the file, we have to use overlapped IO.
-
-    if (!AK::is_within_range<off_t>(source_offset))
-        return Error::from_errno(EOVERFLOW);
-
-    auto mapped_file = TRY(MappedFile::map_from_fd_range_and_close(TRY(dup(source_fd)), {}, static_cast<off_t>(source_offset), source_length));
-    return send(target_socket, mapped_file->bytes(), 0);
 }
 
 }

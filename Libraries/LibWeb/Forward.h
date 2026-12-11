@@ -15,7 +15,6 @@
 #include <LibGfx/Forward.h>
 #include <LibHTTP/Forward.h>
 #include <LibIPC/Forward.h>
-#include <LibJS/Forward.h>
 #include <LibURL/Forward.h>
 #include <LibWeb/Bindings/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
@@ -56,8 +55,6 @@ GC_UNTRACED_CAPTURE(URL::Origin);
 namespace Web {
 
 class AutoScrollHandler;
-class DragAndDropEventHandler;
-class ElementResizeAction;
 class EventHandler;
 class MiddleButtonScrollHandler;
 class InputEventsTarget;
@@ -65,7 +62,7 @@ class Page;
 class PageClient;
 class Resource;
 class ResourceLoader;
-class XMLDocumentBuilder;
+class XMLParser;
 
 enum class InvalidateDisplayList;
 enum class TraversalDecision;
@@ -175,7 +172,6 @@ class MediaStreamTrack;
 
 namespace Web::WebRTC {
 
-class RTCCertificate;
 class RTCDataChannel;
 class RTCEncodedAudioFrame;
 class RTCEncodedVideoFrame;
@@ -427,6 +423,14 @@ struct ParsingParams;
 
 }
 
+namespace Web::DOM::RustFFI {
+
+enum class SelectionAlteration : u8;
+enum class SelectionDirection : u8;
+enum class SelectionGranularity : u8;
+
+}
+
 namespace Web::DOM {
 
 class AbortController;
@@ -499,11 +503,6 @@ class DocumentTranslator;
 namespace Web::Editing {
 
 class EditCommand;
-class EditingHistory;
-class SpellCheckController;
-class SpellingMarkers;
-class WritingSuggestionController;
-class UndoStep;
 enum class HistoryAction : u8;
 
 }
@@ -567,8 +566,6 @@ class Request;
 class Response;
 class ResponseView;
 
-struct BodyWithType;
-
 }
 
 namespace Web::FileAPI {
@@ -602,6 +599,12 @@ class DOMPointReadOnly;
 class DOMRect;
 class DOMRectList;
 class DOMRectReadOnly;
+
+}
+
+namespace Web::HTML::Parser {
+
+struct EndState;
 
 }
 
@@ -692,8 +695,6 @@ class HTMLOutputElement;
 class HTMLParagraphElement;
 class HTMLParamElement;
 class HTMLParser;
-class HTMLParserEndState;
-class SpeculativeHTMLParser;
 class HTMLPictureElement;
 class HTMLPreElement;
 class HTMLProgressElement;
@@ -722,9 +723,6 @@ class HTMLUnknownElement;
 class HTMLVideoElement;
 class ImageBitmap;
 class ImageBitmapRenderingContext;
-class ImageData;
-class ImageRequest;
-class ListOfAvailableImages;
 class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
@@ -740,7 +738,6 @@ struct NavigationAPIMethodTracker;
 class NavigationObserver;
 class Navigator;
 class OffscreenCanvas;
-class OffscreenCanvasRenderingContext2D;
 class PluginArray;
 class PreloadEntry;
 struct PreloadKey;
@@ -749,6 +746,7 @@ class RemoteNavigable;
 class RemoteWindow;
 class Sanitizer;
 class SanitizerConfiguration;
+class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;
 class SharedResourceRequest;
@@ -760,8 +758,6 @@ class Timer;
 class TimeRanges;
 class UserActivation;
 class UserScrollGestureHold;
-class ValidityState;
-class VideoPlaybackQuality;
 class VideoTrack;
 class VideoTrackList;
 class VisibilityStateEntry;
@@ -770,7 +766,6 @@ class WindowEnvironmentSettingsObject;
 class WindowProxy;
 class Worker;
 class WorkerAgentParent;
-class WorkerDebugConsoleClient;
 class WorkerEnvironmentSettingsObject;
 class WorkerGlobalScope;
 class Worklet;
@@ -779,7 +774,6 @@ class WorkletGlobalScope;
 class WorkerLocation;
 class WorkerNavigator;
 
-using CanvasColorType = Bindings::CanvasColorType;
 using CanvasDirection = Bindings::CanvasDirection;
 using CanvasLineCap = Bindings::CanvasLineCap;
 using CanvasLineJoin = Bindings::CanvasLineJoin;
@@ -793,7 +787,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct DeserializedTransferRecord;
 struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
@@ -801,7 +794,6 @@ struct PreparedNavigation;
 struct PaintConfig;
 struct PolicyContainer;
 struct SourceSnapshotParams;
-struct ToggleTaskTracker;
 
 }
 
@@ -878,7 +870,6 @@ class MediaSession;
 namespace Web::MediaSourceExtensions {
 
 class MediaSource;
-class MediaSourceHandle;
 
 }
 
@@ -967,7 +958,10 @@ class Selection;
 
 namespace Web::ServiceWorker {
 
+struct CacheStorageRequest;
+
 class CacheStorage;
+class Clients;
 class ServiceWorker;
 class ServiceWorkerContainer;
 class ServiceWorkerRegistration;
@@ -989,7 +983,6 @@ namespace Web::Streams {
 class ReadableStream;
 class ReadableStreamDefaultReader;
 class ReadRequest;
-class TransformStream;
 class WritableStream;
 
 }
@@ -1004,20 +997,12 @@ namespace Web::SVG {
 
 class Path;
 class SMILTimeContainer;
-class SVGAnimatedEnumeration;
-class SVGAnimatedInteger;
-class SVGAnimatedLength;
-class SVGAnimatedLengthList;
-class SVGAnimatedNumber;
-class SVGAnimatedNumberList;
-class SVGAnimatedRect;
 class SVGAnimateElement;
 class SVGAnimateMotionElement;
 class SVGAnimationElement;
 class SVGCircleElement;
 class SVGClipPathElement;
 class SVGComponentTransferFunctionElement;
-class SVGDecodedImageData;
 class SVGDefsElement;
 class SVGDescElement;
 class SVGElement;
@@ -1037,7 +1022,6 @@ class SVGFEImageElement;
 class SVGFEMorphologyElement;
 class SVGFETurbulenceElement;
 class SVGFilterElement;
-class SVGFitToViewBox;
 class SVGForeignObjectElement;
 class SVGGElement;
 class SVGGeometryElement;
@@ -1070,12 +1054,6 @@ namespace Web::UIEvents {
 struct MouseEventData;
 class Touch;
 class UIEvent;
-
-}
-
-namespace Web::DOMURL {
-
-class URLSearchParams;
 
 }
 
@@ -1126,16 +1104,13 @@ class WebGLRenderingContextBase;
 
 namespace Web::WebIDL {
 
-class ArrayBufferView;
-class BufferSource;
 class CallbackType;
 class DOMException;
-class ObservableArray;
 
 template<typename ValueType>
 class ExceptionOr;
 
-using Promise = JS::PromiseCapability;
+class Promise;
 
 }
 

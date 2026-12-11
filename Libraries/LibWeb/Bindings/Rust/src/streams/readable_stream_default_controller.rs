@@ -12,7 +12,8 @@ use core::cell::Cell;
 use libjs_rust::api::{DeferGc, GcRefCell, Throw, Trace, Value, Vm};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::promise::{WebIdlPromise, create_resolved_promise, exception_value, react_to_promise};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::streams::algorithms::{CancelAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm};
 use crate::streams::queue_with_sizes::QueueWithSizes;
@@ -94,13 +95,13 @@ impl ReadableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#rs-default-controller-desired-size
-    pub(crate) fn desired_size(this: &Ref<Self>, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn desired_size(this: &Ref<Self>, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         // 1. Return ! ReadableStreamDefaultControllerGetDesiredSize(this).
         Ok(readable_stream_default_controller_get_desired_size(*this))
     }
 
     // https://streams.spec.whatwg.org/#rs-default-controller-close
-    pub(crate) fn close(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn close(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If ! ReadableStreamDefaultControllerCanCloseOrEnqueue(this) is false, throw a TypeError exception.
         if !readable_stream_default_controller_can_close_or_enqueue(*this) {
             return Err(Exception::type_error("Stream is not closable"));
@@ -112,7 +113,12 @@ impl ReadableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#rs-default-controller-enqueue
-    pub(crate) fn enqueue(this: &Ref<Self>, cx: &mut CallContext, chunk: Option<Value>) -> WebIdlResult<()> {
+    pub(crate) fn enqueue<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        chunk: Option<world::Value<'w>>,
+    ) -> WebIdlResult<()> {
+        let chunk = chunk.map(world::Value::raw);
         // 1. If ! ReadableStreamDefaultControllerCanCloseOrEnqueue(this) is false, throw a TypeError exception.
         if !readable_stream_default_controller_can_close_or_enqueue(*this) {
             return Err(Exception::type_error("Cannot enqueue chunk to stream"));
@@ -123,14 +129,19 @@ impl ReadableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#rs-default-controller-error
-    pub(crate) fn error(this: &Ref<Self>, cx: &mut CallContext, e: Option<Value>) -> WebIdlResult<()> {
+    pub(crate) fn error<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        e: Option<world::Value<'w>>,
+    ) -> WebIdlResult<()> {
+        let e = e.map(world::Value::raw);
         // 1. Perform ! ReadableStreamDefaultControllerError(this, e).
         readable_stream_default_controller_error(cx, *this, e.unwrap_or(Value::UNDEFINED));
         Ok(())
     }
 
     // https://streams.spec.whatwg.org/#rs-default-controller-private-cancel
-    pub(crate) fn cancel_steps(this: Ref<Self>, cx: &CallContext, reason: Value) -> WebIdlPromise {
+    pub(crate) fn cancel_steps(this: Ref<Self>, cx: &CallContext, reason: Value) -> StoredPromise {
         // 1. Perform ! ResetQueue(this).
         this.queue.reset_queue(cx.vm());
 
@@ -226,9 +237,8 @@ pub(crate) fn readable_stream_default_controller_call_pull_if_needed(
         .expect("a controller that pulls has a pull algorithm");
     let pull_promise = pull_algorithm.run(&controller.stream().context(vm));
 
-    react_to_promise(
+    pull_promise.react(
         vm,
-        pull_promise,
         controller,
         // 7. Upon fulfillment of pullPromise,
         Some(|cx, controller, _| {
@@ -243,13 +253,13 @@ pub(crate) fn readable_stream_default_controller_call_pull_if_needed(
                 // 2. Perform ! ReadableStreamDefaultControllerCallPullIfNeeded(controller).
                 readable_stream_default_controller_call_pull_if_needed(cx, controller);
             }
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 8. Upon rejection of pullPromise with reason e,
         Some(|cx, controller, error| {
             // 1. Perform ! ReadableStreamDefaultControllerError(controller, e).
-            readable_stream_default_controller_error(cx, controller, error);
-            Ok(Value::UNDEFINED)
+            readable_stream_default_controller_error(cx, controller, error.raw());
+            Ok(world::Value::UNDEFINED)
         }),
     );
 }
@@ -512,14 +522,13 @@ pub(crate) fn set_up_readable_stream_default_controller(
     )));
 
     // 9. Let startResult be the result of performing startAlgorithm. (This might throw an exception.)
-    let start_result = start_algorithm.run()?;
+    let start_result = start_algorithm.run(cx.vm())?;
 
     // 10. Let startPromise be a promise resolved with startResult.
-    let start_promise = create_resolved_promise(vm, cx.realm(), start_result);
+    let start_promise = StoredPromise::create_resolved(vm, cx.realm(), start_result);
 
-    react_to_promise(
+    start_promise.react(
         vm,
-        start_promise,
         controller,
         // 11. Upon fulfillment of startPromise,
         Some(|cx, controller, _| {
@@ -534,13 +543,13 @@ pub(crate) fn set_up_readable_stream_default_controller(
 
             // 4. Perform ! ReadableStreamDefaultControllerCallPullIfNeeded(controller).
             readable_stream_default_controller_call_pull_if_needed(cx, controller);
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 12. Upon rejection of startPromise with reason r,
         Some(|cx, controller, reason| {
             // 1. Perform ! ReadableStreamDefaultControllerError(controller, r).
-            readable_stream_default_controller_error(cx, controller, reason);
-            Ok(Value::UNDEFINED)
+            readable_stream_default_controller_error(cx, controller, reason.raw());
+            Ok(world::Value::UNDEFINED)
         }),
     );
     Ok(())
@@ -548,7 +557,7 @@ pub(crate) fn set_up_readable_stream_default_controller(
 
 // https://streams.spec.whatwg.org/#set-up-readable-stream-default-controller-from-underlying-source
 pub(crate) fn set_up_readable_stream_default_controller_from_underlying_source(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<ReadableStream>,
     underlying_source: Value,
     underlying_source_dict: UnderlyingSource,
@@ -573,8 +582,10 @@ pub(crate) fn set_up_readable_stream_default_controller_from_underlying_source(
     if let Some(start) = underlying_source_dict.start {
         start_algorithm = StartAlgorithm::Callback {
             start,
-            this_value: underlying_source,
-            controller: ReadableStreamController::ReadableStreamDefaultController(controller).to_js(cx),
+            this_value: underlying_source.into(),
+            controller: ReadableStreamController::ReadableStreamDefaultController(controller)
+                .to_js(cx)
+                .into(),
         };
     }
 
@@ -584,7 +595,7 @@ pub(crate) fn set_up_readable_stream_default_controller_from_underlying_source(
     if let Some(pull) = underlying_source_dict.pull {
         pull_algorithm = PullAlgorithm::Callback {
             pull,
-            underlying_source,
+            underlying_source: underlying_source.into(),
             controller: ReadableStreamController::ReadableStreamDefaultController(controller),
         };
     }
@@ -595,7 +606,7 @@ pub(crate) fn set_up_readable_stream_default_controller_from_underlying_source(
     if let Some(cancel) = underlying_source_dict.cancel {
         cancel_algorithm = CancelAlgorithm::Callback {
             cancel,
-            this_value: underlying_source,
+            this_value: underlying_source.into(),
         };
     }
 

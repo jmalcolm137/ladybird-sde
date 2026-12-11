@@ -5,8 +5,6 @@
  */
 
 #include <AK/Utf16String.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibWeb/Bindings/RustSerialization.h>
 #include <LibWeb/CSS/StyleSheetList.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
@@ -17,6 +15,8 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
+#include <LibWeb/HTML/CustomElements/CustomStateSet.h>
+#include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 
 // NB: The engine functions that the Rust bindings of the members that several node interfaces share, those of the
@@ -38,6 +38,9 @@ enum class NodeObject : u8 {
     CustomElementRegistry,
     StyleSheets,
     Children,
+    ChildNodes,
+    Labels,
+    CustomStateSet,
 };
 
 // The collections of the elements of a node that web_dom_node_collection() makes.
@@ -48,21 +51,14 @@ enum class NodeCollection : u8 {
     Name,
 };
 
-static JSCompletion completion_of(JS::VM& vm, WebIDL::ExceptionOr<JS::Value> result)
-{
-    return Bindings::completion_to_abi(*vm.current_realm(), move(result));
-}
-
 extern "C" {
 
 // Called by the Rust bindings of the node interfaces.
 Element* web_dom_node_element(Node*, NodeElement);
 void* web_dom_node_object(Node*, NodeObject);
 GC::Cell* web_dom_node_collection(Node*, NodeCollection, bool has_first, FlatPtr first, FlatPtr second);
-JSValue web_dom_node_adopted_style_sheets(Node*);
-JSCompletion web_dom_node_set_adopted_style_sheets(Node*, JSValue);
-JSCompletion web_dom_parent_node_move_before(Node*, Node* node, Node* child);
-JSCompletion web_dom_parent_node_query_selector(Node*, FlatPtr selectors, bool all, GC::Cell** result);
+bool web_dom_parent_node_move_before(RustFFI::HookException*, Node*, Node* node, Node* child);
+bool web_dom_parent_node_query_selector(RustFFI::HookException*, Node*, FlatPtr selectors, bool all, GC::Cell** result);
 Element* web_dom_node_element_from_point(Node*, double x, double y);
 void web_dom_node_elements_from_point(Node*, double x, double y, void* context, void (*append)(void*, Element*));
 
@@ -86,11 +82,8 @@ void web_dom_node_elements_from_point(Node* node, double x, double y, void* cont
 
 Element* web_dom_node_element(Node* node, NodeElement which)
 {
-    if (which == NodeElement::AssignedSlot) {
-        if (auto* element = as_if<Element>(*node))
-            return element->assigned_slot().ptr();
-        return as<Text>(*node).assigned_slot().ptr();
-    }
+    if (which == NodeElement::AssignedSlot)
+        return SlottableMixin::assigned_slot(*node).ptr();
     if (auto* document = as_if<Document>(*node)) {
         switch (which) {
         case NodeElement::Active:
@@ -133,6 +126,12 @@ void* web_dom_node_object(Node* node, NodeObject which)
         return Bindings::style_sheets(as<ShadowRoot>(*node)).ptr();
     case NodeObject::Children:
         return as<ParentNode>(*node).children().ptr();
+    case NodeObject::ChildNodes:
+        return node->child_nodes().ptr();
+    case NodeObject::Labels:
+        return as<HTML::HTMLElement>(*node).labels().ptr();
+    case NodeObject::CustomStateSet:
+        return static_cast<Bindings::RustInterfaceCell*>(&as<Element>(*node).ensure_custom_state_set());
     }
     VERIFY_NOT_REACHED();
 }
@@ -157,51 +156,29 @@ GC::Cell* web_dom_node_collection(Node* node, NodeCollection which, bool has_fir
     VERIFY_NOT_REACHED();
 }
 
-JSValue web_dom_node_adopted_style_sheets(Node* node)
-{
-    if (auto* document = as_if<Document>(*node))
-        return JS::HostABI::value_to_abi(Bindings::adopted_style_sheets(*document));
-    return JS::HostABI::value_to_abi(Bindings::adopted_style_sheets(as<ShadowRoot>(*node)));
-}
-
-JSCompletion web_dom_node_set_adopted_style_sheets(Node* node, JSValue value)
-{
-    auto new_value = JS::HostABI::value_from_abi(value);
-    auto result = [&] {
-        if (auto* document = as_if<Document>(*node))
-            return Bindings::set_adopted_style_sheets(*document, new_value);
-        return Bindings::set_adopted_style_sheets(as<ShadowRoot>(*node), new_value);
-    }();
-    if (result.is_exception())
-        return completion_of(node->vm(), result.release_error());
-    return completion_of(node->vm(), JS::js_undefined());
-}
-
-JSCompletion web_dom_parent_node_move_before(Node* parent, Node* node, Node* child)
+bool web_dom_parent_node_move_before(RustFFI::HookException* exception, Node* parent, Node* node, Node* child)
 {
     auto result = as<ParentNode>(*parent).move_before(*node, child);
-    if (result.is_exception())
-        return completion_of(parent->vm(), result.release_error());
-    return completion_of(parent->vm(), JS::js_undefined());
+    return completed_normally(*exception, result);
 }
 
-JSCompletion web_dom_parent_node_query_selector(Node* node, FlatPtr raw_selectors, bool all, GC::Cell** result)
+bool web_dom_parent_node_query_selector(RustFFI::HookException* exception, Node* node, FlatPtr raw_selectors, bool all, GC::Cell** result)
 {
     *result = nullptr;
     auto& parent_node = as<ParentNode>(*node);
     auto selectors = Utf16String::from_raw(raw_selectors);
     if (all) {
         auto node_list = parent_node.query_selector_all(selectors);
-        if (node_list.is_exception())
-            return completion_of(node->vm(), node_list.release_error());
+        if (!completed_normally(*exception, node_list))
+            return false;
         *result = node_list.release_value().ptr();
     } else {
         auto element = parent_node.query_selector(selectors);
-        if (element.is_exception())
-            return completion_of(node->vm(), element.release_error());
+        if (!completed_normally(*exception, element))
+            return false;
         *result = element.release_value().ptr();
     }
-    return completion_of(node->vm(), JS::js_undefined());
+    return true;
 }
 }
 

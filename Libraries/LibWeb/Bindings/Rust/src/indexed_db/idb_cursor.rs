@@ -17,6 +17,7 @@ use libjs_rust::api::{Gc, GcRefCell, Realm, ThrowCompletionOr, Trace, Value, Vm}
 
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::html::structured_serialize::structured_serialize_for_storage;
 use crate::indexed_db::idb_cursor_with_value::IDBCursorWithValue;
@@ -78,7 +79,7 @@ impl From<CursorSourceHandle> for IDBRequestSource {
 struct CachedKeyValue {
     #[gc(untraced)]
     key: Option<Rc<Key>>,
-    value: Value,
+    value: StoredValue,
 }
 
 // https://w3c.github.io/IndexedDB/#cursor-interface
@@ -92,7 +93,7 @@ pub(crate) struct IDBCursor {
     // A cursor has a key and a value which represent the key and the value of the last iterated record.
     #[gc(untraced)]
     key: RefCell<Option<Rc<Key>>>,
-    value: Cell<Option<Value>>,
+    value: Cell<Option<StoredValue>>,
 
     // A cursor has a position within its range.
     #[gc(untraced)]
@@ -133,7 +134,7 @@ pub(crate) struct IDBCursor {
     // NB: What an iteration found, which the cursor takes on just before its request's success event fires.
     #[gc(untraced)]
     found: RefCell<Option<Option<IteratedRecord>>>,
-    found_value: Cell<Option<Value>>,
+    found_value: Cell<Option<StoredValue>>,
 }
 
 impl Wrappable for IDBCursor {}
@@ -151,7 +152,7 @@ impl IDBCursor {
         key_only: bool,
     ) -> Self {
         Self {
-            value: Cell::new(value),
+            value: Cell::new(value.map(StoredValue::from)),
             position: RefCell::new(position),
             object_store_position: RefCell::new(None),
             direction,
@@ -163,11 +164,11 @@ impl IDBCursor {
             key_only,
             cached_key_value: GcRefCell::new(CachedKeyValue {
                 key: None,
-                value: Value::UNDEFINED,
+                value: StoredValue::UNDEFINED,
             }),
             cached_primary_key_value: GcRefCell::new(CachedKeyValue {
                 key: None,
-                value: Value::UNDEFINED,
+                value: StoredValue::UNDEFINED,
             }),
             this: Cell::new(None),
             remote_id: Cell::new(0),
@@ -241,7 +242,7 @@ impl IDBCursor {
         self.key_only
     }
 
-    pub(crate) fn current_value(&self) -> Option<Value> {
+    pub(crate) fn current_value(&self) -> Option<StoredValue> {
         self.value.get()
     }
 
@@ -261,7 +262,7 @@ impl IDBCursor {
         *self.key.borrow_mut() = key;
     }
 
-    pub(crate) fn set_value(&self, value: Option<Value>) {
+    pub(crate) fn set_value(&self, value: Option<StoredValue>) {
         self.value.set(value);
     }
 
@@ -271,7 +272,7 @@ impl IDBCursor {
 
     pub(crate) fn set_found(&self, found: Option<IteratedRecord>, value: Option<Value>) {
         *self.found.borrow_mut() = Some(found);
-        self.found_value.set(value);
+        self.found_value.set(value.map(StoredValue::from));
         if let Some(request) = self.request.get() {
             request.set_iterated_cursor(self.this.get());
         }
@@ -298,7 +299,7 @@ impl IDBCursor {
 
             // 9.2.3. If cursor’s key only flag is false, set cursor’s value to undefined.
             if !self.key_only() {
-                self.set_value(Some(Value::UNDEFINED));
+                self.set_value(Some(StoredValue::UNDEFINED));
             }
             return;
         };
@@ -326,7 +327,7 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-source
-    pub(crate) fn source(&self, _: &mut CallContext) -> WebIdlResult<IDBObjectStoreOrIDBIndex> {
+    pub(crate) fn source(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBObjectStoreOrIDBIndex> {
         // The source getter steps are to return this’s source handle.
         Ok(match self.source_handle {
             CursorSourceHandle::ObjectStore(object_store) => IDBObjectStoreOrIDBIndex::IDBObjectStore(object_store),
@@ -335,18 +336,18 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-direction
-    pub(crate) fn direction(&self, _: &mut CallContext) -> WebIdlResult<IDBCursorDirection> {
+    pub(crate) fn direction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<IDBCursorDirection> {
         // The direction getter steps are to return this’s direction.
         Ok(self.direction)
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-request
-    pub(crate) fn request(&self, _: &mut CallContext) -> WebIdlResult<Ref<IDBRequest>> {
+    pub(crate) fn request(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<IDBRequest>> {
         // The request getter steps are to return this’s request.
         Ok(self.request.get().expect("a cursor has a request once it is returned"))
     }
 
-    pub(crate) fn key(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn key<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // The key getter steps are to return the result of converting a key to a
         // value with the cursor's current key.
         // NOTE: If key returns an object (e.g. a Date or Array), it returns the same object instance every time it is
@@ -354,7 +355,7 @@ impl IDBCursor {
         //       modifications will be seen by anyone inspecting the value of the cursor. However modifying such an object
         //       does not modify the contents of the database.
         let Some(key) = self.current_key() else {
-            return Ok(Value::UNDEFINED);
+            return Ok(world::Value::UNDEFINED);
         };
 
         let is_cached = self
@@ -364,13 +365,15 @@ impl IDBCursor {
             .as_ref()
             .is_some_and(|cached| Rc::ptr_eq(cached, &key));
         if !is_cached {
-            let value = convert_a_key_to_a_value(cx, &key);
+            let value = convert_a_key_to_a_value(cx, &key).into();
             *self.cached_key_value.borrow_mut(cx.vm()) = CachedKeyValue { key: Some(key), value };
         }
-        Ok(self.cached_key_value.borrow().value)
+        // NB: Script of another world gets its own view of the value that the first read created in its realm.
+        let value = self.cached_key_value.borrow().value;
+        Ok(value.load(cx))
     }
 
-    pub(crate) fn primary_key(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn primary_key<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // The primaryKey getter steps are to return the result of converting a key
         // to a value with the cursor's current effective key.
         // NOTE: If primaryKey returns an object (e.g. a Date or Array), it returns the same object instance every time
@@ -379,7 +382,7 @@ impl IDBCursor {
         //       object does not modify the contents of the database.
         // AD-HOC: The effective key of a cursor whose key is undefined is undefined too, as in other engines.
         let Some(effective_key) = self.current_key().and_then(|_| self.effective_key()) else {
-            return Ok(Value::UNDEFINED);
+            return Ok(world::Value::UNDEFINED);
         };
         let is_cached = self
             .cached_primary_key_value
@@ -388,13 +391,15 @@ impl IDBCursor {
             .as_ref()
             .is_some_and(|cached| Rc::ptr_eq(cached, &effective_key));
         if !is_cached {
-            let value = convert_a_key_to_a_value(cx, &effective_key);
+            let value = convert_a_key_to_a_value(cx, &effective_key).into();
             *self.cached_primary_key_value.borrow_mut(cx.vm()) = CachedKeyValue {
                 key: Some(effective_key),
                 value,
             };
         }
-        Ok(self.cached_primary_key_value.borrow().value)
+        // NB: As for the key.
+        let value = self.cached_primary_key_value.borrow().value;
+        Ok(value.load(cx))
     }
 
     pub(crate) fn is_source_or_object_store_deleted(&self) -> bool {
@@ -423,7 +428,12 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-continue
-    pub(crate) fn r#continue(&self, cx: &mut CallContext, key: Option<Value>) -> WebIdlResult<()> {
+    pub(crate) fn r#continue<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        key: Option<world::Value<'w>>,
+    ) -> WebIdlResult<()> {
+        let key = key.map(world::Value::raw);
         let vm = cx.vm();
         let realm = self.realm();
         let realm_cx = CallContext::new(vm, realm);
@@ -499,7 +509,7 @@ impl IDBCursor {
             primary_key: None,
             count: 1,
         };
-        let conversion = cursor_conversion(vm, realm, self.this());
+        let conversion = cursor_conversion(vm, cx.realm(), self.this());
 
         // 11. Run asynchronously execute a request with this’s source handle, operation, and request.
         asynchronously_execute_a_remote_request(
@@ -524,9 +534,8 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-advance
-    pub(crate) fn advance(&self, cx: &mut CallContext, count: u32) -> WebIdlResult<()> {
+    pub(crate) fn advance(&self, cx: &BrandedCallContext<'_>, count: u32) -> WebIdlResult<()> {
         let vm = cx.vm();
-        let realm = self.realm();
 
         // 1. If count is 0 (zero), throw a TypeError.
         if count == 0 {
@@ -572,7 +581,7 @@ impl IDBCursor {
             primary_key: None,
             count,
         };
-        let conversion = cursor_conversion(vm, realm, self.this());
+        let conversion = cursor_conversion(vm, cx.realm(), self.this());
 
         // 11. Run asynchronously execute a request with this’s source handle, operation, and request.
         asynchronously_execute_a_remote_request(
@@ -589,10 +598,11 @@ impl IDBCursor {
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-continueprimarykey
     pub(crate) fn continue_primary_key(
         &self,
-        cx: &mut CallContext,
-        key_param: Value,
-        primary_key_param: Value,
+        cx: &mut BrandedCallContext<'_>,
+        key_param: world::Value<'_>,
+        primary_key_param: world::Value<'_>,
     ) -> WebIdlResult<()> {
+        let (key_param, primary_key_param) = (key_param.raw(), primary_key_param.raw());
         let vm = cx.vm();
         let realm = self.realm();
         let realm_cx = CallContext::new(vm, realm);
@@ -707,7 +717,7 @@ impl IDBCursor {
             primary_key: Some(backend_key(&primary_key)),
             count: 1,
         };
-        let conversion = cursor_conversion(vm, realm, self.this());
+        let conversion = cursor_conversion(vm, cx.realm(), self.this());
 
         // 22. Run asynchronously execute a request with this’s source handle, operation, and request.
         asynchronously_execute_a_remote_request(
@@ -736,7 +746,12 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-update
-    pub(crate) fn update(&self, cx: &mut CallContext, value: Value) -> WebIdlResult<Ref<IDBRequest>> {
+    pub(crate) fn update<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        value: world::Value<'w>,
+    ) -> WebIdlResult<Ref<IDBRequest>> {
+        let value = value.raw();
         let vm = cx.vm();
         let realm = self.realm();
         let realm_cx = CallContext::new(vm, realm);
@@ -833,7 +848,7 @@ impl IDBCursor {
                 no_overwrite: false,
             })
         })?;
-        let conversion = key_conversion(vm, realm);
+        let conversion = key_conversion(vm, cx.realm());
 
         // 11. Return the result (an IDBRequest) of running asynchronously execute a request with this and operation.
         Ok(request_of(asynchronously_execute_a_remote_request(
@@ -846,7 +861,7 @@ impl IDBCursor {
     }
 
     // https://w3c.github.io/IndexedDB/#dom-idbcursor-delete
-    pub(crate) fn delete(&self, cx: &mut CallContext) -> WebIdlResult<Ref<IDBRequest>> {
+    pub(crate) fn delete(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<IDBRequest>> {
         let vm = cx.vm();
 
         // 1. Let transaction be this’s transaction.

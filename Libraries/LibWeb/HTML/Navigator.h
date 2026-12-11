@@ -10,7 +10,6 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/MimeTypeArray.h>
-#include <LibWeb/HTML/NavigatorBeacon.h>
 #include <LibWeb/HTML/PluginArray.h>
 #include <LibWeb/HTML/UserActivation.h>
 #include <LibWeb/MediaCapabilitiesAPI/MediaCapabilities.h>
@@ -20,7 +19,6 @@ namespace Web::HTML {
 
 class Navigator
     : public Bindings::GCAllocatedWrappable
-    , public NavigatorBeaconPartial
     , public Gamepad::NavigatorGamepadPartial {
     WEB_WRAPPABLE(Navigator, Bindings::GCAllocatedWrappable);
     GC_DECLARE_ALLOCATOR(Navigator);
@@ -42,9 +40,10 @@ public:
     [[nodiscard]] GC::Ref<Geolocation::Geolocation> geolocation();
     [[nodiscard]] GC::Ref<UserActivation> user_activation();
     [[nodiscard]] GC::Ref<CredentialManagement::CredentialsContainer> credentials();
-    GC::Ref<WebIDL::Promise> get_battery();
-    void start_get_battery_steps(GC::Ref<WebIDL::Promise>);
     [[nodiscard]] GC::Ref<PermissionsAPI::Permissions> permissions();
+
+    GC::Ptr<WebIDL::Promise> battery_promise() const { return m_battery_promise; }
+    void set_battery_promise(GC::Ref<WebIDL::Promise> promise) { m_battery_promise = promise; }
 
     GC::Ref<ServiceWorker::ServiceWorkerContainer> service_worker();
 
@@ -97,8 +96,8 @@ private:
     GC::Ptr<PermissionsAPI::Permissions> m_permissions;
 
     // https://w3c.github.io/battery/#dom-navigator-getbattery
-    // The [[BatteryPromise]] internal slot. Held strongly (and visited) so its
-    // identity stays stable across getBattery() calls for the Navigator's lifetime.
+    // The [[BatteryPromise]] internal slot, which Bindings/Rust/src/html/navigator.rs sets. Held strongly (and
+    // visited) so its identity stays stable across getBattery() calls for the Navigator's lifetime.
     GC::Ptr<WebIDL::Promise> m_battery_promise;
 };
 

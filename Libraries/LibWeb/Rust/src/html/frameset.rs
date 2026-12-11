@@ -23,6 +23,7 @@ use crate::css::style::boundary::StyleChange;
 use crate::css::style::bridge::FfiFrameSetBorder;
 use crate::css::style::bridge::FfiFrameSetDimension;
 use crate::css::style::bridge::FfiFrameSetDimensionUnit;
+use crate::dom::element_steps::ChildrenChangeKind;
 use crate::dom::hooks;
 use crate::dom::node::Node;
 use crate::dom::node::NodeCell;
@@ -33,13 +34,9 @@ use crate::dom::strings::BorrowedString;
 use crate::layout::layout_changes::LayoutChange;
 use crate::render_state::ArenaChange;
 use crate::stage::MainThread;
+use ak::character_types::is_ascii_space;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// Whether `unit` is ASCII whitespace as AK's is_ascii_space() has it, which counts U+000B LINE TABULATION as such.
-fn is_ascii_space(unit: u16) -> bool {
-    matches!(unit, 0x09..=0x0D | 0x20)
-}
 
 /// `input` without the ASCII whitespace at its start and end, as AK's trim_ascii_whitespace() has it.
 fn trim_ascii_space(input: &[u16]) -> &[u16] {
@@ -400,7 +397,12 @@ pub(crate) fn attribute_change_steps(
 }
 
 /// The children changed steps of a frameset element.
-pub(crate) fn children_changed_steps(main_thread: &mut MainThread<'_>, element: NodeRef, _: Option<NodeRef>) {
+pub(crate) fn children_changed_steps(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    _: ChildrenChangeKind,
+    _: Option<NodeRef>,
+) {
     own_layout_data_changed(main_thread, element);
 
     // NB: A frameset that just arrived can have inherited something else. The steps do not say which child arrived, so

@@ -11,6 +11,7 @@
 #include <Hub/HubServerEndpoint.h>
 #include <LibCore/GeolocationProvider.h>
 #include <LibIPC/ConnectionToServer.h>
+#include <LibURL/URL.h>
 #include <LibWebView/GamepadSource.h>
 #include <LibWebView/SpellChecker.h>
 
@@ -106,7 +107,7 @@ private:
     virtual void translator_close_session(u64 session_id) override;
     virtual void translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit) override;
     virtual void translator_open_language_download_settings() override;
-    virtual void microphone_request_authorization() override;
+    virtual void capture_request_authorization(WebView::CaptureDevice device) override;
     virtual void default_browser_make_default() override;
     virtual void gamepad_start(bool ignore_system_gamepads) override;
     virtual void gamepad_set_polling(bool polling) override;
@@ -144,7 +145,7 @@ private:
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
-    virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;
+    virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;
     virtual void app_display_download_confirmation_dialog(String download_name, ByteString path) override;
     virtual void app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType type) override;
     virtual void app_read_clipboard_item(u64 request_id) override;
@@ -158,7 +159,7 @@ private:
     virtual void view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) override;
     virtual void view_visited_page(u64 view_id, URL::URL url, Optional<String> title, WebView::HistoryVisitTransition transition) override;
     virtual void view_visited_page_title_change(u64 view_id, URL::URL url, String title) override;
-    virtual void view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon) override;
+    virtual void view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL> icon_url, Vector<URL::URL> redirect_sources) override;
     virtual void view_request_before_unload(u64 view_id, u64 answer_id, String source) override;
     virtual void view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name) override;
     virtual void view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request) override;
@@ -229,6 +230,7 @@ private:
     virtual void view_minimize_window(u64 view_id) override;
     virtual void view_fullscreen_window(u64 view_id) override;
     virtual void view_exit_fullscreen_window(u64 view_id) override;
+    virtual void view_pointer_lock_change(u64 view_id, bool locked, String host) override;
     virtual void view_request_color_picker(u64 view_id, Color current_color) override;
     virtual void view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) override;
     virtual void view_request_paste_confirmation(u64 view_id, u64 answer_id) override;

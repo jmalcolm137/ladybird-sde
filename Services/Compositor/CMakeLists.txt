@@ -11,6 +11,7 @@ set(SOURCES
     DisplayListRasterCache.cpp
     DrawnResources.cpp
     FontSkia.cpp
+    GainMapSkia.cpp
     ConnectionFromClient.cpp
     ConnectionFromPresentation.cpp
     ConnectionFromWebContent.cpp
@@ -81,6 +82,10 @@ endif()
 
 if (USE_VULKAN_DMABUF_IMAGES)
     target_sources(compositorservice PRIVATE VideoFrameSkiaVulkan.cpp)
+endif()
+
+if (HAS_DIRECTX)
+    target_sources(compositorservice PRIVATE VideoFrameSkiaDirect3D.cpp)
 endif()
 
 if (APPLE)

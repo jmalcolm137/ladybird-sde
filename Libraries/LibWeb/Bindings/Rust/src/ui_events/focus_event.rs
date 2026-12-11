@@ -17,12 +17,13 @@ use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use super::ui_event::UIEventInit;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// The dictionary FocusEventInit of UIEvents/FocusEvent.idl.
 pub(crate) struct FocusEventInit {
@@ -52,7 +53,7 @@ impl FocusEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: FocusEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -76,7 +77,7 @@ impl FocusEvent {
     }
 
     // https://w3c.github.io/uievents/#dom-focusevent-relatedtarget
-    pub(crate) fn related_target(&self, cx: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn related_target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.event.related_target().map(|target| {
             // SAFETY: The event keeps its related target alive, an EventTarget, which is a
             //         Bindings::GCAllocatedWrappable.
@@ -87,6 +88,7 @@ impl FocusEvent {
 
 /// Makes the RustUIEvent a FocusEvent.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_initialize_focus_event(vm: &Vm, event: &LentCppCell<cpp_class::Event>) {
+pub(crate) extern "C" fn web_ui_events_initialize_focus_event(event: &LentCppCell<cpp_class::Event>) {
+    let vm = event.vm();
     FocusEvent::create(vm, CppEvent::from_lent(event));
 }

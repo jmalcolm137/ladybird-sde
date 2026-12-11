@@ -21,12 +21,13 @@ use libjs_rust::api::{Trace, Vm};
 
 use super::event_modifier::EventModifierInit;
 use super::ui_event::UIEventInit;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEvent, UIEventKind};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 unsafe extern "C" {
@@ -607,7 +608,7 @@ impl KeyboardEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: KeyboardEventInit,
     ) -> WebIdlResult<Ref<Self>> {
@@ -652,62 +653,62 @@ impl KeyboardEvent {
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-key
-    pub(crate) fn key(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.key.borrow().clone())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-code
-    pub(crate) fn code(&self, _: &mut CallContext) -> WebIdlResult<Utf16FlyString> {
+    pub(crate) fn code(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16FlyString> {
         Ok(self.code.clone())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-location
-    pub(crate) fn location(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn location(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.location.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-ctrlkey
-    pub(crate) fn ctrl_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn ctrl_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.ctrl_key.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-shiftkey
-    pub(crate) fn shift_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn shift_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.shift_key.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-altkey
-    pub(crate) fn alt_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn alt_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.alt_key.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-metakey
-    pub(crate) fn meta_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn meta_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.meta_key.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-repeat
-    pub(crate) fn repeat(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn repeat(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.repeat)
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-iscomposing
-    pub(crate) fn is_composing(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_composing(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.is_composing.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-charcode
-    pub(crate) fn char_code(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn char_code(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.char_code)
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-keycode
-    pub(crate) fn key_code(&self, _: &mut CallContext) -> WebIdlResult<u32> {
+    pub(crate) fn key_code(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u32> {
         Ok(self.key_code.get())
     }
 
     // https://w3c.github.io/uievents/#dom-keyboardevent-getmodifierstate
-    pub(crate) fn get_modifier_state(&self, _: &mut CallContext, key_arg: Utf16String) -> WebIdlResult<bool> {
+    pub(crate) fn get_modifier_state(&self, _: &BrandedCallContext<'_>, key_arg: Utf16String) -> WebIdlResult<bool> {
         let modifiers = &self.other_modifiers;
         Ok(if key_arg == "Control" {
             self.ctrl_key.get()
@@ -746,7 +747,7 @@ impl KeyboardEvent {
     #[allow(clippy::too_many_arguments, reason = "the arguments of the operation")]
     pub(crate) fn init_keyboard_event(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         type_arg: Utf16String,
         bubbles_arg: bool,
         cancelable_arg: bool,
@@ -815,7 +816,6 @@ fn plain_event_modifier_init(bubbles: bool, cancelable: bool, composed: bool) ->
 /// pressed, the KeyModifier flags, the code point it types, and whether it repeats.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event_from_platform_event(
-    vm: &Vm,
     event: &LentCppCell<cpp_class::Event>,
     event_name: LentUtf16FlyString<'_>,
     platform_key: KeyCode,
@@ -824,6 +824,7 @@ pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event_from_platform_e
     repeat: bool,
     physical_key: KeyCode,
 ) {
+    let vm = event.vm();
     let event = CppEvent::from_lent(event);
     let is_keypress = Utf16String::from(event_name.to_utf16_fly_string()) == "keypress";
 
@@ -866,7 +867,8 @@ pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event_from_platform_e
 
 /// Makes the RustUIEvent a KeyboardEvent whose members have their initial values, for createEvent().
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event(vm: &Vm, event: &LentCppCell<cpp_class::Event>) {
+pub(crate) extern "C" fn web_ui_events_initialize_keyboard_event(event: &LentCppCell<cpp_class::Event>) {
+    let vm = event.vm();
     let init = KeyboardEventInit {
         parent: plain_event_modifier_init(false, false, false),
         key: Utf16String::from_utf8(""),

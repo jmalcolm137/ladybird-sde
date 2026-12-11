@@ -16,6 +16,8 @@ use smallvec::SmallVec;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::named_colors::named_color_from_name;
 use crate::dom::character_data::units_of_view;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
+use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 /// The code units of an attribute value, which the parsers here read one at a time.
 pub(crate) type CodeUnits = SmallVec<[u16; 32]>;
@@ -28,11 +30,6 @@ pub(crate) fn code_units(string: Utf16StringUnits<'_>) -> CodeUnits {
         }
         Utf16StringUnits::Utf16(units) => units.into(),
     }
-}
-
-/// https://infra.spec.whatwg.org/#ascii-whitespace
-pub(crate) fn is_ascii_whitespace(unit: u16) -> bool {
-    matches!(unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
 }
 
 /// https://infra.spec.whatwg.org/#ascii-digit
@@ -297,15 +294,7 @@ pub(crate) fn parse_legacy_color_value(input: &[u16]) -> Option<[u8; 4]> {
     }
 
     // 2. Strip leading and trailing ASCII whitespace from input.
-    let start = input
-        .iter()
-        .position(|&unit| !is_ascii_whitespace(unit))
-        .unwrap_or(input.len());
-    let end = input
-        .iter()
-        .rposition(|&unit| !is_ascii_whitespace(unit))
-        .map_or(start, |end| end + 1);
-    let input = &input[start..end];
+    let input = strip_leading_and_trailing_ascii_whitespace(input);
 
     // 3. If input is an ASCII case-insensitive match for "transparent", then return failure.
     let is_ascii_case_insensitive_match = |string: &str| {

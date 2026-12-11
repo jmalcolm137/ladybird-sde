@@ -13,6 +13,7 @@
 #include <AK/Utf16String.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibWebCommon/Page/DragData.h>
 #include <LibWebCommon/PixelUnits.h>
 
 namespace Web::HTML {
@@ -24,11 +25,6 @@ struct DragImage {
 
     Optional<Gfx::DecodedImageFrame> frame;
     CSSPixelSize size;
-};
-
-struct DragFeedback {
-    DragImage image;
-    CSSPixelPoint hot_spot;
 };
 
 class DragDataStore final : public RefCounted<DragDataStore> {
@@ -54,23 +50,19 @@ public:
     Item item_at(size_t index) const;
     ErrorOr<String> file_data_as_base64(size_t index) const;
     size_t size() const;
-    bool has_text_item() const;
 
     void set_mode(Mode);
 
-    void set_default_feedback(DragImage image, CSSPixelPoint hot_spot) { m_default_feedback = DragFeedback { move(image), hot_spot }; }
-    Optional<DragFeedback> const& default_feedback() const { return m_default_feedback; }
-    Optional<DragFeedback> bitmap() const;
-
     RustDragDataStore const* rust_store() const { return m_store; }
+
+    // SDE: The items of a store, as the payload the platform's drag source carries when page content is dragged out
+    //      of the user agent. A text item carries its text; a file item its name and contents.
+    static Web::DragData drag_data_of(RustDragDataStore const*);
 
 private:
     explicit DragDataStore(RustDragDataStore*);
 
     RustDragDataStore* m_store;
-
-    // https://html.spec.whatwg.org/multipage/dnd.html#drag-data-store-default-feedback
-    Optional<DragFeedback> m_default_feedback;
 };
 
 }

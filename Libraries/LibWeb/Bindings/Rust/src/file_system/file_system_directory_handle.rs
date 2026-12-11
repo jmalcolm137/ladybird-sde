@@ -9,14 +9,15 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use libjs_rust::api::{Gc, Object, Realm, Trace, Value};
+use libjs_rust::api::{Gc, Realm, Trace, Value};
 
 use crate::bindings::async_iterable::{AsyncIterable, END_OF_ITERATION, pair_iteration_result};
 use crate::bindings::conversions::{ToJs, UsvString, sequence_to_js};
 use crate::bindings::global_object::relevant_global_object;
 use crate::bindings::interface::{Inherits, Wrappable, allocate};
-use crate::bindings::promise::{WebIdlPromise, create_promise};
+use crate::bindings::promise::create_promise;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 use crate::file_system::entry::{
     FileSystemError, FileSystemHandleKind, FileSystemLocator, get_child_entry, is_valid_file_name, next_child_entry,
@@ -102,12 +103,12 @@ impl FileSystemDirectoryHandle {
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle
-    pub(crate) fn get_file_handle(
+    pub(crate) fn get_file_handle<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         name: UsvString,
         options: FileSystemGetFileOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let result be a new promise.
         // 2. Let realm be this's relevant Realm.
         let result = create_promise(cx.vm(), self.handle.realm());
@@ -175,16 +176,16 @@ impl FileSystemDirectoryHandle {
         );
 
         // 6. Return result.
-        Ok(result)
+        Ok(StoredPromise::from(result).load(cx))
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getdirectoryhandle
-    pub(crate) fn get_directory_handle(
+    pub(crate) fn get_directory_handle<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         name: UsvString,
         options: FileSystemGetDirectoryOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let result be a new promise.
         // 2. Let realm be this's relevant Realm.
         let result = create_promise(cx.vm(), self.handle.realm());
@@ -251,16 +252,16 @@ impl FileSystemDirectoryHandle {
         );
 
         // 6. Return result.
-        Ok(result)
+        Ok(StoredPromise::from(result).load(cx))
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-removeentry
-    pub(crate) fn remove_entry(
+    pub(crate) fn remove_entry<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         name: UsvString,
         options: FileSystemRemoveOptions,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // 1. Let result be a new promise.
         let result = create_promise(cx.vm(), self.handle.realm());
 
@@ -314,15 +315,15 @@ impl FileSystemDirectoryHandle {
         );
 
         // 5. Return result.
-        Ok(result)
+        Ok(StoredPromise::from(result).load(cx))
     }
 
     // https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-resolve
-    pub(crate) fn resolve(
+    pub(crate) fn resolve<'w>(
         &self,
-        cx: &mut CallContext,
+        cx: &mut BrandedCallContext<'w>,
         possible_descendant: AnyFileSystemHandle,
-    ) -> WebIdlResult<WebIdlPromise> {
+    ) -> WebIdlResult<world::Promise<'w>> {
         // The resolve(possibleDescendant) method steps are to return the result of resolving possibleDescendant's
         // locator relative to this's locator.
 
@@ -349,17 +350,17 @@ impl FileSystemDirectoryHandle {
         );
 
         // 3. Return result.
-        Ok(result)
+        Ok(StoredPromise::from(result).load(cx))
     }
 
     // https://fs.spec.whatwg.org/#filesystemdirectoryhandle-asynchronous-iterator-initialization-steps
     pub(crate) fn asynchronous_iterator_initialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
     ) -> WebIdlResult<FileSystemDirectoryHandleIteratorState> {
         // 1. Set iterator's past results to an empty set.
         Ok(FileSystemDirectoryHandleIteratorState {
-            global: relevant_global_object(self),
+            global_realm: relevant_global_object(self).shape().realm(),
             locator: self.handle.queued_locator(),
             last_result: Rc::new(RefCell::new(None)),
         })
@@ -369,8 +370,8 @@ impl FileSystemDirectoryHandle {
 /// The state of an asynchronous iterator of a FileSystemDirectoryHandle, with what it needs of its target.
 #[derive(Trace)]
 pub(crate) struct FileSystemDirectoryHandleIteratorState {
-    /// The relevant global object of the handle.
-    global: Gc<Object>,
+    /// The realm of the relevant global object of the handle.
+    global_realm: Gc<Realm>,
     /// The locator of the handle.
     #[gc(untraced)]
     locator: QueuedLocator,
@@ -387,7 +388,7 @@ impl AsyncIterable for FileSystemDirectoryHandle {
     fn get_the_next_iteration_result(
         cx: &CallContext,
         iterator: &FileSystemDirectoryHandleIteratorState,
-    ) -> WebIdlPromise {
+    ) -> StoredPromise {
         // 1. Let promise be a new promise.
         let promise = create_promise(cx.vm(), cx.realm());
 
@@ -395,7 +396,7 @@ impl AsyncIterable for FileSystemDirectoryHandle {
         enqueue_steps(
             cx.vm(),
             promise,
-            iterator.global,
+            iterator.global_realm.global_object(),
             (iterator.locator.clone(), iterator.last_result.clone()),
             |environment, (locator, last_result)| {
                 // 1. Let directory be the result of locating an entry given handle's locator.
@@ -443,14 +444,14 @@ impl AsyncIterable for FileSystemDirectoryHandle {
         );
 
         // 3. Return promise.
-        promise
+        promise.into()
     }
 
     fn asynchronous_iterator_return(
         _: &CallContext,
         _: &FileSystemDirectoryHandleIteratorState,
         _: Value,
-    ) -> WebIdlPromise {
+    ) -> StoredPromise {
         unreachable!("FileSystemDirectoryHandle defines no asynchronous iterator return algorithm")
     }
 }
@@ -461,7 +462,7 @@ impl AsyncIterable for FileSystemDirectoryHandle {
 impl Serializable for FileSystemDirectoryHandle {
     fn serialization_steps(
         &self,
-        _: &mut CallContext,
+        _: &CallContext,
         serialized: &mut SerializationWriter,
         _for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -469,7 +470,7 @@ impl Serializable for FileSystemDirectoryHandle {
         Ok(())
     }
 
-    fn deserialization_steps(cx: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(cx: &CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         Ok(Self {
             handle: FileSystemHandle::deserialize(cx, serialized, Some(FileSystemHandleKind::Directory))?,
         })

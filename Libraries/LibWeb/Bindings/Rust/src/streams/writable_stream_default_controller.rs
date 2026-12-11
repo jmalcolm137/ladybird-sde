@@ -12,7 +12,8 @@ use core::cell::Cell;
 use libjs_rust::api::{DeferGc, GcRefCell, Trace, Value, Vm};
 
 use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
-use crate::bindings::promise::{WebIdlPromise, create_resolved_promise, exception_value, react_to_promise};
+use crate::bindings::promise::exception_value;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
 use crate::bindings::{CallContext, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::streams::algorithms::{AbortAlgorithm, CloseAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm};
@@ -116,12 +117,17 @@ impl WritableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#ws-default-controller-signal
-    pub(crate) fn signal(&self, _: &mut CallContext) -> WebIdlResult<Ref<AbortSignal>> {
+    pub(crate) fn signal(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AbortSignal>> {
         Ok(self.abort_signal())
     }
 
     // https://streams.spec.whatwg.org/#ws-default-controller-error
-    pub(crate) fn error(this: &Ref<Self>, cx: &mut CallContext, e: Option<Value>) -> WebIdlResult<()> {
+    pub(crate) fn error<'w>(
+        this: &Ref<Self>,
+        cx: &mut BrandedCallContext<'w>,
+        e: Option<world::Value<'w>>,
+    ) -> WebIdlResult<()> {
+        let e = e.map(world::Value::raw);
         // 1. Let state be this.[[stream]].[[state]].
         let state = this.stream().state();
 
@@ -136,7 +142,7 @@ impl WritableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#ws-default-controller-private-abort
-    pub(crate) fn abort_steps(this: Ref<Self>, cx: &CallContext, reason: Value) -> WebIdlPromise {
+    pub(crate) fn abort_steps(this: Ref<Self>, cx: &CallContext, reason: Value) -> StoredPromise {
         // 1. Let result be the result of performing this.[[abortAlgorithm]], passing reason.
         let abort_algorithm = this
             .abort_algorithm()
@@ -215,14 +221,13 @@ pub(crate) fn set_up_writable_stream_default_controller(
     writable_stream_update_backpressure(cx, stream, backpressure);
 
     // 15. Let startResult be the result of performing startAlgorithm. (This may throw an exception.)
-    let start_result = start_algorithm.run()?;
+    let start_result = start_algorithm.run(cx.vm())?;
 
     // 16. Let startPromise be a promise resolved with startResult.
-    let start_promise = create_resolved_promise(vm, cx.realm(), start_result);
+    let start_promise = StoredPromise::create_resolved(vm, cx.realm(), start_result);
 
-    react_to_promise(
+    start_promise.react(
         vm,
-        start_promise,
         (controller, stream),
         // 17. Upon fulfillment of startPromise,
         Some(|cx, (controller, stream), _| {
@@ -240,7 +245,7 @@ pub(crate) fn set_up_writable_stream_default_controller(
             // 3. Perform ! WritableStreamDefaultControllerAdvanceQueueIfNeeded(controller).
             writable_stream_default_controller_advance_queue_if_needed(cx, controller);
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 18. Upon rejection of startPromise with reason r,
         Some(|cx, (controller, stream), reason| {
@@ -256,9 +261,9 @@ pub(crate) fn set_up_writable_stream_default_controller(
             controller.started.set(true);
 
             // 3. Perform ! WritableStreamDealWithRejection(stream, r).
-            writable_stream_deal_with_rejection(cx, stream, reason);
+            writable_stream_deal_with_rejection(cx, stream, reason.raw());
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
     );
     Ok(())
@@ -266,7 +271,7 @@ pub(crate) fn set_up_writable_stream_default_controller(
 
 // https://streams.spec.whatwg.org/#set-up-writable-stream-default-controller-from-underlying-sink
 pub(crate) fn set_up_writable_stream_default_controller_from_underlying_sink(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<WritableStream>,
     underlying_sink: Value,
     underlying_sink_dict: UnderlyingSink,
@@ -294,8 +299,8 @@ pub(crate) fn set_up_writable_stream_default_controller_from_underlying_sink(
     if let Some(start) = underlying_sink_dict.start {
         start_algorithm = StartAlgorithm::Callback {
             start,
-            this_value: underlying_sink,
-            controller: Value::from_object(wrap(cx, controller)),
+            this_value: underlying_sink.into(),
+            controller: Value::from_object(wrap(cx, controller)).into(),
         };
     }
 
@@ -305,7 +310,7 @@ pub(crate) fn set_up_writable_stream_default_controller_from_underlying_sink(
     if let Some(write) = underlying_sink_dict.write {
         write_algorithm = WriteAlgorithm::Callback {
             write,
-            underlying_sink,
+            underlying_sink: underlying_sink.into(),
             controller,
         };
     }
@@ -313,14 +318,20 @@ pub(crate) fn set_up_writable_stream_default_controller_from_underlying_sink(
     // 8. If underlyingSinkDict["close"] exists, then set closeAlgorithm to an algorithm which returns the result of
     //    invoking underlyingSinkDict["close"] with argument list «» and callback this value underlyingSink.
     if let Some(close) = underlying_sink_dict.close {
-        close_algorithm = CloseAlgorithm::Callback { close, underlying_sink };
+        close_algorithm = CloseAlgorithm::Callback {
+            close,
+            underlying_sink: underlying_sink.into(),
+        };
     }
 
     // 9. If underlyingSinkDict["abort"] exists, then set abortAlgorithm to an algorithm which takes an argument reason
     //    and returns the result of invoking underlyingSinkDict["abort"] with argument list « reason » and callback this
     //    value underlyingSink.
     if let Some(abort) = underlying_sink_dict.abort {
-        abort_algorithm = AbortAlgorithm::Callback { abort, underlying_sink };
+        abort_algorithm = AbortAlgorithm::Callback {
+            abort,
+            underlying_sink: underlying_sink.into(),
+        };
     }
 
     // 10. Perform ? SetUpWritableStreamDefaultController(stream, controller, startAlgorithm, writeAlgorithm,
@@ -530,23 +541,22 @@ pub(crate) fn writable_stream_default_controller_process_close(
     // 6. Perform ! WritableStreamDefaultControllerClearAlgorithms(controller).
     writable_stream_default_controller_clear_algorithms(controller);
 
-    react_to_promise(
+    sink_close_promise.react(
         cx.vm(),
-        sink_close_promise,
         stream,
         // 7. Upon fulfillment of sinkClosePromise,
         Some(|cx, stream, _| {
             // 1. Perform ! WritableStreamFinishInFlightClose(stream).
             writable_stream_finish_in_flight_close(cx, stream);
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 8. Upon rejection of sinkClosePromise with reason reason,
         Some(|cx, stream, reason| {
             // 1. Perform ! WritableStreamFinishInFlightCloseWithError(stream, reason).
-            writable_stream_finish_in_flight_close_with_error(cx, stream, reason);
+            writable_stream_finish_in_flight_close_with_error(cx, stream, reason.raw());
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
     );
 }
@@ -569,9 +579,8 @@ pub(crate) fn writable_stream_default_controller_process_write(
         .expect("a controller that writes has a write algorithm");
     let sink_write_promise = write_algorithm.run(&stream.context(cx.vm()), chunk);
 
-    react_to_promise(
+    sink_write_promise.react(
         cx.vm(),
-        sink_write_promise,
         (controller, stream),
         // 4. Upon fulfillment of sinkWritePromise,
         Some(|cx, (controller, stream), _| {
@@ -599,7 +608,7 @@ pub(crate) fn writable_stream_default_controller_process_write(
             // 6. Perform ! WritableStreamDefaultControllerAdvanceQueueIfNeeded(controller).
             writable_stream_default_controller_advance_queue_if_needed(cx, controller);
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 5. Upon rejection of sinkWritePromise with reason,
         Some(|cx, (controller, stream), reason| {
@@ -610,9 +619,9 @@ pub(crate) fn writable_stream_default_controller_process_write(
             }
 
             // 2. Perform ! WritableStreamFinishInFlightWriteWithError(stream, reason).
-            writable_stream_finish_in_flight_write_with_error(cx, stream, reason);
+            writable_stream_finish_in_flight_write_with_error(cx, stream, reason.raw());
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
     );
 }

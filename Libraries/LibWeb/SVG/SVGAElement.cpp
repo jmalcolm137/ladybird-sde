@@ -7,7 +7,6 @@
 
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
-#include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/SVG/AttributeNames.h>
@@ -23,24 +22,12 @@ SVGAElement::SVGAElement(DOM::RustMadePrefix prefix)
 
 SVGAElement::~SVGAElement() = default;
 
-void SVGAElement::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
-    visitor.visit(m_rel_list);
-    visitor.visit(m_target);
-}
-
 void SVGAElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     Base::attribute_changed(name, old_value, value, namespace_);
 
     if (name == SVG::AttributeNames::href && (!namespace_.has_value() || namespace_ == Namespace::XLink))
         DOM::RustFFI::rust_html_hyperlink_href_attribute_changed(this);
-    if (!namespace_.has_value() && name == HTML::AttributeNames::rel) {
-        if (m_rel_list)
-            m_rel_list->associated_attribute_changed(value);
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -70,23 +57,6 @@ bool SVGAElement::is_focusable() const
             is_valid_link = false;
     }
     return Base::is_focusable() || (is_valid_link && !is_in_never_rendered_subtree() && meets_focusable_area_rendering_requirements());
-}
-
-// https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__target
-GC::Ref<SVGAnimatedString> SVGAElement::target()
-{
-    if (!m_target)
-        m_target = SVGAnimatedString::create(*this, HTML::AttributeNames::target);
-    return *m_target;
-}
-
-// https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__relList
-GC::Ref<DOM::DOMTokenList> SVGAElement::rel_list()
-{
-    // The relList IDL attribute reflects the ‘rel’ content attribute.
-    if (!m_rel_list)
-        m_rel_list = DOM::DOMTokenList::create(*this, HTML::AttributeNames::rel);
-    return *m_rel_list;
 }
 
 CSS::ElementBoxKind SVGAElement::box_kind() const

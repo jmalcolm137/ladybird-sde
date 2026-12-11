@@ -606,10 +606,25 @@ static NSScreen* appkit_screen_of_window(QWidget& widget)
     return screen;
 }
 
-bool appkit_window_screen_shows_high_dynamic_range(QWidget& widget)
+Optional<float> appkit_window_screen_high_dynamic_range_headroom(QWidget& widget)
 {
     auto* screen = appkit_screen_of_window(widget);
-    return screen != nil && screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0;
+    if (screen == nil || screen.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1.0)
+        return {};
+    return max(1.f, static_cast<float>(screen.maximumExtendedDynamicRangeColorComponentValue));
+}
+
+Function<void()> observe_appkit_screen_parameters_changes(QObject& object, void (*callback)(QObject&))
+{
+    QPointer<QObject> receiver(&object);
+    auto observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                                    object:nil
+                                                                     queue:NSOperationQueue.mainQueue
+                                                                usingBlock:^(NSNotification*) {
+                                                                    if (receiver)
+                                                                        callback(*receiver);
+                                                                }];
+    return [observer] { [NSNotificationCenter.defaultCenter removeObserver:observer]; };
 }
 
 Optional<u64> appkit_display_id_for_window(QWidget& widget)
@@ -661,6 +676,25 @@ void disable_appkit_window_animations(QWidget& widget)
     if (!view || !view.window)
         return;
     view.window.animationBehavior = NSWindowAnimationBehaviorNone;
+}
+
+// Qt shows a cursor that a widget sets right away only in the key window. A popup never becomes the key window, so the
+// pointing hand over its links would only show once the pointer leaves the popup and comes back.
+void show_appkit_link_cursor(bool is_over_link)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return;
+    if (is_over_link)
+        [NSCursor.pointingHandCursor set];
+    else
+        [NSCursor.arrowCursor set];
+}
+
+// A window's corners have a radius of 10 points up to macOS 15, and Ladybird's windows have one of 15 points from macOS 26
+// on.
+int appkit_window_corner_radius()
+{
+    return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 ? 15 : 10;
 }
 
 void ensure_appkit_window_is_exposed(QWidget& widget)

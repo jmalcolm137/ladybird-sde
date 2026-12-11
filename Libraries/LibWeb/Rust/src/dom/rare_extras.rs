@@ -11,7 +11,8 @@
 //! the explicitly set attr-elements of elements (see html/attr_associated.rs), the state of popovers and the popover
 //! lists of documents (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top
 //! layers of documents (see top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and
-//! the constraint validation state of submittable elements (see html/constraint_validation.rs). Most nodes have none of
+//! the constraint validation state of submittable elements (see html/constraint_validation.rs), and the DOMTokenLists
+//! of the reflected IDL attributes of elements (see html/reflected_token_lists.rs). Most nodes have none of
 //! these, so a node spends no more than the one pointer of its rare data on them.
 //!
 //! Only Rust reads and writes the extras, and frees them as C++ destroys the rare data, which happens as the node is
@@ -30,14 +31,17 @@ use super::node_ref::NodeRef;
 use super::top_layer::TopLayerField;
 use crate::html::attr_associated::ExplicitlySetAttrElements;
 use crate::html::constraint_validation::ConstraintValidationState;
+use crate::html::date_time_fields::DateTimeFieldsField;
 use crate::html::dialog::DialogListsField;
 use crate::html::form_owner::FormAssociation;
 use crate::html::form_owner::FormListsField;
 use crate::html::hyperlink::HyperlinkUrlField;
+use crate::html::input_extras::InputExtrasField;
 use crate::html::popover::PopoverField;
 use crate::html::popover::PopoverListsField;
 use crate::html::radio_button_group::RadioButtonGroupsField;
 use crate::stage::MainThread;
+use crate::svg::reflected_objects::ReflectedObjectsField;
 
 /// Where Node::RareData keeps its RareExtrasField, in bytes from its start, right after the registered observer list,
 /// which Node.cpp asserts.
@@ -86,6 +90,13 @@ pub(crate) struct RarerExtras {
     pub(crate) constraint_validation: ConstraintValidationState,
     /// The radio button groups of a form, document or shadow root.
     pub(crate) radio_button_groups: RadioButtonGroupsField,
+    /// The DOMTokenLists of the reflected IDL attributes of an element, and the objects of the reflecting IDL
+    /// attributes of an SVG element.
+    pub(crate) reflected_objects: ReflectedObjectsField,
+    /// The fields of a date and time input.
+    pub(crate) date_time_fields: DateTimeFieldsField,
+    /// The state of an input element that only inputs of some types keep.
+    pub(crate) input_extras: InputExtrasField,
 }
 
 impl RareExtras {
@@ -117,6 +128,8 @@ unsafe impl Trace for RareExtrasField {
                 rarer.top_layer.trace(visitor);
                 rarer.pending_fullscreen_events.trace(visitor);
                 rarer.radio_button_groups.trace(visitor);
+                rarer.reflected_objects.trace(visitor);
+                rarer.date_time_fields.trace(visitor);
             }
         }
     }

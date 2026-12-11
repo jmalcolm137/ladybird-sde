@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<p id="source" style="font-size: 20px; margin: 0">Dragged selection text</p>
+<div id="target" style="width: 200px; height: 200px; margin-top: 20px"></div>
+<script src="../include.js"></script>
+<script type="text/javascript">
+    // SDE: The drag-and-drop operation takes text and URLs from a drag that starts outside the user agent (a desktop
+    // drop), and a drag invoked on a selection drags the selection's text.
+    test(() => {
+        const target = document.getElementById("target");
+        const source = document.getElementById("source");
+
+        target.addEventListener("dragover", e => e.preventDefault());
+        target.addEventListener("drop", e => {
+            e.preventDefault();
+            println("drop");
+            println(`    types: ${e.dataTransfer.types}`);
+            println(`    text/plain: ${e.dataTransfer.getData("text/plain")}`);
+            println(`    text/uri-list: ${JSON.stringify(e.dataTransfer.getData("text/uri-list"))}`);
+        });
+
+        println("Desktop drop with text and URLs:");
+        const targetRect = target.getBoundingClientRect();
+        const targetX = targetRect.left + 50;
+        const targetY = targetRect.top + 50;
+        internals.simulateDragStartWithData(0, 0, "dropped text", "https://example.com/a\nhttps://example.com/b");
+        internals.simulateDragMove(targetX, targetY);
+        internals.simulateDrop(targetX, targetY);
+
+        println("\nDrag of a selection:");
+        document.addEventListener("dragstart", e => {
+            println("dragstart");
+            println(`    target: ${e.target.nodeName}`);
+            println(`    types: ${e.dataTransfer.types}`);
+            println(`    text/plain: ${e.dataTransfer.getData("text/plain")}`);
+        });
+        getSelection().selectAllChildren(source);
+        const sourceRect = source.getBoundingClientRect();
+        const x = sourceRect.left + 30;
+        const y = sourceRect.top + sourceRect.height / 2;
+        internals.mouseDown(x, y);
+        internals.mouseMove(x + 40, y, 0, 1);
+        internals.mouseUp(x + 40, y);
+    });
+</script>

@@ -45,6 +45,7 @@
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentTestClient.h>
@@ -86,6 +87,59 @@ void WebContentClient::did_remove_blob_url_entries(Web::PageId page_id, Web::HTM
     // NB: A closed page's environments went with it, so its process can only revoke the entries it added itself.
     if (may_act_for_page(page_id))
         m_session->blob_url_store->remove_entries_added_by(urls, WeakPtr<WebContentClient> { *this });
+}
+
+// The process lets go of a lookup once it has a result, so it gets one even when the page that asked has closed.
+void WebContentClient::did_request_service_worker_registration(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_service_worker_registration(move(environment_id), request_id, move(client_url));
+        return;
+    }
+    async_service_worker_registration_lookup_finished(request_id, {});
+}
+
+void WebContentClient::did_request_service_worker_registrations(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_service_worker_registrations(move(environment_id), request_id);
+        return;
+    }
+    async_service_worker_registration_lookup_finished(request_id, {});
+}
+
+void WebContentClient::did_request_navigation_preload(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_navigation_preload(move(environment_id), request_id, registration_id, operation, move(header_value));
+        return;
+    }
+    async_navigation_preload_settled(request_id, {});
+}
+
+// The process waits for the result, so it gets one even when the page that asked has closed.
+void WebContentClient::did_request_cache_storage_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_cache_storage_operation(move(environment_id), request_id, move(request));
+        return;
+    }
+    async_cache_storage_operation_finished(request_id, Web::ServiceWorker::CacheStorageError::InvalidStateError);
+}
+
+// The registry waits for every process it asked, so this reaches it even when the page that answers has closed.
+void WebContentClient::did_provide_service_worker_client_snapshots(Web::PageId, u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots)
+{
+    // A process describes only the clients that it hosts.
+    snapshots.remove_all_matching([&](auto const& snapshot) { return !hosted_environment(snapshot.id).has_value(); });
+    session().service_worker_registry->client_did_provide_service_worker_client_snapshots(gather_id, ServiceWorkerClientConnection { *this }, move(snapshots));
+}
+
+void WebContentClient::did_navigate_service_worker_client(Web::PageId, u64 navigation_id, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> window_client, Optional<Utf16String> started_navigation_id)
+{
+    if (window_client.has_value() && !hosted_environment(window_client->id).has_value())
+        window_client = {};
+    session().service_worker_registry->client_did_navigate_service_worker_client(navigation_id, ServiceWorkerClientConnection { *this }, error, move(window_client), move(started_navigation_id));
 }
 
 void WebContentClient::close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)
@@ -473,7 +527,7 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
             page->set_detached_close_pending(false);
         // NB: The process can stay alive for other pages or for a shared worker, and the document must not go on in it.
         //     Its close steps run through the traversable that is going away, so it cannot close by itself.
-        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this))
+        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
             page->async_discard_embedded_page();
         PictureInPictureManager::the().close_window_and_its_page(*page);
         // NB: Other tabs can keep the process alive, so its page has to go as well.
@@ -484,12 +538,6 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
     forget_compositor_context(Web::compositor_context_id_for_page(page_id));
     release_unneeded_representing_pages();
     close_server_if_unused();
-}
-
-void WebContentClient::fail_renderer_owned_downloads()
-{
-    for (auto& page : m_pages)
-        page.value->fail_renderer_owned_downloads();
 }
 
 void WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTraversable& traversable)
@@ -617,7 +665,7 @@ void WebContentClient::close_server_if_unused()
         any_detached_close_pending |= page.value->detached_close_pending();
     }
 
-    if (WorkerAgentManager::the().hosts_shared_worker(*this))
+    if (WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
         return;
 
     if (!any_detached_close_pending) {
@@ -685,7 +733,7 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
         Application::the().update_compositor_context_scales_frames_to_fit(context_id, view.scales_frames_to_fit());
         view.recreate_remote_layer_after_compositor_reconnect({});
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
-        Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second());
+        Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second(), view.high_dynamic_range_headroom());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());
         Application::the().update_compositor_context_presents_from_cpu_memory(context_id, view.presents_from_cpu_memory());
         view.update_ui_overlays();
@@ -739,7 +787,6 @@ void WebContentClient::did_lose_process()
         lost.page->traversable().remove_page(*lost.page);
 
     cancel_navigation_transactions();
-    fail_renderer_owned_downloads();
     remove_blob_url_entries();
     StorageAreaRegistry::the().remove_listener(*this);
 
@@ -1044,14 +1091,6 @@ void WebContentClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id
     async_storage_area_reset(area_id, move(keys), move(values));
 }
 
-Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentClient::did_start_download_without_request(Web::PageId page_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size)
-{
-    if (auto* page = this->page(page_id))
-        return page->did_start_download_without_request(move(url), move(suggested_filename), total_size);
-
-    return Optional<u64> {};
-}
-
 void WebContentClient::did_start_drag(Web::PageId page_id, Web::DragData drag_data)
 {
     if (auto* page = this->page(page_id))
@@ -1279,20 +1318,27 @@ Messages::WebContentClient::DidLoseRequestServerConnectionResponse WebContentCli
     return move(connection.value().handle);
 }
 
-Messages::WebContentClient::RequestMediaServerConnectionResponse WebContentClient::request_media_server_connection()
+void WebContentClient::request_media_server_connection()
 {
-    auto connection = connect_new_media_server_client(m_media_server_client, child_id(), is_private(), [weak_self = make_weak_ptr<WebContentClient>()]() -> ErrorOr<IPC::TransportHandle> {
+    // A MediaServer cannot take in new platform features once it is running, so it is not launched without them.
+    Application::the().when_platform_features_are_current([weak_self = make_weak_ptr<WebContentClient>()] {
         auto self = weak_self.strong_ref();
-        if (!self)
-            return Error::from_string_literal("The WebContent process is gone");
-        return self->connect_audio_server_client();
+        if (!self || !self->is_open())
+            return;
+        auto connection = connect_new_media_server_client(self->m_media_server_client, self->child_id(), self->is_private(), [weak_self]() -> ErrorOr<IPC::TransportHandle> {
+            auto self = weak_self.strong_ref();
+            if (!self)
+                return Error::from_string_literal("The WebContent process is gone");
+            return self->connect_audio_server_client();
+        });
+        if (connection.is_error()) {
+            warnln("Unable to connect a MediaServer client: {}", connection.error());
+            self->async_media_server_connection_ready(OptionalNone {});
+            return;
+        }
+        self->m_media_server_client_id = connection.value().client_id;
+        self->async_media_server_connection_ready(move(connection.value().handle));
     });
-    if (connection.is_error()) {
-        warnln("Unable to connect a MediaServer client: {}", connection.error());
-        return OptionalNone {};
-    }
-    m_media_server_client_id = connection.value().client_id;
-    return move(connection.value().handle);
 }
 
 void WebContentClient::request_video_presentation_channel()
@@ -1506,7 +1552,7 @@ void WebContentClient::decide_audio_capture_request(u64 request_id, Audio::Playb
     auto tab_view = page->view().tab_view();
 
     // Only a site the user allowed gets the system to ask the user, if it never has.
-    tab_view->ensure_microphone_authorization([weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+    tab_view->ensure_capture_authorization(CaptureDevice::Microphone, [weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
         auto self = weak_self.strong_ref();
         if (!self || !self->m_audio_server_client || !self->m_audio_server_client->is_open())
             return;
@@ -1679,10 +1725,10 @@ ErrorOr<void> WebContentClient::ensure_camera_server_controller()
     if (!preferred_camera().is_empty())
         m_camera_server_client->async_set_preferred_device(preferred_camera());
 
-    m_camera_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 request_id, ByteString const&, u64) {
+    m_camera_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 request_id, ByteString const&, u64 page_label) {
         auto self = weak_self.strong_ref();
         if (self && tab_id == self->m_audio_tab_id)
-            self->decide_camera_capture_request(request_id);
+            self->decide_camera_capture_request(request_id, page_label);
     };
     m_camera_server_client->on_capture_activity_changed = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, u64 page_label, bool capturing) {
         auto self = weak_self.strong_ref();
@@ -1770,11 +1816,25 @@ void WebContentClient::update_capture_permissions()
     update_camera_capture_permission();
 }
 
-void WebContentClient::decide_camera_capture_request(u64 request_id)
+void WebContentClient::decide_camera_capture_request(u64 request_id, u64 page_label)
 {
-    // FIXME: Have the system asked for the camera where it keeps one from the browser (macOS), as for the microphone.
-    if (m_camera_server_client && m_camera_server_client->is_open())
-        m_camera_server_client->async_capture_decided(request_id, page_permitting_camera_capture() != nullptr);
+    auto* page = page_permitting_camera_capture();
+    if (!page) {
+        m_camera_server_client->async_capture_decided(request_id, false);
+        return;
+    }
+
+    // As for the microphone, the label only says where the user hears of a refusal.
+    if (auto* named_page = this->page(Web::PageId { page_label }); named_page && page_permits_camera_capture(*named_page))
+        page = named_page;
+
+    page->view().tab_view()->ensure_capture_authorization(CaptureDevice::Camera, [weak_self = make_weak_ptr<WebContentClient>(), request_id](bool authorized) {
+        auto self = weak_self.strong_ref();
+        if (!self || !self->m_camera_server_client || !self->m_camera_server_client->is_open())
+            return;
+        // The user may have taken the permission away while the system asked.
+        self->m_camera_server_client->async_capture_decided(request_id, authorized && self->page_permitting_camera_capture());
+    });
 }
 
 // The CameraServer counts every capture stream of the process, but the renderer labels them, so a label counts only for

@@ -31,19 +31,6 @@ File File::adopt_socket(Core::SocketHandle socket)
     return File(Attachment::from_socket(move(socket)));
 }
 
-File File::adopt_fd(int fd)
-{
-    return adopt_handle(Core::Handle::adopt(fd < 0 ? nullptr : to_handle(fd)));
-}
-
-ErrorOr<File> File::clone_fd(int fd)
-{
-    auto borrowed = Core::Handle::adopt(fd < 0 ? nullptr : to_handle(fd));
-    auto duplicate = borrowed.duplicate();
-    (void)borrowed.release();
-    return adopt_handle(TRY(move(duplicate)));
-}
-
 File File::adopt_attachment(Attachment attachment)
 {
     return File(move(attachment));
@@ -73,26 +60,9 @@ ErrorOr<File> File::clone() const
     return File(TRY(m_attachment.duplicate()));
 }
 
-int File::fd() const
-{
-    return m_attachment.is_valid() ? static_cast<int>(m_attachment.native()) : -1;
-}
-
-int File::take_fd() const
-{
-    if (!m_attachment.is_valid())
-        return -1;
-    return static_cast<int>(m_attachment.release_native());
-}
-
 Core::Handle File::take_handle() const
 {
     return m_attachment.release_handle();
-}
-
-Core::SocketHandle File::take_socket() const
-{
-    return m_attachment.release_socket();
 }
 
 Attachment File::take_attachment() const
@@ -176,11 +146,6 @@ int File::take_fd() const
 Core::Handle File::take_handle() const
 {
     return Core::Handle::adopt(take_fd());
-}
-
-Core::SocketHandle File::take_socket() const
-{
-    return Core::SocketHandle::adopt(take_fd());
 }
 
 template<>

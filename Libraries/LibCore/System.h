@@ -34,9 +34,6 @@
 #    include <io.h>
 
 #    define O_CLOEXEC O_NOINHERIT
-#    define STDIN_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdin))))
-#    define STDOUT_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stdout))))
-#    define STDERR_FILENO to_fd(reinterpret_cast<void*>(_get_osfhandle(_fileno(stderr))))
 #    define S_ISDIR(mode) (((mode) & S_IFMT) == S_IFDIR)
 #    define S_ISREG(mode) (((mode) & S_IFMT) == S_IFREG)
 
@@ -149,7 +146,6 @@ enum class MemoryTag {
 CORE_API ErrorOr<void*> reserve_address_space(size_t size, MemoryTag = MemoryTag::None);
 CORE_API ErrorOr<void*> allocate_anonymous_memory(size_t size, MemoryTag = MemoryTag::None);
 CORE_API ErrorOr<void> commit_memory(void* address, size_t size, MemoryTag = MemoryTag::None);
-CORE_API ErrorOr<void> protect_memory_readonly(void* address, size_t size);
 CORE_API ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag = MemoryTag::None);
 CORE_API ErrorOr<void> release_address_space(void* address, size_t size);
 
@@ -157,8 +153,8 @@ CORE_API ErrorOr<void> release_address_space(void* address, size_t size);
 
 #if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<void> close(int fd);
-#endif
 CORE_API ErrorOr<int> dup(int source_fd);
+#endif
 // Whether a pipe's read end is read by this process's own code, or by another process's, such as a child that is given
 // it as its standard input. On Windows, a Notifier can only watch a read end that is read internally, and only one that
 // is read externally can be read by code that does not use overlapped I/O.
@@ -170,11 +166,18 @@ CORE_API ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd = PipeReadEnd::R
 #if defined(AK_OS_WINDOWS)
 // Two connected ends of a named pipe, each read and written, as socketpair() gives elsewhere.
 CORE_API ErrorOr<Array<Handle, 2>> duplex_pipe();
+enum class PipeDirection : u8 {
+    OneWay,
+    Duplex,
+};
+CORE_API ErrorOr<Array<Handle, 2>> unnamed_pipe(PipeDirection, size_t buffer_size);
 // A handle to the device that an event loop polls its sockets through. Polls are issued through it, and that is all it
 // is good for: it is not a socket. The device is opened by name, which a process in a sandbox may not be allowed to do.
 CORE_API ErrorOr<Handle> open_socket_poller();
 #endif
+#if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<void> set_close_on_exec(int fd, bool enabled);
+#endif
 CORE_API ErrorOr<void> set_close_on_exec(Handle const&, bool enabled);
 CORE_API ErrorOr<void> set_close_on_exec(SocketHandle const&, bool enabled);
 #if !defined(AK_OS_WINDOWS)
@@ -197,32 +200,39 @@ ErrorOr<void> getsockopt(SocketHandle::NativeType sockfd, int level, int option,
 CORE_API ErrorOr<void> setsockopt(SocketHandle::NativeType sockfd, int level, int option, void const* value, socklen_t value_size);
 ErrorOr<void> getsockname(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
 ErrorOr<void> getpeername(SocketHandle::NativeType sockfd, struct sockaddr*, socklen_t*);
+#if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<Array<SocketHandle, 2>> socketpair(int domain, int type, int protocol);
+#endif
 CORE_API ErrorOr<void> set_socket_blocking(SocketHandle::NativeType socket, bool enabled);
 ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servname, struct addrinfo const& hints);
 
 // Process and miscellaneous helpers; operation-named, native on all platforms.
 CORE_API ErrorOr<ByteString> getcwd();
 CORE_API ErrorOr<void> chdir(StringView path);
+CORE_API ErrorOr<bool> isatty(Handle const&);
+#if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<bool> isatty(int fd);
+#endif
 
 struct TerminalSize {
     size_t columns { 0 };
     size_t rows { 0 };
 };
 
-// Queries the size of the terminal the given fd refers to.
-CORE_API ErrorOr<TerminalSize> terminal_size(int fd);
+// Queries the size of the terminal the given handle refers to.
+CORE_API ErrorOr<TerminalSize> terminal_size(Handle const&);
 
-// Makes the terminal the given fd refers to interpret ANSI escape sequences. This is a no-op on POSIX, where
+// Makes the terminal the given handle refers to interpret ANSI escape sequences. This is a no-op on POSIX, where
 // terminals interpret escape sequences natively; on Windows it must be called before writing them to a console.
-CORE_API ErrorOr<void> enable_ansi_escape_sequence_processing(int fd);
+CORE_API ErrorOr<void> enable_ansi_escape_sequence_processing(Handle const&);
 CORE_API unsigned hardware_concurrency();
 CORE_API u64 physical_memory_bytes();
 CORE_API ErrorOr<ByteString> current_executable_path();
 CORE_API int getpid();
 CORE_API ErrorOr<void> sleep_ms(u32 milliseconds);
 
+#if !defined(AK_OS_WINDOWS)
 CORE_API ErrorOr<size_t> transfer_file_through_socket(int source_fd, SocketHandle::NativeType target_socket, size_t source_offset, size_t source_length);
+#endif
 
 }

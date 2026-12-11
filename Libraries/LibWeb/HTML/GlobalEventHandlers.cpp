@@ -5,7 +5,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/HTML/AttributeNames.h>
@@ -13,15 +12,12 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/GlobalEventHandlers.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowEventHandlers.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
 namespace Web::HTML {
-
-GlobalEventHandlers::~GlobalEventHandlers() = default;
 
 // The event target whose event handler an event handler IDL attribute gets and sets, given the object it is on, as
 // Bindings/Rust/src/bindings/event_handlers.rs names them.
@@ -39,7 +35,7 @@ static GC::Ptr<DOM::EventTarget> event_handler_owner(DOM::EventTarget& object, U
     case EventHandlerOwner::DedicatedWorkerGlobalScopeMessage:
         return object;
     case EventHandlerOwner::HTMLElement:
-        return static_cast<GlobalEventHandlers&>(static_cast<HTMLElement&>(object)).global_event_handlers_to_event_target(event_type);
+        return static_cast<HTMLElement&>(object).global_event_handlers_to_event_target(event_type);
     case EventHandlerOwner::BodyOrFrameSet:
         // NB: The event handlers of WindowEventHandlers on a body or frameset element are those of the window of its
         //     node document.
@@ -53,35 +49,51 @@ static GC::Ptr<DOM::EventTarget> event_handler_owner(DOM::EventTarget& object, U
 extern "C" {
 
 // Called by Bindings/Rust/src/bindings/event_handlers.rs.
-JSValue web_html_event_handler_attribute(DOM::EventTarget*, FlatPtr event_type, EventHandlerOwner);
-void web_html_set_event_handler_attribute(DOM::EventTarget*, FlatPtr event_type, EventHandlerOwner, JSValue);
+WebIDL::CallbackType* web_html_event_handler_attribute(DOM::EventTarget*, FlatPtr event_type, EventHandlerOwner, DOM::UncompiledEventHandler*);
+void web_html_set_event_handler_attribute(DOM::EventTarget*, FlatPtr event_type, EventHandlerOwner, WebIDL::CallbackType* callback);
+WebIDL::CallbackType* web_html_other_world_event_handler_attribute(DOM::EventTarget*, FlatPtr event_type, EventHandlerOwner, Bindings::WrapperWorld* world);
+void web_html_set_other_world_event_handler_attribute(DOM::EventTarget*, FlatPtr event_type, EventHandlerOwner, Bindings::WrapperWorld* world, WebIDL::CallbackType* callback);
 bool web_html_is_event_handler_content_attribute(FlatPtr name);
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-JSValue web_html_event_handler_attribute(DOM::EventTarget* object, FlatPtr raw_event_type, EventHandlerOwner owner)
+// NB: The Rust bindings get the current value of an event handler that this writes to uncompiled_handler.
+WebIDL::CallbackType* web_html_event_handler_attribute(DOM::EventTarget* object, FlatPtr raw_event_type, EventHandlerOwner owner, DOM::UncompiledEventHandler* uncompiled_handler)
 {
     auto event_type = Utf16FlyString::from_raw(raw_event_type);
-    WebIDL::CallbackType* callback = nullptr;
     if (auto event_target = event_handler_owner(*object, event_type, owner))
-        callback = event_target->event_handler_attribute(event_type);
-    if (!callback)
-        return JS::HostABI::value_to_abi(JS::js_null());
-    return JS::HostABI::value_to_abi(callback->callback.ptr());
+        return event_target->event_handler_attribute(event_type, *uncompiled_handler);
+    return nullptr;
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
-void web_html_set_event_handler_attribute(DOM::EventTarget* object, FlatPtr raw_event_type, EventHandlerOwner owner, JSValue raw_value)
+// NB: The Rust bindings pass the value converted to an EventHandler, or null.
+void web_html_set_event_handler_attribute(DOM::EventTarget* object, FlatPtr raw_event_type, EventHandlerOwner owner, WebIDL::CallbackType* callback)
 {
-    // NB: EventHandler is [LegacyTreatNonObjectAsNull], so a value that is not an object sets the handler to null.
-    auto value = JS::HostABI::value_from_abi(raw_value);
-    GC::Ptr<WebIDL::CallbackType> callback;
-    if (value.is_object())
-        callback = GC::Heap::the().allocate<WebIDL::CallbackType>(value.as_object(), incumbent_realm(), WebIDL::OperationReturnsPromise::No);
     if (owner == EventHandlerOwner::DedicatedWorkerGlobalScopeMessage)
-        return static_cast<DedicatedWorkerGlobalScope&>(*object).set_onmessage(callback.ptr());
+        return static_cast<DedicatedWorkerGlobalScope&>(*object).set_onmessage(callback);
     auto event_type = Utf16FlyString::from_raw(raw_event_type);
     if (auto event_target = event_handler_owner(*object, event_type, owner))
         event_target->set_event_handler_attribute(event_type, callback);
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+// NB: For script of a wrapper world other than the main one.
+WebIDL::CallbackType* web_html_other_world_event_handler_attribute(DOM::EventTarget* object, FlatPtr raw_event_type, EventHandlerOwner owner, Bindings::WrapperWorld* world)
+{
+    auto event_type = Utf16FlyString::from_raw(raw_event_type);
+    if (auto event_target = event_handler_owner(*object, event_type, owner))
+        return event_target->other_world_event_handler_attribute(event_type, *world);
+    return nullptr;
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes
+// NB: For script of a wrapper world other than the main one. The onmessage setter of a DedicatedWorkerGlobalScope enables
+//     its port message queue in the main world only, as a worker has no other.
+void web_html_set_other_world_event_handler_attribute(DOM::EventTarget* object, FlatPtr raw_event_type, EventHandlerOwner owner, Bindings::WrapperWorld* world, WebIDL::CallbackType* callback)
+{
+    auto event_type = Utf16FlyString::from_raw(raw_event_type);
+    if (auto event_target = event_handler_owner(*object, event_type, owner))
+        event_target->set_other_world_event_handler_attribute(event_type, *world, callback);
 }
 
 bool web_html_is_event_handler_content_attribute(FlatPtr name)

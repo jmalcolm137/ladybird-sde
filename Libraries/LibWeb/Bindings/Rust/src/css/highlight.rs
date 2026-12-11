@@ -19,11 +19,8 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::setlike::context_of_set;
 use crate::bindings::setlike::{Setlike, WorldEntries, WritableSetlike};
+use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{CallContext, WebIdlResult};
-
-unsafe extern "C" {
-    fn web_css_abstract_range_of_wrapper(wrapper: *mut c_void) -> *mut c_void;
-}
 
 /// The enumeration HighlightType of CSS/Highlight.idl.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -36,7 +33,7 @@ pub(crate) enum HighlightType {
 /// The AbstractRange that a JS value of the value type of the setlike declaration wraps.
 fn range_of_value(value: Value) -> CppCell {
     // SAFETY: The bindings checked that the value is a wrapper of an AbstractRange.
-    unsafe { CppCell::from_raw(web_css_abstract_range_of_wrapper(value.as_object().as_ptr().cast())) }
+    unsafe { CppInterface::from_wrapper(value.as_object()) }.cell()
 }
 
 fn range_wrapper(cx: &CallContext, range: &CppCell) -> Value {
@@ -66,7 +63,7 @@ impl Wrappable for Highlight {}
 impl Highlight {
     // https://drafts.csswg.org/css-highlight-api-1/#dom-highlight-highlight
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         initial_ranges: MarkedVec<'_, CppInterface>,
     ) -> WebIdlResult<Ref<Self>> {
         // 1. Let highlight be the new Highlight object.
@@ -93,22 +90,22 @@ impl Highlight {
         Ok(highlight)
     }
 
-    pub(crate) fn priority(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn priority(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(self.priority.get())
     }
 
-    pub(crate) fn set_priority(&self, cx: &mut CallContext, priority: i32) -> WebIdlResult<()> {
+    pub(crate) fn set_priority(&self, cx: &BrandedCallContext<'_>, priority: i32) -> WebIdlResult<()> {
         if self.priority.replace(priority) != priority {
             self.invalidate_registries(cx.vm());
         }
         Ok(())
     }
 
-    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<HighlightType> {
+    pub(crate) fn r#type(&self, _: &CallContext) -> WebIdlResult<HighlightType> {
         Ok(self.highlight_type.get())
     }
 
-    pub(crate) fn set_type(&self, _: &mut CallContext, highlight_type: HighlightType) -> WebIdlResult<()> {
+    pub(crate) fn set_type(&self, _: &BrandedCallContext<'_>, highlight_type: HighlightType) -> WebIdlResult<()> {
         self.highlight_type.set(highlight_type);
         Ok(())
     }

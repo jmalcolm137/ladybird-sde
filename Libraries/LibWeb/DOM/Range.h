@@ -10,7 +10,6 @@
 #pragma once
 
 #include <LibGfx/Rect.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/DOM/AbstractRange.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/Export.h>
@@ -53,7 +52,6 @@ class WEB_API Range final : public AbstractRange {
 
 public:
     [[nodiscard]] static GC::Ref<Range> create(Document&);
-    [[nodiscard]] static WebIDL::ExceptionOr<GC::Ref<Range>> create_for_constructor(JS::Object&);
     [[nodiscard]] static GC::Ref<Range> create(GC::Ref<Node> start_container, WebIDL::UnsignedLong start_offset, GC::Ref<Node> end_container, WebIDL::UnsignedLong end_offset);
 
     virtual ~Range() override;
@@ -76,17 +74,15 @@ public:
 
     void update_owner_document(Badge<Document>) { update_owner_document(); }
 
-    GC::Ref<Geometry::DOMRectList> get_client_rects();
-    GC::Ref<Geometry::DOMRect> get_bounding_client_rect();
-
     // The rectangles of getClientRects() and getBoundingClientRect().
-    Vector<Gfx::DoubleRect> client_rects();
-    Gfx::DoubleRect bounding_client_rect();
 
     bool contains_node(GC::Ref<Node>) const;
 
     // NB: Only the hooks of Selection/Selection.cpp call this.
     void set_associated_selection(GC::Ptr<Selection::Selection>);
+
+    // NB: For WebContent, which cannot call into Rust directly.
+    Gfx::DoubleRect bounding_client_rect();
 
     WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> create_contextual_fragment(TrustedTypes::TrustedHTMLOrString const&);
     WebIDL::ExceptionOr<GC::Ref<DocumentFragment>> create_contextual_fragment(StringView fragment, HTML::ParserScriptingMode = HTML::ParserScriptingMode::Fragment);

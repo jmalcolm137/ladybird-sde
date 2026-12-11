@@ -4,8 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The definitions of WebRTC/RTCSFrameSenderTransform.idl that the interfaces implemented in Rust use,
-//! https://w3c.github.io/webrtc-encoded-transform/#sframe
+//! RTCSFrameSenderTransform, https://w3c.github.io/webrtc-encoded-transform/#rtcsframesendertransform
+
+use libjs_rust::api::Trace;
+
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::Wrappable;
+use crate::bindings::world::BrandedCallContext;
 
 // https://w3c.github.io/webrtc-encoded-transform/#enumdef-sframeciphersuite
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,4 +37,39 @@ pub(crate) enum SFrameCipherSuite {
 )]
 pub(crate) struct SFrameTransformOptions {
     pub(crate) cipher_suite: SFrameCipherSuite,
+}
+
+// https://w3c.github.io/webrtc-encoded-transform/#enumdef-sframetype
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    web_idl_bindings,
+    expect(dead_code, reason = "the SFrame transforms keep none of their options yet")
+)]
+pub(crate) enum SFrameType {
+    PerFrame,
+    PerPacket,
+}
+
+// https://w3c.github.io/webrtc-encoded-transform/#dictdef-rtcsframesendertransformoptions
+#[cfg_attr(
+    web_idl_bindings,
+    expect(dead_code, reason = "the SFrame transforms keep none of their options yet")
+)]
+pub(crate) struct RTCSFrameSenderTransformOptions {
+    pub(crate) parent: SFrameTransformOptions,
+    pub(crate) r#type: SFrameType,
+}
+
+// https://w3c.github.io/webrtc-encoded-transform/#rtcsframesendertransform
+#[derive(Trace)]
+pub(crate) struct RTCSFrameSenderTransform;
+
+impl Wrappable for RTCSFrameSenderTransform {}
+
+impl RTCSFrameSenderTransform {
+    // https://w3c.github.io/webrtc-encoded-transform/#dom-rtcsframesendertransform-rtcsframesendertransform
+    pub(crate) fn construct(_: &BrandedCallContext<'_>, _: RTCSFrameSenderTransformOptions) -> WebIdlResult<Self> {
+        // FIXME: RTCSFrameSenderTransform is a stub. Wire up the options once SFrame transforms are implemented.
+        Ok(Self)
+    }
 }

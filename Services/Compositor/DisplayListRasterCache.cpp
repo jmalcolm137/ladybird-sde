@@ -72,6 +72,8 @@ struct DisplayListRasterCache::ImageFrameImage {
     Gfx::DecodedImageFrame frame;
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     sk_sp<SkImage> image;
+    // This cache entry also owns the gain map frame through the primary frame.
+    sk_sp<SkImage> gain_map_image;
 };
 
 struct DisplayListRasterCache::VideoSinkImage {
@@ -193,6 +195,14 @@ void DisplayListRasterCache::forget_image_frames(ReadonlySpan<u64> image_frame_i
         m_image_frame_images.remove(id);
 }
 
+void DisplayListRasterCache::forget_images_of_image_frames()
+{
+    // Filters retain the images of the image frames that they were made with.
+    if (!m_image_frame_images.is_empty())
+        m_layer_image_filter_cache = nullptr;
+    m_image_frame_images.clear();
+}
+
 DisplayListRasterCache::LayerImageFilterCache& DisplayListRasterCache::ensure_layer_image_filter_cache()
 {
     if (!m_layer_image_filter_cache)
@@ -257,19 +267,28 @@ static sk_sp<SkImage> create_skia_image(Gfx::DecodedImageFrame const& frame, Ref
     return raster_image;
 }
 
-sk_sp<SkImage> DisplayListRasterCache::image_for_image_frame(Gfx::DecodedImageFrame const& frame, ImageFrameResourceId id, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
+sk_sp<SkImage> DisplayListRasterCache::image_for_image_frame(Gfx::DecodedImageFrame const& frame, ImageFrameResourceId id, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, ImageRendition rendition)
 {
-    if (auto cached = m_image_frame_images.get(id.value()); cached.has_value()) {
-        auto const& image = *cached.value();
-        // A frame replaced under the same id has pixels of its own, so this also catches a replacement that was
-        // not evicted.
-        if (image.frame.has_same_pixels_as(frame) && image.skia_backend_context.ptr() == skia_backend_context.ptr())
-            return image.image;
+    auto& cached = m_image_frame_images.ensure(id.value(), [&] {
+        return make<ImageFrameImage>(frame, skia_backend_context, sk_sp<SkImage> {});
+    });
+    // The pixels of a frame replaced under the same id are different even when it was not evicted.
+    if (!cached->frame.has_same_pixels_as(frame) || cached->frame.gain_map() != frame.gain_map()
+        || cached->skia_backend_context.ptr() != skia_backend_context.ptr()) {
+        cached = make<ImageFrameImage>(frame, skia_backend_context, sk_sp<SkImage> {});
     }
 
-    auto image = create_skia_image(frame, skia_backend_context);
-    m_image_frame_images.set(id.value(), make<ImageFrameImage>(frame, skia_backend_context, image));
-    return image;
+    if (rendition == ImageRendition::GainMap) {
+        auto const* gain_map = frame.gain_map();
+        if (!gain_map)
+            return nullptr;
+        if (!cached->gain_map_image)
+            cached->gain_map_image = create_skia_image(gain_map->image, skia_backend_context);
+        return cached->gain_map_image;
+    }
+    if (!cached->image)
+        cached->image = create_skia_image(frame, skia_backend_context);
+    return cached->image;
 }
 
 void DisplayListRasterCache::forget_video_sink(Media::VideoSinkHandle handle)

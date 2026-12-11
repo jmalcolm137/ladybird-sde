@@ -11,14 +11,17 @@ use libjs_rust::api::{ArrayBuffer, Gc, MarkedVec, Object, PropertyKey, ThrowComp
 
 use super::authenticator_assertion_response::AuthenticatorAssertionResponse;
 use super::authenticator_attestation_response::AuthenticatorAttestationResponse;
-use super::authenticator_response::{array_buffer_from_bytes, bytes_of_array_buffer};
+use super::authenticator_response::{
+    array_buffer_for_world_of_call, array_buffer_from_bytes, array_buffer_of, bytes_of_array_buffer,
+    stored_array_buffer,
+};
 use super::ceremony::is_user_verifying_platform_authenticator_available;
 use crate::bindings::conversions::{BufferSource, ToJs, record_to_js, sequence_to_js};
 use crate::bindings::environment_settings_object::current_settings_object;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, create_dictionary_object, set_dictionary_member, wrap};
-use crate::bindings::promise::{WebIdlPromise, create_resolved_promise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::credential_management::credential::Credential;
 
 /// https://w3c.github.io/webauthn/#dictdef-publickeycredentialparameters
@@ -176,7 +179,7 @@ pub(crate) enum AnyAuthenticatorResponse {
 pub(crate) struct PublicKeyCredential {
     credential: Credential,
     // https://w3c.github.io/webauthn/#dom-publickeycredential-identifier-slot
-    raw_id: Gc<ArrayBuffer>,
+    raw_id: StoredValue,
     // https://w3c.github.io/webauthn/#dom-publickeycredential-response
     response: AnyAuthenticatorResponse,
     // https://w3c.github.io/webauthn/#dom-publickeycredential-authenticatorattachment
@@ -226,20 +229,24 @@ fn base64url_decode(string: &Utf16String, member: &str) -> WebIdlResult<Vec<u8>>
     Ok(result.bytes)
 }
 
-fn base64url_decode_to_array_buffer(cx: &CallContext, string: &Utf16String, member: &str) -> WebIdlResult<Value> {
+fn base64url_decode_to_array_buffer(
+    cx: &BrandedCallContext<'_>,
+    string: &Utf16String,
+    member: &str,
+) -> WebIdlResult<Value> {
     let bytes = base64url_decode(string, member)?;
     Ok(Value::from_object(
         array_buffer_from_bytes(cx.vm(), cx.realm(), &bytes).upcast::<Object>(),
     ))
 }
 
-fn strings_to_js(cx: &CallContext, strings: Vec<Utf16String>) -> ThrowCompletionOr<Value> {
+fn strings_to_js(cx: &BrandedCallContext<'_>, strings: Vec<Utf16String>) -> ThrowCompletionOr<Value> {
     sequence_to_js(cx, strings, |string| string.to_js(cx))
 }
 
 /// The sequence of PublicKeyCredentialDescriptor that the sequence of PublicKeyCredentialDescriptorJSON describes.
 fn descriptors_from_json(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     descriptors: Vec<PublicKeyCredentialDescriptorJSON>,
     member: &str,
 ) -> WebIdlResult<Value> {
@@ -267,7 +274,7 @@ fn descriptors_from_json(
 
 /// The AuthenticationExtensionsClientInputs that the AuthenticationExtensionsClientInputsJSON describes.
 fn extensions_from_json(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     extensions: AuthenticationExtensionsClientInputsJSON,
 ) -> ThrowCompletionOr<Value> {
     let object = create_dictionary_object(cx);
@@ -283,7 +290,7 @@ fn extensions_from_json(
     Ok(Value::from_object(object))
 }
 
-fn set_member(cx: &CallContext, object: Gc<Object>, name: &str, value: Value) -> ThrowCompletionOr<()> {
+fn set_member(cx: &BrandedCallContext<'_>, object: Gc<Object>, name: &str, value: Value) -> ThrowCompletionOr<()> {
     set_dictionary_member(cx, object, &PropertyKey::from_utf8(name), value)
 }
 
@@ -291,7 +298,7 @@ pub(crate) fn base64url_of_array_buffer(buffer: &ArrayBuffer) -> Utf16String {
     base64url_encode(&bytes_of_array_buffer(buffer))
 }
 
-fn base64url_value(cx: &CallContext, buffer: &ArrayBuffer) -> ThrowCompletionOr<Value> {
+fn base64url_value(cx: &BrandedCallContext<'_>, buffer: &ArrayBuffer) -> ThrowCompletionOr<Value> {
     base64url_of_array_buffer(buffer).to_js(cx)
 }
 
@@ -304,7 +311,7 @@ impl PublicKeyCredential {
     ) -> Self {
         Self {
             credential: Credential::with_identifier(raw_id, "public-key"),
-            raw_id,
+            raw_id: stored_array_buffer(raw_id),
             response,
             authenticator_attachment,
             client_extension_results,
@@ -312,13 +319,13 @@ impl PublicKeyCredential {
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-rawid
-    pub(crate) fn raw_id(&self, _: &mut CallContext) -> WebIdlResult<Gc<ArrayBuffer>> {
+    pub(crate) fn raw_id(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Gc<ArrayBuffer>> {
         // This attribute returns the ArrayBuffer contained in the [[identifier]] internal slot.
-        Ok(self.raw_id)
+        array_buffer_for_world_of_call(cx, self.raw_id)
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-response
-    pub(crate) fn response(&self, cx: &mut CallContext) -> WebIdlResult<Value> {
+    pub(crate) fn response(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Value> {
         Ok(Value::from_object(match self.response {
             AnyAuthenticatorResponse::Attestation(response) => wrap(cx, response),
             AnyAuthenticatorResponse::Assertion(response) => wrap(cx, response),
@@ -326,14 +333,14 @@ impl PublicKeyCredential {
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-authenticatorattachment
-    pub(crate) fn authenticator_attachment(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn authenticator_attachment(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.authenticator_attachment.clone())
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-getclientextensionresults
     pub(crate) fn get_client_extension_results(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
     ) -> WebIdlResult<AuthenticationExtensionsClientOutputs> {
         // This operation returns the value of [[clientExtensionsResults]], which is a map containing extension
         // identifier → client extension output entries produced by the extension's client extension processing.
@@ -341,7 +348,7 @@ impl PublicKeyCredential {
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-tojson
-    pub(crate) fn to_json(&self, cx: &mut CallContext) -> WebIdlResult<Gc<Object>> {
+    pub(crate) fn to_json<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // This operation returns RegistrationResponseJSON or AuthenticationResponseJSON, which are JSON type
         // representations mirroring PublicKeyCredential, suitable for submission to a Relying Party server as an
         // application/json payload. The client is in charge of serializing values to JSON types as usual, but MUST
@@ -422,7 +429,7 @@ impl PublicKeyCredential {
             "id",
             self.credential.id_string().into_utf16_string().to_js(cx)?,
         )?;
-        set_member(cx, json, "rawId", base64url_value(cx, &self.raw_id)?)?;
+        set_member(cx, json, "rawId", base64url_value(cx, &array_buffer_of(self.raw_id))?)?;
         set_member(cx, json, "response", Value::from_object(response))?;
         if let Some(authenticator_attachment) = &self.authenticator_attachment {
             set_member(
@@ -457,40 +464,34 @@ impl PublicKeyCredential {
             Value::from_object(client_extension_results),
         )?;
         set_member(cx, json, "type", Utf16String::from_ascii(b"public-key").to_js(cx)?)?;
-        Ok(json)
+        Ok(Value::from_object(json).to_world_value(cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-isconditionalmediationavailable
-    pub(crate) fn is_conditional_mediation_available(cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn is_conditional_mediation_available<'w>(
+        cx: &mut BrandedCallContext<'w>,
+    ) -> WebIdlResult<world::Promise<'w>> {
         // NB: Conditional mediation needs an authenticator whose credentials the client can list without the user,
         //     which the built-in authenticator is.
         let is_available = window_from_global_object(current_settings_object(cx.vm()).global_object())
             .is_some_and(|window| is_user_verifying_platform_authenticator_available(&window));
-        Ok(create_resolved_promise(
-            cx.vm(),
-            cx.realm(),
-            Value::from_bool(is_available),
-        ))
+        Ok(StoredPromise::create_resolved(cx.vm(), cx.realm(), is_available).load(cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-isuserverifyingplatformauthenticatoravailable
-    pub(crate) fn is_user_verifying_platform_authenticator_available(
-        cx: &mut CallContext,
-    ) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn is_user_verifying_platform_authenticator_available<'w>(
+        cx: &mut BrandedCallContext<'w>,
+    ) -> WebIdlResult<world::Promise<'w>> {
         // Upon invocation, the client employs a client platform-specific procedure to discover available
         // user-verifying platform authenticators. If any are discovered, the promise is resolved with the value of
         // true. Otherwise, the promise is resolved with the value of false.
         let is_available = window_from_global_object(current_settings_object(cx.vm()).global_object())
             .is_some_and(|window| is_user_verifying_platform_authenticator_available(&window));
-        Ok(create_resolved_promise(
-            cx.vm(),
-            cx.realm(),
-            Value::from_bool(is_available),
-        ))
+        Ok(StoredPromise::create_resolved(cx.vm(), cx.realm(), is_available).load(cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-getclientcapabilities
-    pub(crate) fn get_client_capabilities(cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn get_client_capabilities<'w>(cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Promise<'w>> {
         // Keys in PublicKeyCredentialClientCapabilities MUST be sorted in ascending lexicographical order. The set of
         // keys SHOULD contain the set of enumeration values of ClientCapability, but the client MAY omit keys as it
         // deems necessary.
@@ -521,14 +522,14 @@ impl PublicKeyCredential {
             |value| value.to_js(cx),
         )
         .map_err(Exception::from)?;
-        Ok(create_resolved_promise(cx.vm(), cx.realm(), record))
+        Ok(StoredPromise::create_resolved(cx.vm(), cx.realm(), record).load(cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-parsecreationoptionsfromjson
-    pub(crate) fn parse_creation_options_from_json(
-        cx: &mut CallContext,
+    pub(crate) fn parse_creation_options_from_json<'w>(
+        cx: &mut BrandedCallContext<'w>,
         options: PublicKeyCredentialCreationOptionsJSON,
-    ) -> WebIdlResult<Gc<Object>> {
+    ) -> WebIdlResult<world::Value<'w>> {
         // Upon invocation, the client MUST convert the options argument into a new, identically-structured
         // PublicKeyCredentialCreationOptions object, using base64url encoding to decode any DOMString attributes in
         // PublicKeyCredentialCreationOptionsJSON that correspond to buffer source type attributes in
@@ -609,14 +610,14 @@ impl PublicKeyCredential {
         if let Some(extensions) = options.extensions {
             set_member(cx, result, "extensions", extensions_from_json(cx, extensions)?)?;
         }
-        Ok(result)
+        Ok(Value::from_object(result).to_world_value(cx))
     }
 
     // https://w3c.github.io/webauthn/#dom-publickeycredential-parserequestoptionsfromjson
-    pub(crate) fn parse_request_options_from_json(
-        cx: &mut CallContext,
+    pub(crate) fn parse_request_options_from_json<'w>(
+        cx: &mut BrandedCallContext<'w>,
         options: PublicKeyCredentialRequestOptionsJSON,
-    ) -> WebIdlResult<Gc<Object>> {
+    ) -> WebIdlResult<world::Value<'w>> {
         // Upon invocation, the client MUST convert the options argument into a new, identically-structured
         // PublicKeyCredentialRequestOptions object, using base64url encoding to decode any DOMString attributes in
         // PublicKeyCredentialRequestOptionsJSON that correspond to buffer source type attributes in
@@ -646,6 +647,6 @@ impl PublicKeyCredential {
         if let Some(extensions) = options.extensions {
             set_member(cx, result, "extensions", extensions_from_json(cx, extensions)?)?;
         }
-        Ok(result)
+        Ok(Value::from_object(result).to_world_value(cx))
     }
 }

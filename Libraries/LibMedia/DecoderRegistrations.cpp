@@ -9,6 +9,7 @@
 #include <LibMedia/FFmpeg/FFmpegAudioDecoder.h>
 #include <LibMedia/RemoteVideoDecoder.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegVideoDecoder.h>
+#include <LibMediaCodecs/RawYUVVideoDecoder.h>
 #ifdef AK_OS_MACOS
 #    include <LibMedia/AudioToolbox/AudioToolboxAudioDecoder.h>
 #endif
@@ -17,6 +18,7 @@
 #endif
 #ifdef AK_OS_WINDOWS
 #    include <LibMedia/WindowsMediaFoundation/WindowsMediaFoundationAudioDecoder.h>
+#    include <LibMediaCodecs/WindowsMediaFoundation/WindowsMediaFoundationVideoDecoder.h>
 #endif
 
 namespace Media {
@@ -26,9 +28,9 @@ DelegatedVideoDecoderSet remote_video_decoders()
     return { RemoteVideoDecoder::capabilities, RemoteVideoDecoder::try_create };
 }
 
-static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_ffmpeg_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data, DecoderLatency latency)
+static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_ffmpeg_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
 {
-    return NonnullOwnPtr<VideoDecoder> { TRY(FFmpeg::FFmpegVideoDecoder::try_create(codec_id, codec_initialization_data, latency)) };
+    return NonnullOwnPtr<VideoDecoder> { TRY(FFmpeg::FFmpegVideoDecoder::try_create(codec_id, codec_initialization_data)) };
 }
 
 ReadonlySpan<VideoDecoderRegistration> ffmpeg_video_decoders()
@@ -38,6 +40,38 @@ ReadonlySpan<VideoDecoderRegistration> ffmpeg_video_decoders()
 #ifdef AK_OS_LINUX
         VideoDecoderRegistration { FFmpeg::system_ffmpeg_video_decoder_capabilities, FFmpeg::create_system_ffmpeg_video_decoder },
 #endif
+    };
+    return decoders;
+}
+
+#ifdef AK_OS_WINDOWS
+static Optional<DecoderCapabilities> windows_media_foundation_software_capabilities(ParsedCodec const& codec)
+{
+    return WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::capabilities(codec, WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::Mode::Software);
+}
+
+static DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create_windows_media_foundation_software_video_decoder(CodecID codec_id, ReadonlyBytes codec_initialization_data)
+{
+    return NonnullOwnPtr<VideoDecoder> { TRY(WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::try_create(codec_id, codec_initialization_data, WindowsMediaFoundation::WindowsMediaFoundationVideoDecoder::Mode::Software)) };
+}
+#endif
+
+ReadonlySpan<VideoDecoderRegistration> platform_software_video_decoders()
+{
+#ifdef AK_OS_WINDOWS
+    static constexpr Array decoders {
+        VideoDecoderRegistration { windows_media_foundation_software_capabilities, create_windows_media_foundation_software_video_decoder },
+    };
+    return decoders;
+#else
+    return {};
+#endif
+}
+
+ReadonlySpan<VideoDecoderRegistration> raw_video_decoders()
+{
+    static Array const decoders {
+        VideoDecoderRegistration { RawYUVVideoDecoder::capabilities, RawYUVVideoDecoder::create },
     };
     return decoders;
 }

@@ -192,6 +192,12 @@ Layout::Node* first_wheel_scrollable_box_in_containing_block_chain(Layout::Node 
     return node.node_arena().node_if_live(read, Layout::RustFFI::render_state_first_wheel_scrollable_box_in_containing_block_chain(node.document_host(), committed_row_slot(node)));
 }
 
+Layout::Node* first_wheel_scrollable_box_along_axis_in_containing_block_chain(Layout::Node const& node, Gfx::Orientation axis, bool& chain_passes_scrolls_on)
+{
+    auto const& read = node.held_read();
+    return node.node_arena().node_if_live(read, Layout::RustFFI::render_state_first_wheel_scrollable_box_along_axis_in_containing_block_chain(node.document_host(), committed_row_slot(node), axis == Gfx::Orientation::Vertical, &chain_passes_scrolls_on));
+}
+
 Layout::Node* box_ending_scroll_chain(Layout::Node const& node, double delta_x, double delta_y)
 {
     auto const& read = node.held_read();
@@ -206,7 +212,7 @@ void scroll_text_offset_into_view(Layout::BegunRead const& read, DOM::Text const
     CSSPixelPoint scroll_offset;
     auto container = Layout::RustFFI::render_state_scroll_target_for_text_position(
         layout_node->document_host(), Layout::Node::slot_id(layout_node), offset,
-        affinity == TextAffinity::Downstream, scroll_block_direction == ScrollBlockDirection::Yes, &scroll_offset);
+        affinity == TextAffinity::Downstream, scroll_block_direction == ScrollBlockDirection::Yes, viewport_mapping(text.document()), &scroll_offset);
     if (auto* scroll_container = layout_node_for_committed_slot(read, layout_node->node_arena(), container))
         set_scroll_offset(*scroll_container, scroll_offset, CompositorScrollRequest::ProgrammaticJump);
 }

@@ -9,12 +9,14 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
 #include <AK/NonnullRawPtr.h>
 #include <AK/Optional.h>
 #include <AK/Variant.h>
+#include <AK/WeakPtr.h>
 #include <LibCompositing/Forward.h>
 #include <LibCompositing/Types.h>
 #include <LibCore/AnonymousBuffer.h>
@@ -28,6 +30,7 @@
 #include <LibGfx/DrmRenderNode.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibGfx/Point.h>
+#include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
 #include <LibIPC/Forward.h>
 #include <LibMain/Main.h>
@@ -47,6 +50,7 @@
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/WebDriver/Response.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowserProcess.h>
 #include <LibWebView/BrowsingSession.h>
@@ -115,7 +119,7 @@ public:
 
     Translator* translator() { return m_translator.ptr(); }
     void set_translator(OwnPtr<Translator>);
-    MicrophoneAuthorizer& microphone_authorizer();
+    CaptureAuthorizer& capture_authorizer();
     DefaultBrowser& default_browser();
     static FontService& font_service() { return *the().m_font_service; }
     static FontServiceHost& font_service_host() { return *the().m_font_service_host; }
@@ -280,6 +284,9 @@ public:
     void update_webdriver_session_config(Badge<WebDriverBrowserConnection>, Function<void(WebDriverSessionConfig&)> update);
     Optional<u64> webdriver_page_load_timeout() const;
     void complete_webdriver_content_command(u64 command_id, Web::WebDriver::Response);
+    // The command takes a screenshot with the request it is sent with, and is answered once both the Compositor and the
+    // process have answered.
+    Compositing::ScreenshotRequestId begin_webdriver_screenshot_command(u64 command_id, String name, WebContentPage&);
 
     Web::CompositorContextId allocate_compositor_context_id();
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
@@ -289,12 +296,13 @@ public:
     ErrorOr<IPC::TransportHandle> connect_new_compositor_canvas_client();
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
+    size_t compositor_restart_count() const { return m_compositor_restart_count; }
     void register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     ErrorOr<void> try_register_compositor_context(WebContentClient&, Web::CompositorContextId, Optional<Web::PageId> page_id);
     void update_compositor_viewport(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress = Compositing::WindowResizingInProgress::No);
     void update_compositor_ui_overlays(Web::CompositorContextId, Compositing::UIOverlays const&);
     void update_compositor_high_dynamic_range_surfaces();
-    void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate);
+    void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom);
     void update_compositor_context_visibility(Web::CompositorContextId, Web::HTML::VisibilityState);
     void update_compositor_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
     void update_compositor_context_scales_frames_to_fit(Web::CompositorContextId, bool);
@@ -312,6 +320,11 @@ public:
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
     void commit_synchronized_resize(u64 remote_layer_id, u64 token);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
+    // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
+    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    void cancel_screenshot(Compositing::ScreenshotRequestId);
+    void web_content_did_cancel_screenshot(WebContentClient&, Compositing::ScreenshotRequestId);
     bool handle_and_dispatch_key_event_in_compositor(Web::CompositorContextId, Web::KeyEvent const&, bool allow_keyboard_scroll);
     bool handle_and_dispatch_pinch_event_in_compositor(Web::CompositorContextId, Web::PinchEvent const&);
     bool handle_and_dispatch_mouse_event_in_compositor(Web::CompositorContextId, Web::MouseEvent const&);
@@ -464,7 +477,7 @@ protected:
     virtual void create_platform_options(BrowserOptions&, RequestServerOptions&, WebContentOptions&) { }
     virtual void create_platform_actions() { }
     virtual Core::EventLoop& create_platform_event_loop();
-    virtual NonnullOwnPtr<MicrophoneAuthorizer> create_microphone_authorizer();
+    virtual NonnullOwnPtr<CaptureAuthorizer> create_capture_authorizer();
     virtual NonnullOwnPtr<DefaultBrowser> create_default_browser();
 
     virtual bool should_coordinate_browser_process() const { return true; }
@@ -495,6 +508,7 @@ private:
     ErrorOr<void> create_profile(Optional<StringView> profile_name, Optional<StringView> profile_path, bool temporary_profile);
     void create_mach_port_server(ByteString const& profile_identity);
     void update_website_color_scheme();
+    void send_motion_preference_to_compositor();
     ErrorOr<NonnullRefPtr<WebContentClient>> create_web_content_client(BrowsingSession&, Web::PageId initial_page_id, Optional<Web::HTML::CrossProcessId> navigable_to_adopt = {}, Optional<Web::HTML::CrossProcessId> initial_document_state_id = {}, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables = {}, Optional<Web::HTML::SessionHistoryEntryDescriptor> canonical_initial_history_entry = {}, Web::HTML::VisibilityState system_visibility_state = Web::HTML::VisibilityState::Hidden);
 
     ErrorOr<void> launch_services();
@@ -540,6 +554,7 @@ private:
     void schedule_permission_expiry();
 
     void initialize_page_options();
+    void initialize_extensions();
 
     void update_ui_process_loader_config();
 
@@ -686,6 +701,10 @@ private:
     bool m_content_blocker_list_update_cancelled { false };
     bool m_content_blocker_list_update_had_success { false };
 
+    OwnPtr<ExtensionRegistry> m_extension_registry;
+    Vector<ByteString> m_extension_directories;
+    Vector<ByteString> m_extension_ids_to_forget;
+
     RefPtr<WebDriverBrowserConnection> m_webdriver_browser_connection;
     bool m_webdriver_browser_connection_failed { false };
     WebDriverSessionConfig m_webdriver_session_config;
@@ -693,6 +712,26 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
+
+    struct PendingScreenshot {
+        WeakPtr<WebContentClient> client;
+        Web::PageId page_id;
+        Function<void(Optional<Gfx::ShareableBitmap>)> callback;
+    };
+    void ask_compositor_for_screenshot(Compositing::ScreenshotRequestId, i32 web_content_connection_id);
+    void did_take_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
+    void fail_screenshots_of_closed_web_content_clients();
+    HashMap<Compositing::ScreenshotRequestId, PendingScreenshot> m_pending_screenshots;
+    u64 m_next_screenshot_request_id { 1 };
+
+    struct WebDriverScreenshotCommand {
+        String name;
+        Compositing::ScreenshotRequestId request_id;
+        Optional<Optional<Gfx::ShareableBitmap>> screenshot;
+        Optional<Web::WebDriver::Response> response;
+    };
+    void complete_webdriver_screenshot_command_if_answered(u64 command_id);
+    HashMap<u64, WebDriverScreenshotCommand> m_webdriver_screenshot_commands;
     u64 m_compositor_generation { 0 };
     RefPtr<CompositorPresentationClient> m_compositor_presentation_client;
     u64 m_compositor_presentation_id { 0 };
@@ -705,6 +744,7 @@ private:
     size_t m_compositor_restart_count { 0 };
     // Set when the Browser ends a Compositor to relaunch it with other features, which does not count as a crash.
     bool m_compositor_relaunch_is_planned { false };
+    RefPtr<Core::Timer> m_compositor_relaunch_timer;
     ByteString m_compositor_launched_features;
     bool m_compositor_gpu_painting_enabled { true };
 
@@ -745,7 +785,7 @@ private:
     OwnPtr<Core::GeolocationProvider> m_geolocation_provider;
     OwnPtr<SpellChecker> m_spell_checker;
     OwnPtr<Translator> m_translator;
-    OwnPtr<MicrophoneAuthorizer> m_microphone_authorizer;
+    OwnPtr<CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<DefaultBrowser> m_default_browser;
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 

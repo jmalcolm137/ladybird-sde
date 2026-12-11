@@ -26,6 +26,12 @@
 
 namespace WebView {
 
+inline Web::HTML::HistoryHandlingBehavior to_history_handling_behavior(Web::Bindings::NavigationHistoryBehavior history_handling)
+{
+    VERIFY(history_handling != Web::Bindings::NavigationHistoryBehavior::Auto);
+    return history_handling == Web::Bindings::NavigationHistoryBehavior::Push ? Web::HTML::HistoryHandlingBehavior::Push : Web::HTML::HistoryHandlingBehavior::Replace;
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
 // One navigation, from its admission until its document is activated or it ends without one.
 class CanonicalNavigation final : public RefCounted<CanonicalNavigation> {
@@ -43,6 +49,13 @@ public:
     struct EvaluatingJavaScriptURL {
         static constexpr auto runs_in = RunsIn::Host;
     };
+    // Step 23, held while a navigation being finalized is to activate a document in another page.
+    struct WaitingForWorker {
+        Web::HTML::NavigationStartRequest start_request;
+        Optional<WebContentPage::SourceOfNavigation> source;
+        // The page holding the navigation, which hosted navigable's active document when it was admitted.
+        NonnullRefPtr<WebContentPage> holding_page;
+    };
     // Step 23.1.
     struct CheckingIfUnloadingIsCanceled {
         static constexpr auto runs_in = RunsIn::Worker;
@@ -58,7 +71,7 @@ public:
         static constexpr auto runs_in = RunsIn::Host;
         RefPtr<NavigationLoader> loader;
     };
-    using State = Variant<EvaluatingJavaScriptURL, CheckingIfUnloadingIsCanceled, Populating, Finalizing>;
+    using State = Variant<EvaluatingJavaScriptURL, WaitingForWorker, CheckingIfUnloadingIsCanceled, Populating, Finalizing>;
 
     struct Start {
         URL::URL url;
@@ -85,6 +98,13 @@ public:
     RefPtr<WebContentPage> page {};
     // Navigate's historyEntry, whose document state holds the document populated for it.
     RefPtr<CanonicalSessionHistoryEntry> history_entry {};
+    // How the populated document's entry is added to session history. A javascript: URL navigation has none: it
+    // replaces the entry, with the user involvement its agent reports.
+    struct HistoryChange {
+        Web::HTML::HistoryHandlingBehavior history_handling;
+        Web::HTML::UserNavigationInvolvement user_involvement;
+    };
+    Optional<HistoryChange> history_change {};
     // Held so that revoking the blob URL the navigation is to cannot take the entry away from it.
     BlobURLHandle blob_url;
 

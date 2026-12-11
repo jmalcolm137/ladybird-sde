@@ -78,8 +78,7 @@ struct WEBVIEW_API ChangingNavigable {
     bool update_only { false };
 
     // Steps 2 and 3 of afterDocumentPopulated, which the continuation applies after potential unloads.
-    bool clears_classic_history_api_state { false };
-    bool clears_navigable_target_name { false };
+    Web::HTML::HistoryEntryUpdates history_entry_updates;
 
     // targetEntry's document, as the job's process has it.
     RefPtr<CanonicalDocument> target_document(WebContentPage const& job_page) const;
@@ -152,15 +151,14 @@ public:
     Vector<NonnullOwnPtr<ChangingNavigable>> const& changing_navigables() const { return m_changing_navigables; }
     ChangingNavigable* changing_navigable(Web::HTML::CrossProcessId) const;
 
-    void changing_navigable_job_completed(ChangingNavigable&, Web::HTML::ChangingNavigableHistoryStepJobDisposition);
+    void after_document_populated(ChangingNavigable&, bool update_only);
     void nonchanging_navigable_updated();
     // The run goes on once its continuations are processed again.
     void end_changing_navigable_job(ChangingNavigable&);
     void process_changing_navigable_continuations();
 
 private:
-    void get_changing_and_nonchanging_navigables();
-    void run_changing_navigable_jobs();
+    void continue_after_unload_check();
     void update_nonchanging_navigables();
     void set_current_session_history_step();
     void append_the_claimed_target_entry_again(CanonicalNavigable&, CanonicalSessionHistoryEntry& claimed_target_entry);

@@ -211,6 +211,17 @@ void AccessibilityInterface::collect_exposed_children(i64 node_id, QList<i64>& o
     }
 }
 
+QList<i64> const& AccessibilityInterface::exposed_children() const
+{
+    if (m_exposed_children_generation != m_manager->generation()) {
+        m_exposed_children.clear();
+        m_exposed_child_indexes.clear();
+        collect_exposed_children(m_node_id, m_exposed_children);
+        m_exposed_children_generation = m_manager->generation();
+    }
+    return m_exposed_children;
+}
+
 i64 AccessibilityInterface::find_unignored_parent(i64 node_id) const
 {
     auto const* data = m_manager->node(node_id);
@@ -227,6 +238,16 @@ i64 AccessibilityInterface::find_unignored_parent(i64 node_id) const
         parent_id = parent_data->parent_id;
     }
     return -1;
+}
+
+bool AccessibilityInterface::is_exposed(WebView::AccessibilityNodeData const* data)
+{
+    return data && !is_unnamed_container(*data) && data->role.view() != "text leaf"sv;
+}
+
+bool AccessibilityInterface::is_unnamed_container(WebView::AccessibilityNodeData const& data)
+{
+    return is_ignored_role(data.role.view(), data.name);
 }
 
 // QAccessibleInterface
@@ -349,8 +370,7 @@ QAccessibleInterface* AccessibilityInterface::parent() const
 
 QAccessibleInterface* AccessibilityInterface::child(int index) const
 {
-    QList<i64> children;
-    collect_exposed_children(m_node_id, children);
+    auto const& children = exposed_children();
     if (index < 0 || index >= children.size())
         return nullptr;
     return m_view->accessibility_interface_for_node(children[index]);
@@ -379,26 +399,21 @@ QAccessibleInterface* AccessibilityInterface::focusChild() const
 
 int AccessibilityInterface::childCount() const
 {
-    QList<i64> children;
-    collect_exposed_children(m_node_id, children);
-    return children.size();
+    return exposed_children().size();
 }
 
 int AccessibilityInterface::indexOfChild(QAccessibleInterface const* iface) const
 {
-    if (!iface)
+    // Qt may pass any interface here, and expects -1 for one that isn't a child of this one.
+    auto node_id = m_view->accessibility_node_id_of(iface);
+    if (!node_id.has_value())
         return -1;
-
-    // Qt may pass any interface here and expects -1 for one that's not our child — so a downcast would be undefined for
-    // anything that isn't an AccessibilityInterface. Instead compare identity against what our own children resolve to;
-    // child() hands out these same pointers.
-    QList<i64> children;
-    collect_exposed_children(m_node_id, children);
-    for (int index = 0; index < children.size(); ++index) {
-        if (m_view->accessibility_interface_for_node(children[index]) == iface)
-            return index;
+    auto const& children = exposed_children();
+    if (m_exposed_child_indexes.isEmpty()) {
+        for (int index = 0; index < children.size(); ++index)
+            m_exposed_child_indexes.insert(children[index], index);
     }
-    return -1;
+    return m_exposed_child_indexes.value(*node_id, -1);
 }
 
 QString AccessibilityInterface::text(QAccessible::Text t) const
@@ -1400,6 +1415,10 @@ QVariant AccessibilityInterface::attributeValue(QAccessible::Attribute key) cons
     else if (!role.is_empty())
         attrs[QStringLiteral("tag")] = QStringLiteral("div");
 
+    // "display": Browse modes in the NVDA family start a new line at an object only where this says it's a block.
+    if (!data->display.is_empty())
+        attrs[QStringLiteral("display")] = qstring_from_utf16_string(data->display);
+
     // "xml-roles": Orca uses this to distinguish landmark types.
     if (!role.is_empty() && role != "text leaf"sv) {
         attrs[QStringLiteral("xml-roles")] = qstring_from_utf16_string(data->role);
@@ -1482,6 +1501,14 @@ static Vector<Vector<WebView::AccessibilityNodeData const*>> table_row_groups(We
     return row_groups;
 }
 
+// NB: The spans come from the WebContent process, so bound them, and the width of the table, before they size anything.
+//     HTML caps colspan at 1000 and rowspan at 65534.
+static constexpr int max_column_span = 1000;
+static constexpr int max_row_span = 65534;
+static constexpr int max_column_count = 10'000;
+// NB: Row indices come from there too, and a row span is added to them.
+static constexpr int max_row_index = 1'000'000;
+
 // The cells of a table and the slots they cover, with the rows counted in tree order: the table's rows and the rows of
 // its row groups, looking through ignored generic containers as the rest of the bridge does.
 //
@@ -1493,14 +1520,6 @@ static Vector<Vector<WebView::AccessibilityNodeData const*>> table_row_groups(We
 // https://html.spec.whatwg.org/multipage/tables.html#forming-a-table
 static Vector<TableCellPlacement> table_cell_placements(WebView::AccessibilityTreeManager const& manager, WebView::AccessibilityNodeData const& table)
 {
-    // NB: The spans come from the WebContent process, so bound them, and the width of the table, before they size
-    //     anything. HTML caps colspan at 1000 and rowspan at 65534.
-    static constexpr int max_column_span = 1000;
-    static constexpr int max_row_span = 65534;
-    static constexpr int max_column_count = 10'000;
-    // NB: Row indices come from there too, and a row span is added to them.
-    static constexpr int max_row_index = 1'000'000;
-
     auto row_groups = table_row_groups(manager, table);
     auto every_row_has_table_index = all_of(row_groups, [](auto const& rows) {
         return all_of(rows, [](auto* row) {

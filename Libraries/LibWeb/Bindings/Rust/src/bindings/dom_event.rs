@@ -16,12 +16,19 @@ use libjs_rust::api::{
 
 use libweb_rust::dom::bindings::EventCell;
 
+use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::{SecurityCheckType, perform_a_security_check};
 
-unsafe extern "C" {
-    /// The host class of the wrappers of Event objects, which the host classes of the wrappers of the objects of every
-    /// interface that inherits from Event derive from, and which lives for as long as the program runs.
-    static web_bindings_event_wrapper_host_class: *const JSHostClass;
+/// The host class of the wrappers of Event objects, which the host classes of the wrappers of the objects of every interface
+/// that inherits from Event derive from.
+#[cfg(web_idl_bindings)]
+fn event_wrapper_host_class() -> &'static JSHostClass {
+    &crate::bindings::generated::wrapper_classes::EVENT_WRAPPER_HOST_CLASS
+}
+
+#[cfg(not(web_idl_bindings))]
+fn event_wrapper_host_class() -> &'static JSHostClass {
+    unreachable!("there are no wrappers of Event objects without their bindings")
 }
 
 /// An event that a binding runs on, as the start of the cell of its DOM::Event.
@@ -32,6 +39,25 @@ unsafe extern "C" {
 pub(crate) struct DomEvent(NonNull<c_void>);
 
 impl DomEvent {
+    /// The event that the wrapper of an event wraps, if it is one.
+    #[inline(always)]
+    pub(crate) fn of_wrapper(wrapper: &CppInterface) -> Option<Self> {
+        wrappable_of(&wrapper.wrapper()).map(Self)
+    }
+
+    /// The event that the value is the wrapper of, if it is one.
+    pub(crate) fn of_value(value: Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let object = value.as_object();
+        let host_class = event_wrapper_host_class();
+        if !is_host_instance_of(&object, host_class) {
+            return None;
+        }
+        wrappable_of(&object).map(Self)
+    }
+
     /// The start of the event's cell, as LibWeb's C++ exports take it.
     #[inline(always)]
     pub(crate) fn as_ptr(&self) -> *mut c_void {
@@ -62,8 +88,7 @@ pub(crate) fn this_event(
     }
     if this_value.is_object() {
         let object = this_value.as_object();
-        // SAFETY: LibWeb defines the host class, which lives for as long as the program runs.
-        let host_class = unsafe { &*web_bindings_event_wrapper_host_class };
+        let host_class = event_wrapper_host_class();
         // NB: The wrappable slot of every wrapper of an event holds its DOM::Event, which is the C++ object of an
         //     event of an interface implemented in Rust.
         if is_host_instance_of(&object, host_class)

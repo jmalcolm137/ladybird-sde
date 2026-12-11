@@ -79,14 +79,15 @@ public:
     static NonnullOwnPtr<EngineHeadlessWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, WebView::IsPrivate is_private)
     {
         auto view = adopt_own(*new EngineHeadlessWebView(move(theme), viewport_size, is_private));
-        view->initialize_tab(Web::HTML::VisibilityState::Visible);
+        // Upstream made this fallible (a page that cannot be shown rather than a crash); a fresh headless view must.
+        MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible));
         return view;
     }
 
     static NonnullOwnPtr<EngineHeadlessWebView> create_child(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, WebView::IsPrivate is_private, WebView::CanonicalTraversable& traversable)
     {
         auto view = adopt_own(*new EngineHeadlessWebView(move(theme), viewport_size, is_private));
-        view->initialize_tab(Web::HTML::VisibilityState::Visible, traversable);
+        MUST(view->initialize_tab(Web::HTML::VisibilityState::Visible, traversable));
         return view;
     }
 
@@ -799,7 +800,8 @@ void EngineServer::wire_tab(Tab& tab)
         }
     };
 
-    tab.view->on_favicon_change = [this, tab_id](Optional<Gfx::Bitmap const&> favicon) {
+    // NB: The icon URL (upstream's second argument) is not part of the engine protocol; the decoded icon is.
+    tab.view->on_favicon_change = [this, tab_id](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&>) {
         auto* tab = tab_for_id(tab_id);
         if (!tab)
             return;
@@ -1720,7 +1722,7 @@ void EngineServer::handle_edit_bookmark(JsonObject const& command)
     Optional<String> title;
     if (auto text = command.get_string("title"sv); text.has_value())
         title = *text;
-    EngineApplication::the().bookmark_store().edit_bookmark(*id, url.release_value(), move(title));
+    EngineApplication::the().bookmark_store().edit_bookmark(*id, url.release_value(), move(title), {});
     send_bookmarks();
     if (auto tab_id = command.get_u64("tab"sv); tab_id.has_value()) {
         if (auto* tab = tab_for_id(*tab_id))
@@ -2540,14 +2542,10 @@ void EngineServer::send_context_menu(Tab& tab, WebView::ContextMenuRequest reque
                 tab.view->download_url(navigation.url, WebView::ViewImplementation::PromptForPath::Yes, mime);
             }));
         }
-        add("Copy Image"_string, [bitmap = request.image_bitmap] {
-            if (!bitmap.has_value() || !bitmap->is_valid())
-                return;
-            auto encoded = Gfx::PNGWriter::encode(*bitmap->bitmap());
-            if (encoded.is_error())
-                return;
-            EngineApplication::the().insert_clipboard_item({ { { "image/png"_string, ByteString { encoded.value().bytes() } } } });
-        }, request.image_bitmap.has_value() && request.image_bitmap->is_valid());
+        // NB: Upstream no longer ships the image's pixels with the menu (they may need a full-size decode); the page
+        //     copies its last image context menu's image to the clipboard when asked. The engine host is the UI
+        //     process, so the item it inserts is the one the engine's clipboard serves.
+        add("Copy Image"_string, on_tab([](Tab& tab) { tab.view->copy_context_menu_image(); }), request.image_can_be_copied);
         if (request.can_inspect_element) {
             add_separator();
             add("Inspect Element"_string, on_tab([](Tab& tab) { tab.view->inspect_context_menu_element(); }));

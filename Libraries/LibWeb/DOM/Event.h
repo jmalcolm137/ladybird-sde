@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Utf16FlyString.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
@@ -17,7 +16,6 @@ namespace Web::Bindings {
 
 enum class InterfaceName : u16;
 class RustInterfaceCell;
-struct EventInit;
 
 }
 
@@ -46,13 +44,13 @@ public:
     // FIXME: These need explicit marking somehow.
     using TouchTargetList = Vector<GC::Ptr<EventTarget>>;
 
-    [[nodiscard]] static GC::Ref<Event> create(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, EventInit const& event_init = {});
+    // NB: This takes the relevant settings object of the global object that the event is created in, which gives the
+    //     time stamp of the event.
+    [[nodiscard]] static GC::Ref<Event> create(HTML::EnvironmentSettingsObject const& relevant_settings_object, Utf16FlyString const& event_name, EventInit const& event_init = {});
     [[nodiscard]] static GC::Ref<Event> create(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp);
     [[nodiscard]] static GC::Ref<Event> create_bubbling_composed(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp);
     [[nodiscard]] static GC::Ref<Event> create(Utf16FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp);
     [[nodiscard]] static GC::Ref<Event> create_for_constructor(Utf16FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp);
-    [[nodiscard]] static GC::Ref<Event> create_for_constructor(Utf16FlyString const& event_name, Bindings::EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp);
-    [[nodiscard]] static GC::Ref<Event> create_for_constructor(Utf16String const& event_name, Bindings::EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp);
 
     Event(Utf16FlyString const& type, HighResolutionTime::DOMHighResTimeStamp);
     Event(Utf16FlyString const& type, EventInit const&, HighResolutionTime::DOMHighResTimeStamp);
@@ -130,6 +128,11 @@ public:
     bool is_trusted() const { return m_event_core.is_trusted; }
     void set_is_trusted(bool is_trusted) { m_event_core.is_trusted = is_trusted; }
 
+    // NB: An event that reports an exception or a promise rejection of script of one wrapper world is dispatched only
+    //     to the listeners of that world, which the Rust bindings tell, see web_dom_listener_is_of_world_of_event().
+    bool is_for_one_world() const { return m_event_core.is_for_one_world; }
+    void set_for_one_world() { m_event_core.is_for_one_world = true; }
+
     void stop_propagation() { m_event_core.stop_propagation = true; }
 
     bool cancel_bubble() const { return m_event_core.stop_propagation; }
@@ -148,8 +151,6 @@ public:
     void init_event(Utf16FlyString const&, bool, bool);
 
     void set_time_stamp(double time_stamp) { m_time_stamp = time_stamp; }
-
-    Vector<GC::Root<EventTarget>> composed_path() const;
 
     template<typename T>
     bool fast_is() const = delete;

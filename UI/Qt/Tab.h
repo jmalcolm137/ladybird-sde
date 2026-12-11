@@ -11,6 +11,7 @@
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibCompositing/Types.h>
@@ -64,15 +65,20 @@ public:
     }
 };
 
-// What a restored tab shows until it's selected: It has no view, and so no WebContent process, until then.
+// What a tab that waits to load shows until it loads, such as a restored tab, or one of many tabs that the user opened
+// in the background: It has no view, and so no WebContent process, until then.
 struct DeferredTab {
-    SessionTabId session_tab_id { 0 };
+    // NB: A tab that the user just opened has no ID yet, as the window registers the tab with the session store.
+    Optional<SessionTabId> session_tab_id;
     URL::URL url;
     QString title;
     QIcon favicon;
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
+    // it, instead.
+    Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
 };
 
 class Popover;
@@ -189,7 +195,7 @@ signals:
     void title_changed(int id, QString const&);
     void favicon_changed(int id, QIcon const&);
     void audio_state_changed(int id);
-    void microphone_in_use_changed();
+    void capture_in_use_changed();
     void loading_changed();
     void performance_stats_changed();
     void loaded();
@@ -215,7 +221,6 @@ private:
     void show_zoom_popover(QAction& zoom_level);
     void show_translation_menu();
 
-    void recreate_location_edit_icons();
     void update_chrome_style();
     void update_tab_title();
     void leave_report_review();
@@ -238,7 +243,6 @@ private:
     Optional<URL::Origin> m_site_settings_popover_origin;
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
-    QPointer<QAction> m_translate_action;
     QPointer<QMenu> m_translation_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;

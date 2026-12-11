@@ -23,17 +23,24 @@ use crate::layout::node_data::{
     GENERATED_FOR_MARKER, NodeData, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of,
 };
 use crate::layout::quote_depth::QuoteDepthCursor;
-use crate::layout::text_chunker::{GraphemeSegmenter, code_point_at, code_unit_length_for_code_point};
+use crate::layout::text_chunker::GraphemeSegmenter;
 use crate::layout::tree_mutation::{HostCalls, OwedHostWork, UnplacedLayoutNode};
 use crate::layout::tree_plan::planner::StaleSubtreeScope;
-use crate::layout::tree_plan::table_fixup::{AnonymousTableBoxKind, display_for_table_fixup, is_tabular_container};
+use crate::layout::tree_plan::table_fixup::{
+    AnonymousTableBoxKind, child_list_change_fixes_table_up_again, display_for_table_fixup, is_tabular_container,
+};
 use crate::layout::tree_update_marks::layout_tree_update_reuse_reason;
 use crate::layout::{ComputedValuesView, FfiDisplay};
 use crate::painting::paint_read::PaintRead;
+use ak::character_types::is_ascii_space;
+use ak::unicode_utils::{code_point_at, code_unit_length_for_code_point};
 
 mod driver;
 mod list_unit;
 mod planned_build;
+
+pub(crate) use driver::PendingBuildChildLists;
+pub(in crate::layout) use driver::pending_build_keeps_boxes_of;
 
 type LayoutNode = NodeSlotId;
 
@@ -44,6 +51,9 @@ pub(crate) struct TreeBuilderState {
     /// reached beyond what such a relayout confines.
     rebuilt_subtree_roots: Vec<LayoutNode>,
     layout_tree_update_escaped_rebuild_roots: bool,
+    /// The new boxes whose subtrees the build built whole, holding no box the tree had: what counters they show is
+    /// resolved again. A rebuilt subtree root of a child list planned again may hold kept boxes, which keep theirs.
+    fresh_subtree_roots: Vec<LayoutNode>,
     /// The boxes of the child lists that gained boxes, each with the boxes that went into it.
     child_lists_that_gained_boxes: Vec<(LayoutNode, Vec<LayoutNode>)>,
     /// The boxes whose `::first-letter` is split out again once the build is over, see
@@ -376,15 +386,22 @@ fn has_unrendered_flat_tree_ancestor(host: &TreeBuilderHost<'_>, style_node: Opt
     let arena = host.arena();
     let mut ancestor = style_node.and_then(|style_node| arena.flat_tree_parent(style_node));
     while let Some(current) = ancestor {
-        if !arena
-            .published_box_facts(Some(current))
-            .is_some_and(|facts| !facts.display.is_none())
-        {
+        let Some(facts) = arena.published_box_facts(Some(current)) else {
+            return true;
+        };
+        if facts.display.is_none() || skips_contents(facts) {
             return true;
         }
         ancestor = arena.flat_tree_parent(current);
     }
     false
+}
+
+// https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
+/// Whether a box with `facts` skips its contents, which keeps a top-layer element among them from rendering too.
+pub(crate) fn skips_contents(facts: crate::css::style::PublishedBoxFacts) -> bool {
+    facts.content_visibility == crate::css::css_enums::content_visibility::HIDDEN
+        && crate::css::computed_value_views::containment_applies_to_principal_box(facts.display)
 }
 
 /// A document's layout tree build, which the host sends its render state: builds or updates the
@@ -415,6 +432,13 @@ impl TreeBuildAnswer {
             .iter()
             .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCounterValueRendered)
     }
+
+    /// Whether the build left the `list-item` counter values of some kept boxes as they were, which a change moved.
+    pub(crate) fn leaves_list_item_counters_stale(&self) -> bool {
+        self.reports
+            .iter()
+            .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCountersLeftStale)
+    }
 }
 
 impl TreeBuildJob {
@@ -432,8 +456,13 @@ impl TreeBuildJob {
 
     /// Runs the build over the arena of `state`. The host calls the walk owes go into `work`, as the
     /// walk, holding no main thread token, can only queue them; what the host hears of the boxes
-    /// nodes gain and lose must be queued already.
-    pub(crate) fn run(self, state: &mut ArenaHandle, work: &OwedHostWork) -> TreeBuildAnswer {
+    /// nodes gain and lose must be queued already. Answers too the nodes of the new boxes whose subtrees the build built
+    /// whole, see `TreeBuilderState::fresh_subtree_roots`.
+    pub(crate) fn run(
+        self,
+        state: &mut ArenaHandle,
+        work: &OwedHostWork,
+    ) -> (TreeBuildAnswer, Vec<crate::painting::host::FfiNodeIdentity>) {
         let host = &mut TreeBuilderHost {
             arena: state.arena_mut(),
             work,
@@ -530,6 +559,13 @@ impl TreeBuildJob {
             );
         }
         arena.set_pending_rebuilt_subtree_roots(live_rebuilt_subtree_roots);
+        // NB: Table fixup can free a fresh root too.
+        let fresh_dom_roots = state
+            .fresh_subtree_roots
+            .iter()
+            .filter(|&&root| arena.slot_is_live(root) && arena.node_is_dom_backed(root))
+            .map(|&root| crate::painting::hit_test::resolve::row_node_identity(arena, root, false))
+            .collect();
         let viewport = arena.layout_root();
         assert!(!viewport.is_invalid(), "a layout tree build places the viewport");
         state.release_pinned_style_records(arena);
@@ -537,12 +573,13 @@ impl TreeBuildJob {
             viewport,
             needs_another_build_pass: state.asks_for_every_box_again || state.reached_unstyled_element,
         };
-        TreeBuildAnswer {
+        let answer = TreeBuildAnswer {
             outcome,
             reports: state.reports,
             built_scroll_containers,
             rebuilt_whole_tree,
-        }
+        };
+        (answer, fresh_dom_roots)
     }
 }
 
@@ -1094,11 +1131,6 @@ struct TreeBuilderHost<'a> {
 /// box values must skip it.
 pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
     !node_facts::kind_is_text(kind) && !matches!(kind, NodeKind::Unset | NodeKind::Node)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_node_kind_is_replaced_box(kind: NodeKind) -> bool {
-    node_facts::kind_is_replaced_box(kind)
 }
 
 /// Whether a box of `kind`, built for an element whose style was `built_for`, can show the style `style` as it is. A box
@@ -1907,7 +1939,7 @@ impl crate::layout::tree_plan::table_fixup::TableFixupTree for TreeBuilderHost<'
             .expect("text was just refreshed")
             .text
             .iter()
-            .all(|unit| matches!(unit, 0x09..=0x0d | 0x20))
+            .all(|&unit| is_ascii_space(unit))
     }
 
     fn remove(&mut self, nodes: &[LayoutNode]) {

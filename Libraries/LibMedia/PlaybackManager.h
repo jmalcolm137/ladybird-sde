@@ -9,7 +9,6 @@
 #include <AK/AtomicRefCounted.h>
 #include <AK/Badge.h>
 #include <AK/Debug.h>
-#include <AK/FixedArray.h>
 #include <AK/Forward.h>
 #include <AK/HashTable.h>
 #include <AK/Mutex.h>
@@ -29,6 +28,7 @@
 #include <LibMedia/MediaTimeline.h>
 #include <LibMedia/PipelineStatus.h>
 #include <LibMedia/PlaybackDebugInfo.h>
+#include <LibMedia/PlaybackMode.h>
 #include <LibMedia/PlaybackStates/Forward.h>
 #include <LibMedia/PlaybackStates/PlaybackState.h>
 #include <LibMedia/Sinks/AudioOutputFactory.h>
@@ -37,9 +37,7 @@
 #include <LibMedia/TimeRanges.h>
 #include <LibMedia/Track.h>
 #include <LibMedia/VideoSinkHandle.h>
-#include <LibMediaCodecs/CodecID.h>
 #include <LibMediaCodecs/DecoderError.h>
-#include <LibMediaCodecs/FrameFlags.h>
 #include <LibMediaCodecs/VideoFrameMetadata.h>
 
 namespace Media {
@@ -72,7 +70,7 @@ public:
     static Optional<TimeRanges::Range> seekable_time_range(TimeRanges const& buffered, MediaTimeline const&);
     static BufferedRanges buffered_time_ranges_of_sources(ReadonlySpan<CombinedScanState> enabled_sources, MediaTimeline const&);
 
-    static NonnullOwnPtr<PlaybackManager> create(NonnullRefPtr<AudioOutputFactory>);
+    static NonnullOwnPtr<PlaybackManager> create(NonnullRefPtr<AudioOutputFactory>, PlaybackMode = PlaybackMode::Default);
     ~PlaybackManager();
 
     AK::Duration duration() const { return m_timeline.duration; }
@@ -149,11 +147,10 @@ public:
     // A source removed while it is still being added is abandoned, and its promise never settles.
     void remove_media_source(Demuxer const&);
 
-    // A live source supplies one track at the current playback position, synchronized with the other live sources.
+    // A live source supplies one track, which plays on this playback's clock.
+    // Only for a playback in the live mode.
     NonnullRefPtr<AddMediaSourcePromise> add_live_source(NonnullRefPtr<LiveDemuxer> const&);
-    // Send audio directly through LiveDemuxer::push_audio(); playback places video on the shared timeline.
-    // Source timestamps only need to advance at the capture rate.
-    void add_to_live_video_source(LiveDemuxer&, CodecID, FrameFlags, AK::Duration source_timestamp, FixedArray<u8> data);
+    PlaybackMode mode() const { return m_mode; }
 
     struct RemoteVideoEdge {
         NonnullRefPtr<RemoteVideoSink> sink;
@@ -201,19 +198,26 @@ private:
     };
     using AudioTrackDatas = Vector<AudioTrackData, EXPECTED_AUDIO_TRACK_COUNT>;
 
-    explicit PlaybackManager(NonnullRefPtr<AudioOutputFactory>);
+    PlaybackManager(NonnullRefPtr<AudioOutputFactory>, PlaybackMode);
 
     WeakPlaybackManager weak();
 
     void apply_track_change_to_ended_state(ResumeEndedPlayback);
+    void reseek_audio_sink_input();
+    void recover_live_track_from_error(Track const&, DecoderError const&);
     void seek_clock_and_video_sinks(AK::Duration);
     void seek_tracks_with_invalidated_data(Demuxer const&, TimeRanges const& invalidated_ranges);
     void resume_clock_and_notify_video_sinks();
+    void pause_clock();
+    // Live media resumes with what is being captured now, not with what was captured before the pause.
+    void catch_up_with_live_media();
+    // Whether the live sources have given all the media they will, so that playback can't go on past it.
+    bool all_live_sources_have_ended() const;
+    bool has_audio_sink() const { return m_audio_sink != nullptr; }
     void notify_video_sinks_of_clock_resumption();
 
     void set_clock(NonnullRefPtr<MediaClock> const&);
-    // Timeline position for synchronizing newly arrived live media.
-    AK::Duration live_edge() const;
+    void create_audio_sink();
     void disable_audio();
     PlaybackDebugInfo debug_info() const;
 
@@ -304,9 +308,10 @@ private:
     NonnullRefPtr<MediaClock> m_clock;
     MediaTimeReader m_time_reader;
     HostHooks m_host_hooks;
-    Vector<NonnullRefPtr<LiveDemuxer>> m_live_sources;
     float m_playback_rate { 1.0f };
+    double m_volume { 1.0 };
 
+    PlaybackMode m_mode { PlaybackMode::Default };
     bool m_started { false };
 
     Vector<NonnullRefPtr<Demuxer>> m_demuxers;
@@ -322,7 +327,7 @@ private:
 
     RefPtr<AudioMixer> m_audio_mixer;
     RefPtr<AudioTimeStretchProcessor> m_audio_time_stretch_processor;
-    RefPtr<AudioPlaybackSink> m_audio_sink;
+    RefPtr<AudioOutputSink> m_audio_sink;
     AudioTracks m_audio_tracks;
     AudioTrackDatas m_audio_track_datas;
 

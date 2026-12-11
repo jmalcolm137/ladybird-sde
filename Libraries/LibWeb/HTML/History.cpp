@@ -6,27 +6,27 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/History.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWebCommon/HTML/SerializationRecords.h>
 
 namespace Web::HTML {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/history.rs.
-void* web_rust_history_create(JSVM*, DOM::Document*);
+void* web_rust_history_create(DOM::Document*);
 u64 web_rust_history_index(void* history);
 void web_rust_history_set_index(void* history, u64);
 u64 web_rust_history_length(void* history);
 void web_rust_history_set_length(void* history, u64);
-JSValue web_rust_history_state(void* history);
-void web_rust_history_set_state(void* history, JSValue);
+void web_rust_history_set_state_to_null(void* history);
+void web_rust_history_restore_state(void* history, EnvironmentSettingsObject& target_settings_object, ReadonlyBytes classic_history_api_state);
 
 // Called by Bindings/Rust/src/html/history.rs.
 Window* web_html_history_document_window(DOM::Document*);
@@ -44,7 +44,7 @@ static void* to_abi(History const* history)
 
 GC::Ref<History> History::create(DOM::Document& document)
 {
-    return *static_cast<History*>(web_rust_history_create(JS::HostABI::vm_to_abi(JS::VM::the()), &document));
+    return *static_cast<History*>(web_rust_history_create(&document));
 }
 
 u64 History::index() const
@@ -67,14 +67,14 @@ void History::set_length(u64 length)
     web_rust_history_set_length(to_abi(this), length);
 }
 
-JS::Value History::state() const
+void History::set_state_to_null()
 {
-    return JS::HostABI::value_from_abi(web_rust_history_state(to_abi(this)));
+    web_rust_history_set_state_to_null(to_abi(this));
 }
 
-void History::set_state(JS::Value state)
+void History::restore_state(StorageSerializationRecord const& classic_history_api_state, DOM::Document const& document)
 {
-    web_rust_history_set_state(to_abi(this), JS::HostABI::value_to_abi(state));
+    web_rust_history_restore_state(to_abi(this), relevant_settings_object(document), classic_history_api_state.data.bytes());
 }
 
 Window* web_html_history_document_window(DOM::Document* document)

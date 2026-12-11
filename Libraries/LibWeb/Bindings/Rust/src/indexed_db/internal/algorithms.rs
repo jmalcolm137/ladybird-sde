@@ -26,6 +26,8 @@ use crate::bindings::event_target::{CppEvent, CppEventTarget};
 use crate::bindings::interface::{
     Interface, Ref, implementation_if, implementation_of, with_temporary_execution_context_and_callbacks,
 };
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
 use crate::dom::event::EventInit;
 use crate::file_api::blob::{AnyBlob, Blob};
@@ -1612,20 +1614,21 @@ pub(crate) fn queue_the_creation_of_an_index(vm: &Vm, handle: Ref<IDBObjectStore
                 let entries = match result {
                     Ok(OperationResult::Records(records)) => {
                         with_temporary_execution_context_and_callbacks(realm, || {
-                            let cx = CallContext::new(vm, realm);
-                            records
-                                .iter()
-                                .map(|record| {
-                                    let value = remote_ops::read_record_value(&cx, index.object_store(), record)?;
-                                    Ok(remote_ops::IndexKeyEntryOf::entry(
-                                        &cx,
-                                        index,
-                                        value,
-                                        &record.primary_key,
-                                    ))
-                                })
-                                .collect::<WebIdlResult<Vec<_>>>()
-                                .map_err(DomException::from_exception)
+                            with_call_context(vm, realm, |cx| {
+                                records
+                                    .iter()
+                                    .map(|record| {
+                                        let value = remote_ops::read_record_value(cx, index.object_store(), record)?;
+                                        Ok(remote_ops::IndexKeyEntryOf::entry(
+                                            cx,
+                                            index,
+                                            value,
+                                            &record.primary_key,
+                                        ))
+                                    })
+                                    .collect::<WebIdlResult<Vec<_>>>()
+                                    .map_err(DomException::from_exception)
+                            })
                         })
                     }
                     Ok(_) => Ok(Vec::new()),
@@ -1794,7 +1797,7 @@ pub(crate) fn cleanup_indexed_database_transactions(vm: &Vm, event_loop: &CppCel
 }
 
 // https://w3c.github.io/IndexedDB/#is-a-potentially-valid-key-range
-pub(crate) fn is_a_potentially_valid_key_range(cx: &CallContext, value: Value) -> bool {
+pub(crate) fn is_a_potentially_valid_key_range(cx: &BrandedCallContext<'_>, value: Value) -> bool {
     // 1. If value is a key range, return true.
     if key_range_from_value(value).is_some() {
         return true;
@@ -1865,7 +1868,7 @@ fn retrieve_multiple_items_remote_operation(
 
 // https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items
 pub(crate) fn create_a_request_to_retrieve_multiple_items(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     source_handle: IDBRequestSource,
     kind: RecordKind,
     query_or_options: Value,
@@ -1964,7 +1967,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items(
 
 // https://w3c.github.io/IndexedDB/#create-a-request-to-retrieve-multiple-items
 pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     source_handle: IDBRequestSource,
     kind: RecordKind,
     options: &IDBGetAllOptions,
@@ -2001,7 +2004,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
     }
 
     // 6. Let range be a key range.
-    let range = convert_a_value_to_a_key_range(cx, Some(options.query), false)?;
+    let range = convert_a_value_to_a_key_range(cx, Some(options.query.raw()), false)?;
 
     // 10. Let operation be an algorithm to run.
     let (operation, conversion) = retrieve_multiple_items_remote_operation(
@@ -2024,7 +2027,7 @@ pub(crate) fn create_a_request_to_retrieve_multiple_items_with_options(
     ))
 }
 
-pub(crate) fn convert_a_key_path_to_a_value(cx: &CallContext, key_path: &KeyPath) -> Value {
+pub(crate) fn convert_a_key_path_to_a_value(cx: &BrandedCallContext<'_>, key_path: &KeyPath) -> Value {
     let vm = cx.vm();
     match key_path {
         KeyPath::String(value) => Value::from_string(PrimitiveString::create(vm, value.clone())),
@@ -2039,8 +2042,9 @@ pub(crate) fn convert_a_key_path_to_a_value(cx: &CallContext, key_path: &KeyPath
 }
 
 pub(crate) fn set_idb_request_result(vm: &Vm, realm: Gc<Realm>, request: AnyIDBRequest, database: Ref<IDBDatabase>) {
-    let cx = CallContext::new(vm, realm);
-    request.set_result(database.to_js(&cx).must());
+    with_call_context(vm, realm, |cx| {
+        request.set_result(database.to_js(cx).must());
+    });
 }
 
 /// The value of a special key path property of a Blob or a File, https://w3c.github.io/IndexedDB/#key-path-construct

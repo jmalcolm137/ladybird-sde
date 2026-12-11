@@ -118,30 +118,27 @@ void NavigableContainer::create_new_child_navigable()
     // 10. Let historyEntry be navigable's active session history entry.
     auto history_entry = navigable->active_session_history_entry();
 
-    page.client().page_did_create_child_frame(parent_navigable->id(), this->document(), navigable->id(), navigable->hosted_state(), create_pending_session_history_entry_descriptor(*history_entry), document->origin(), document->relevant_settings_object().id, document->id());
-
     // NB: An SVG image's page has no UI process to run the traversal steps.
-    if (page.client().is_svg_page_client()) {
-        navigable->set_has_session_history_entry_and_ready_for_navigation();
+    if (page.client().is_svg_page_client())
         return;
-    }
 
     // 12. Append the following session history traversal steps to traversable:
-    page.history_executor().request_history_operation(
-        NavigableCreationHistoryOperationParameters {
-            .parent_navigable_id = parent_navigable->id(),
-            .navigable_id = navigable->id(),
-        },
-        {
-            .local_target_navigable_id = navigable->id(),
-            .local_target_entry = history_entry,
-            .on_complete = GC::create_function(heap(), GC::captures(*this, navigable), [](auto& self, auto& navigable) {
-                if (navigable->has_been_destroyed() || self.content_navigable() != navigable)
-                    return;
-                navigable->set_has_session_history_entry_and_ready_for_navigation();
-                self.document().schedule_html_parser_end_check();
-            }),
-        });
+    // NB: The UI process appends them once it has the navigable.
+    // AD-HOC: In a document created for a history traversal, completing this navigable's creation can restore its
+    //         session history, and the document's load event waits until then.
+    m_content_navigable_may_be_restored = this->document().is_loading_for_a_history_traversal();
+    auto operation_id = page.history_executor().record_history_operation({
+        .local_target_navigable_id = navigable->id(),
+        .local_target_entry = history_entry,
+        .on_complete = GC::create_function(heap(), GC::captures(*this, navigable), [](auto& self, auto& navigable, HistoryOperationOutcome) {
+            auto content_navigable = self.content_navigable();
+            if (!content_navigable || content_navigable->id() != navigable->id() || !self.m_content_navigable_may_be_restored)
+                return;
+            self.m_content_navigable_may_be_restored = false;
+            self.document().schedule_html_parser_end_check();
+        }),
+    });
+    page.client().page_did_create_child_frame(parent_navigable->id(), this->document(), navigable->id(), navigable->hosted_state(), create_pending_session_history_entry_descriptor(*history_entry), document->origin(), document->relevant_settings_object().id, document->id(), operation_id);
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#concept-bcc-content-document
@@ -324,7 +321,6 @@ void NavigableContainer::destroy_the_child_navigable()
 
     if (navigable->has_been_destroyed())
         return;
-    navigable->set_has_been_destroyed();
 
     // 3. Set container's content navigable to null.
     m_content_navigable = nullptr;
@@ -345,8 +341,19 @@ void NavigableContainer::destroy_the_child_navigable()
         local_navigable->set_delaying_load_events(false);
 
         // 4. Inform the navigation API about child navigable destruction given navigable.
+        // INTEROP: Step 3 leaves navigable without a container, so its document is no longer fully active and the
+        //          listeners of the navigate event's abort signal, and of navigateerror, are skipped. Other engines run
+        //          them, so navigable is only marked destroyed, which is what makes its document not fully active
+        //          here, after this.
         local_navigable->inform_the_navigation_api_about_child_navigable_destruction();
 
+        // NB: The abort ran script, which may have destroyed the navigable already.
+        if (navigable->has_been_destroyed())
+            return;
+    }
+    navigable->set_has_been_destroyed();
+
+    if (auto* local_navigable = as_if<LocalNavigable>(*navigable)) {
         // AD-HOC: The spec assumes the active document is non-null in step 5, but during an ancestor
         //         unload the child documents are unloaded (and destroyed) before the ancestor's
         //         pagehide fires. If that pagehide handler then removes a subtree containing this
@@ -453,6 +460,7 @@ void NavigableContainer::swap_content_navigable_to_remote(Badge<Page>, Replicate
         window_proxy->set_window(remote_navigable->active_window());
     }
     m_content_navigable = remote_navigable;
+    remote_navigable->give_natural_size_to_container();
     publish_dom_paint_facts();
     set_needs_repaint();
 
@@ -490,7 +498,7 @@ void NavigableContainer::content_navigable_completely_finished_loading()
     // 5. Otherwise, if container is non-null, then queue an element task on the DOM manipulation task source given container to fire an event named load at container.
     else {
         queue_an_element_task(Task::Source::DOMManipulation, GC::create_function(heap(), GC::captures(*this), [](NavigableContainer& self) {
-            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(self))));
+            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
         }));
     }
 
@@ -502,9 +510,6 @@ void NavigableContainer::content_navigable_completely_finished_loading()
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#potentially-delays-the-load-event
 bool NavigableContainer::currently_delays_the_load_event() const
 {
-    if (!content_navigable_has_session_history_entry_and_ready_for_navigation())
-        return true;
-
     if (!m_potentially_delays_the_load_event)
         return false;
 
@@ -513,6 +518,9 @@ bool NavigableContainer::currently_delays_the_load_event() const
     // and any of the following are true:
     if (!m_content_navigable)
         return false;
+
+    if (m_content_navigable_may_be_restored)
+        return true;
 
     return m_content_navigable->delays_the_load_event_of_its_container();
 }
@@ -736,18 +744,40 @@ PermissionsPolicy::PermissionsPolicy NavigableContainer::create_a_permissions_po
     return PermissionsPolicy::create_a_permissions_policy_for_a_navigable(PermissionsPolicy::NavigableContainerPolicyInputs { node_document.permissions_policy(), node_document.origin(), container_policy }, origin);
 }
 
-bool NavigableContainer::content_navigable_has_session_history_entry_and_ready_for_navigation() const
-{
-    if (!content_navigable())
-        return false;
-    return m_content_navigable->has_session_history_entry_and_ready_for_navigation();
-}
-
 void NavigableContainer::set_potentially_delays_the_load_event(bool value)
 {
     m_potentially_delays_the_load_event = value;
     if (!value)
         document().schedule_html_parser_end_check();
+}
+
+// The steps of the members of the elements that are navigable containers, which the Rust bindings run in C++, see
+// Bindings/Rust/src/html/navigable_container.rs.
+enum class NavigableContainerSteps : u8 {
+    ContentDocument,
+    ContentWindow,
+    GetSVGDocument,
+};
+
+extern "C" {
+
+WEB_API void* web_html_navigable_container_steps(DOM::Node&, NavigableContainerSteps);
+
+// Returns the document, or the WindowProxy, or null.
+void* web_html_navigable_container_steps(DOM::Node& node, NavigableContainerSteps steps)
+{
+    auto& container = static_cast<NavigableContainer&>(node);
+    switch (steps) {
+    case NavigableContainerSteps::ContentDocument:
+        return const_cast<DOM::Document*>(container.content_document());
+    case NavigableContainerSteps::ContentWindow: {
+        return container.content_window();
+    }
+    case NavigableContainerSteps::GetSVGDocument:
+        return const_cast<DOM::Document*>(container.get_svg_document());
+    }
+    VERIFY_NOT_REACHED();
+}
 }
 
 }

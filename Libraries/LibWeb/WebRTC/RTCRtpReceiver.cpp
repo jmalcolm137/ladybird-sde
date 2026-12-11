@@ -69,10 +69,10 @@ void RTCRtpReceiver::delivered_frame(u32 ssrc, u32 rtp_timestamp, double timesta
 
 void RTCRtpReceiver::expire_sources()
 {
-    auto task = HTML::main_thread_event_loop().currently_running_task();
-    if (task && m_last_query_task == task->id().value())
+    auto task_id = HTML::main_thread_event_loop().currently_running_task_id();
+    if (task_id.has_value() && m_last_query_task == task_id->value())
         return;
-    m_last_query_task = task ? Optional<u64>(task->id().value()) : Optional<u64> {};
+    m_last_query_task = task_id.has_value() ? Optional<u64>(task_id->value()) : Optional<u64> {};
     auto cutoff = HighResolutionTime::unsafe_shared_current_time() - HighResolutionTime::estimated_monotonic_time_of_the_unix_epoch() - 10'000;
     auto expired = [&](auto const& item) { return item.timestamp < cutoff; };
     m_contributing_sources.remove_all_matching(expired);
@@ -111,24 +111,18 @@ void RTCRtpReceiver::set_associated_remote_streams(Vector<GC::Ref<MediaCapture::
     m_associated_remote_streams = move(streams);
 }
 
-void RTCRtpReceiver::visit_edges(JS::Cell::Visitor& visitor)
+void RTCRtpReceiver::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_track);
-    visitor.visit(m_transform);
+    m_transform.visit([](Empty) { }, [&](auto const& transform) { visitor.visit(transform); });
     for (auto& stream : m_associated_remote_streams)
         visitor.visit(stream);
 }
 
 RTCRtpReceiverTransform RTCRtpReceiver::transform() const
 {
-    if (!m_transform)
-        return Empty {};
-    if (auto* script_transform = as_if<RTCRtpScriptTransform>(*m_transform))
-        return GC::Ref { *script_transform };
-    if (auto* sframe_transform = as_if<RTCSFrameReceiverTransform>(*m_transform))
-        return GC::Ref { *sframe_transform };
-    return Empty {};
+    return m_transform;
 }
 
 // https://w3c.github.io/webrtc-encoded-transform/#dom-rtcrtpreceiver-transform
@@ -141,14 +135,22 @@ WebIDL::ExceptionOr<void> RTCRtpReceiver::set_transform(RTCRtpReceiverTransform 
     if (new_script_transform)
         (*new_script_transform)->set_has_owner();
 
-    if (auto* old_script_transform = m_transform ? as_if<RTCRtpScriptTransform>(*m_transform) : nullptr)
-        old_script_transform->detach();
-    m_transform = value.visit(
-        [](Empty) -> GC::Ptr<Bindings::Wrappable> { return nullptr; },
-        [](GC::Ref<RTCSFrameReceiverTransform> const& t) -> GC::Ptr<Bindings::Wrappable> { return t.ptr(); },
-        [](GC::Ref<RTCRtpScriptTransform> const& t) -> GC::Ptr<Bindings::Wrappable> { return t.ptr(); });
-    dbgln_if(WEBRTC_DEBUG, "RTCRtpReceiver::set_transform: transform set={}", m_transform != nullptr);
+    if (auto* old_script_transform = m_transform.get_pointer<GC::Ref<RTCRtpScriptTransform>>())
+        (*old_script_transform)->detach();
+    m_transform = move(value);
+    dbgln_if(WEBRTC_DEBUG, "RTCRtpReceiver::set_transform: transform set={}", !m_transform.has<Empty>());
     return {};
+}
+
+extern "C" {
+
+// Called by the Rust bindings of RTCRtpReceiver, see Bindings/Rust/src/web_rtc/rtc_rtp_receiver.rs.
+WEB_API MediaCapture::MediaStreamTrack* web_rtc_rtp_receiver_track(RTCRtpReceiver const*);
+
+MediaCapture::MediaStreamTrack* web_rtc_rtp_receiver_track(RTCRtpReceiver const* receiver)
+{
+    return receiver->track().ptr();
+}
 }
 
 }

@@ -27,6 +27,7 @@ use libwebcommon_rust::html::serialization_records::SerializationType;
 
 use crate::bindings::interface::{ConstructedObject, Interface, Ref, implementation_of, wrap};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::file_api::blob::SharedBytes;
 use crate::html::message_port::{TransferredTransport, TransportHandle};
 use crate::html::structured_serialize::cpp::{
     ImageBitmapSharedPixels, SharedPixelBuffers, data_clone_error_from_serialization_error,
@@ -110,12 +111,27 @@ impl<'a, 'memory> SerializationWriter<'a, 'memory> {
         self.serialized().encode_bytes(bytes);
     }
 
+    /// Whether the record is one for storage, rather than for IPC.
+    pub(crate) fn is_for_storage(&self) -> bool {
+        self.serialized().serialization_type() == SerializationType::Storage
+    }
+
+    /// Whether the record can carry the immutable bytes of Blobs to the Blobs that deserializing it creates.
+    pub(crate) fn shares_bytes(&self) -> bool {
+        self.serialized().shares_bytes()
+    }
+
+    pub(crate) fn write_shared_bytes(&mut self, bytes: SharedBytes) {
+        let index = self.serialized().append_shared_bytes(bytes);
+        self.serialized().encode_u32(index);
+    }
+
     /// Writes the record of a serializable object in place, as StructuredSerializeInternal writes it, but without
     /// giving the object a position in the memory of the serialization, which a format that predates the
     /// sub-serialization of the object has none for.
     pub(crate) fn write_object_in_place<T: Serializable>(
         &mut self,
-        cx: &mut CallContext,
+        cx: &CallContext,
         object: &T,
         for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -182,7 +198,7 @@ impl<'a, 'memory> SerializationReader<'a, 'memory> {
     }
 
     /// Reads what SerializationWriter::write_object_in_place() writes, and returns the new object.
-    pub(crate) fn read_object_in_place<T: Serializable>(&mut self, cx: &mut CallContext) -> WebIdlResult<Ref<T>> {
+    pub(crate) fn read_object_in_place<T: Serializable>(&mut self, cx: &CallContext) -> WebIdlResult<Ref<T>> {
         decode_serializable_object_header(self.serialized(), T::INTERFACE_NAME)?;
         let object = T::deserialization_steps(cx, self)?;
         Ok(object.into_object(cx.vm()))
@@ -208,6 +224,11 @@ impl<'a, 'memory> SerializationReader<'a, 'memory> {
     /// A copy of bytes that the record holds. If the copy cannot be allocated, a "DataCloneError" DOMException.
     pub(crate) fn read_bytes(&mut self) -> WebIdlResult<Vec<u8>> {
         let bytes = self.read_borrowed_bytes()?;
+        self.copy_of_bytes(bytes)
+    }
+
+    /// A copy of bytes that the record lends. If the copy cannot be allocated, a "DataCloneError" DOMException.
+    pub(crate) fn copy_of_bytes(&self, bytes: &[u8]) -> WebIdlResult<Vec<u8>> {
         let mut copy = Vec::new();
         copy.try_reserve_exact(bytes.len()).map_err(|_| {
             data_clone_error_from_serialization_error(
@@ -222,6 +243,14 @@ impl<'a, 'memory> SerializationReader<'a, 'memory> {
     pub(crate) fn read_utf16_string(&mut self) -> WebIdlResult<Utf16String> {
         self.serialized().decode_utf16_string()
     }
+
+    /// Immutable bytes that the record carries, which the Blob being read takes over.
+    pub(crate) fn read_shared_bytes(&mut self) -> WebIdlResult<SharedBytes> {
+        let index = self.serialized().decode_u32()?;
+        self.serialized().take_shared_bytes(index).ok_or_else(|| {
+            data_clone_error_from_serialization_error(self.serialized().realm(), "Shared bytes are out of reach")
+        })
+    }
 }
 
 /// An interface that is serializable, [Serializable] in its IDL.
@@ -229,14 +258,14 @@ pub(crate) trait Serializable: Interface {
     /// https://html.spec.whatwg.org/multipage/structured-data.html#serialization-steps
     fn serialization_steps(
         &self,
-        cx: &mut CallContext,
+        cx: &CallContext,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()>;
 
     /// https://html.spec.whatwg.org/multipage/structured-data.html#deserialization-steps, which create the object.
     fn deserialization_steps(
-        cx: &mut CallContext,
+        cx: &CallContext,
         serialized: &mut SerializationReader,
     ) -> WebIdlResult<impl ConstructedObject<Self> + use<Self>>;
 }
@@ -425,11 +454,10 @@ pub(crate) trait Transferable: Interface {
     fn detached(&self) -> &Cell<bool>;
 
     /// https://html.spec.whatwg.org/multipage/structured-data.html#transfer-steps
-    fn transfer_steps(this: &Ref<Self>, cx: &mut CallContext, data_holder: &mut TransferDataWriter)
-    -> WebIdlResult<()>;
+    fn transfer_steps(this: &Ref<Self>, cx: &CallContext, data_holder: &mut TransferDataWriter) -> WebIdlResult<()>;
 
     /// https://html.spec.whatwg.org/multipage/structured-data.html#transfer-receiving-steps, which create the object.
-    fn transfer_receiving_steps(cx: &mut CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Ref<Self>>;
+    fn transfer_receiving_steps(cx: &CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Ref<Self>>;
 }
 
 pub(crate) fn serialization_steps<T: Serializable>(
@@ -438,9 +466,9 @@ pub(crate) fn serialization_steps<T: Serializable>(
     serialized: &mut SerializationWriter,
     for_storage: bool,
 ) -> WebIdlResult<()> {
-    let mut cx = CallContext::new(cx.vm(), cx.realm());
+    let cx = CallContext::new(cx.vm(), cx.realm());
     implementation_of::<T>(object)
-        .serialization_steps(&mut cx, serialized, for_storage)
+        .serialization_steps(&cx, serialized, for_storage)
         .map_err(|exception| Exception::Thrown(exception.throw(&cx)))
 }
 
@@ -448,7 +476,7 @@ pub(crate) fn deserialization_steps<T: Serializable>(
     cx: &CallContext,
     serialized: &mut SerializationReader,
 ) -> WebIdlResult<Value> {
-    let mut cx = CallContext::new(cx.vm(), cx.realm());
-    let object = T::deserialization_steps(&mut cx, serialized)?;
+    let cx = CallContext::new(cx.vm(), cx.realm());
+    let object = T::deserialization_steps(&cx, serialized)?;
     Ok(Value::from_object(wrap(&cx, object.into_object(cx.vm()))))
 }

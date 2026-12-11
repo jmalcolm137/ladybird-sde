@@ -223,15 +223,6 @@ ErrorOr<void> commit_memory(void* address, size_t size, MemoryTag tag)
     return {};
 }
 
-ErrorOr<void> protect_memory_readonly(void* address, size_t size)
-{
-    if (size == 0)
-        return {};
-    if (::mprotect(address, size, PROT_READ) < 0)
-        return Error::from_syscall("mprotect"sv, errno);
-    return {};
-}
-
 ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag tag)
 {
     if (size == 0)
@@ -548,15 +539,20 @@ ErrorOr<bool> isatty(int fd)
     return rc == 1;
 }
 
-ErrorOr<TerminalSize> terminal_size(int fd)
+ErrorOr<bool> isatty(Handle const& handle)
+{
+    return isatty(handle.fd());
+}
+
+ErrorOr<TerminalSize> terminal_size(Handle const& handle)
 {
     struct winsize ws {};
-    if (::ioctl(fd, TIOCGWINSZ, &ws) < 0)
+    if (::ioctl(handle.fd(), TIOCGWINSZ, &ws) < 0)
         return Error::from_syscall("ioctl"sv, errno);
     return TerminalSize { ws.ws_col, ws.ws_row };
 }
 
-ErrorOr<void> enable_ansi_escape_sequence_processing(int)
+ErrorOr<void> enable_ansi_escape_sequence_processing(Handle const&)
 {
     // POSIX terminals interpret escape sequences natively.
     return {};

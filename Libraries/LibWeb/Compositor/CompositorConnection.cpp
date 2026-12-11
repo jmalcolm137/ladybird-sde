@@ -258,14 +258,14 @@ CompositorConnection::~CompositorConnection()
     m_poster->detach_from_transport();
 }
 
-// A screenshot of what the compositor composes for a context, on its way to the Paint thread, which asks for it after
+// The frame of a screenshot the Browser asked for, on its way to the Paint thread, which names it to the compositor after
 // the frames handed to it before.
 struct ScreenshotRequestForPaintThread {
     AK_ALLOC_WITH_KMALLOC;
 
     Web::CompositorContextId context_id;
     Compositing::ScreenshotRequestId request_id;
-    Gfx::ShareableBitmap target;
+    Gfx::IntSize size;
     Gfx::IntPoint origin;
 };
 
@@ -728,23 +728,33 @@ void CompositorConnection::hurry_rendering_opportunity(Web::CompositorContextId 
     async_hurry_rendering_opportunity(context_id);
 }
 
-void CompositorConnection::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
+bool CompositorConnection::name_screenshot_frame(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin)
 {
     if (!can_send_message_to_compositor()) {
         // A transport that has closed may not have told the page yet.
         did_lose_compositor();
-        if (callback)
-            callback(ScreenshotResult::CompositorLost);
-        return;
+        return false;
     }
 
-    // The compositor paints straight into the target, so it has to be memory both processes can map.
-    VERIFY(target_bitmap->anonymous_buffer().is_valid());
-    auto shareable_bitmap = Gfx::ShareableBitmap { target_bitmap, Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
-    auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
-    m_screenshots.set(request_id, PendingScreenshot { move(target_bitmap), move(callback) });
     // The screenshot is of what the compositor composes, so it goes after the frames handed to the Paint thread before.
-    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, move(shareable_bitmap), origin });
+    paint_stage_request_screenshot(new ScreenshotRequestForPaintThread { context_id, request_id, size, origin });
+    return true;
+}
+
+void CompositorConnection::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Function<void()>&& callback)
+{
+    if (!can_send_message_to_compositor()) {
+        callback();
+        return;
+    }
+    m_remote_descendant_preparations.set(request_id, move(callback));
+    async_prepare_remote_descendants_for_screenshot(request_id, context_id);
+}
+
+void CompositorConnection::remote_descendants_prepared_for_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    if (auto callback = m_remote_descendant_preparations.take(request_id); callback.has_value())
+        (*callback)();
 }
 
 void CompositorConnection::key_event(u64 page_id, Web::KeyEvent event)
@@ -796,6 +806,16 @@ void CompositorConnection::animated_content_moved_under_pointer(Web::CompositorC
     }
 }
 
+void CompositorConnection::raster_scale_of_embedding_changed(Web::CompositorContextId context_id, double raster_scale)
+{
+    for (auto& navigable : Web::HTML::all_local_navigables()) {
+        if (!navigable.has_compositor_context() || navigable.compositor_context().id() != context_id)
+            continue;
+        navigable.adopt_compositor_raster_scale_of_embedding(raster_scale);
+        return;
+    }
+}
+
 void CompositorConnection::overlay_scrollbar_visibilities_changed(Vector<Web::OverlayScrollbarVisibility> visibilities)
 {
     // Each scroller belongs to the active document of one of our navigables, which takes its scrollbar's visibility.
@@ -810,23 +830,6 @@ void CompositorConnection::overlay_scrollbar_visibilities_changed(Vector<Web::Ov
 void CompositorConnection::placeholder_canvas_committed(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool origin_clean)
 {
     Web::HTML::HTMLCanvasElement::placeholder_frame_committed(canvas_id, size, origin_clean);
-}
-
-void CompositorConnection::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Function<void()>&& callback)
-{
-    if (!can_send_message_to_compositor()) {
-        callback();
-        return;
-    }
-    auto request_id = m_next_remote_descendant_preparation_id++;
-    m_remote_descendant_preparations.set(request_id, move(callback));
-    async_prepare_remote_descendants_for_screenshot(context_id, request_id);
-}
-
-void CompositorConnection::remote_descendants_prepared_for_screenshot(u64 request_id)
-{
-    if (auto callback = m_remote_descendant_preparations.take(request_id); callback.has_value())
-        (*callback)();
 }
 
 void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vector<Web::CompositorContextId> context_ids)
@@ -858,26 +861,6 @@ void CompositorConnection::paint_contexts_for_screenshot(u64 preparation_id, Vec
     async_did_paint_contexts_for_screenshot(preparation_id);
 }
 
-void CompositorConnection::did_complete_screenshot(Compositing::ScreenshotRequestId request_id)
-{
-    auto pending_screenshot = take_screenshot(request_id);
-    if (!pending_screenshot.has_value())
-        return;
-
-    if (pending_screenshot->callback)
-        pending_screenshot->callback(ScreenshotResult::Taken);
-}
-
-void CompositorConnection::did_fail_screenshot(Compositing::ScreenshotRequestId request_id)
-{
-    auto pending_screenshot = take_screenshot(request_id);
-    if (!pending_screenshot.has_value())
-        return;
-
-    if (pending_screenshot->callback)
-        pending_screenshot->callback(ScreenshotResult::Failed);
-}
-
 void CompositorConnection::did_lose_compositor()
 {
     if (m_has_lost_compositor)
@@ -890,15 +873,9 @@ void CompositorConnection::did_lose_compositor()
     if (on_compositor_lost)
         on_compositor_lost();
 
-    for (auto& entry : m_screenshots) {
-        if (entry.value.callback)
-            entry.value.callback(ScreenshotResult::CompositorLost);
-    }
-    m_screenshots.clear();
-
     // Nothing will answer the preparations now, and a screenshot that waits for one goes on without a compositor.
-    for (auto& entry : exchange(m_remote_descendant_preparations, {}))
-        entry.value();
+    for (auto& [_, callback] : exchange(m_remote_descendant_preparations, {}))
+        callback();
 }
 
 bool CompositorConnection::can_send_message_to_compositor() const
@@ -906,17 +883,12 @@ bool CompositorConnection::can_send_message_to_compositor() const
     return !m_has_lost_compositor && is_open();
 }
 
-Optional<CompositorConnection::PendingScreenshot> CompositorConnection::take_screenshot(Compositing::ScreenshotRequestId request_id)
-{
-    return m_screenshots.take(request_id);
-}
-
 }
 
 extern "C" WEB_API bool web_compositor_post_fonts_and_image_frames(void* poster, u64 context_id, void const* const* fonts, size_t font_count, void const* const* image_frames, size_t image_frame_count);
 extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Compositor::FfiSharedBuffer* out);
 extern "C" WEB_API void web_compositor_shared_buffer_release(void* owner);
-extern "C" WEB_API int web_compositor_shared_buffer_clone_descriptor(void* owner);
+extern "C" WEB_API Core::Handle::NativeType web_compositor_shared_buffer_clone_descriptor(void* owner);
 extern "C" WEB_API Gfx::DecodedImageFrame* web_compositor_shared_buffer_image_frame(void* owner, i32 width, i32 height, u8 alpha_type, u8 color_space);
 extern "C" WEB_API u64 web_compositor_connection_serial(Web::Compositor::CompositorConnection const*);
 extern "C" WEB_API bool web_compositor_connection_for_sync_requests(Web::Compositor::CompositorConnection*, IPC::FfiConnection* out_connection);
@@ -940,14 +912,14 @@ extern "C" WEB_API bool web_compositor_create_shared_buffer(size_t size, Web::Co
     auto buffer = Core::AnonymousBuffer::create_with_size(size);
     if (buffer.is_error())
         return false;
-    auto descriptor = IPC::File::clone_fd(buffer.value().fd());
+    auto descriptor = buffer.value().handle().duplicate();
     if (descriptor.is_error())
         return false;
     auto owner = make<Web::Compositor::SharedBufferForRust>(buffer.release_value());
     *out = {
         .data = owner->buffer.data<u8>(),
         .size = owner->buffer.size(),
-        .descriptor = descriptor.value().take_fd(),
+        .descriptor = descriptor.value().release(),
         .owner = owner.leak_ptr(),
     };
     return true;
@@ -958,12 +930,12 @@ extern "C" WEB_API void web_compositor_shared_buffer_release(void* owner)
     delete static_cast<Web::Compositor::SharedBufferForRust*>(owner);
 }
 
-extern "C" WEB_API int web_compositor_shared_buffer_clone_descriptor(void* owner)
+extern "C" WEB_API Core::Handle::NativeType web_compositor_shared_buffer_clone_descriptor(void* owner)
 {
-    auto descriptor = IPC::File::clone_fd(static_cast<Web::Compositor::SharedBufferForRust*>(owner)->buffer.fd());
+    auto descriptor = static_cast<Web::Compositor::SharedBufferForRust*>(owner)->buffer.handle().duplicate();
     if (descriptor.is_error())
-        return -1;
-    return descriptor.value().take_fd();
+        return Core::Handle {}.native();
+    return descriptor.value().release();
 }
 
 // NB: A color space is the underlying value of a Bindings::PredefinedColorSpace.
@@ -1000,7 +972,7 @@ extern "C" WEB_API bool web_compositor_connection_register_image_frames(Web::Com
 extern "C" WEB_API bool web_compositor_post_screenshot_request(void* poster, void* request_pointer)
 {
     auto request = adopt_own(*static_cast<Web::Compositor::ScreenshotRequestForPaintThread*>(request_pointer));
-    auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(request->context_id, request->request_id, request->target, request->origin));
+    auto encoded_message = MUST(Messages::CompositorWebContentServer::ScreenshotFrameReady::static_encode(request->request_id, request->context_id, request->size, request->origin));
     return static_cast<IPC::ThreadSafeMessagePoster*>(poster)->try_post(encoded_message);
 }
 

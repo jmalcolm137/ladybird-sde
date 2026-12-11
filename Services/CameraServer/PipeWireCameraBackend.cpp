@@ -243,7 +243,6 @@ public:
     PipeWireStream(pw_thread_loop* loop, NonnullRefPtr<CameraStreamListener> listener)
         : m_loop(loop)
         , m_listener(move(listener))
-        , m_started_at(MonotonicTime::now())
     {
     }
 
@@ -404,7 +403,7 @@ private:
                     .height = m_height,
                     .data = { static_cast<u8 const*>(data.data) + offset, size },
                     .bytes_per_row = bytes_per_row,
-                    .timestamp = MonotonicTime::now() - m_started_at,
+                    .captured_at = MonotonicTime::now(),
                 });
             }
         }
@@ -413,7 +412,6 @@ private:
 
     pw_thread_loop* m_loop { nullptr };
     NonnullRefPtr<CameraStreamListener> m_listener;
-    MonotonicTime m_started_at;
     pw_stream* m_stream { nullptr };
     spa_hook m_stream_listener {};
     PixelFormat m_format { PixelFormat::I420 };

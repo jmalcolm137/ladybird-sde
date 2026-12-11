@@ -86,37 +86,126 @@ static Gfx::FontSynthesis synthesis_for_face(FontFaceSnapshot::Face const& face,
     return synthesis;
 }
 
+// https://drafts.csswg.org/css-fonts-4/#font-palette-prop
+enum class RequestedPalette : u8 {
+    Normal,
+    Light,
+    Dark,
+};
+
+// The palette of its CPAL table that a font is drawn with.
+static Gfx::FontPalette palette_for_typeface(Gfx::Typeface const& typeface, RequestedPalette requested)
+{
+    // light: Some fonts mark palettes as usable with light backgrounds. This keyword uses the first such palette. If no
+    //        palettes are marked, it behaves as normal.
+    // dark: Likewise, for dark backgrounds.
+    Optional<u16> index;
+    switch (requested) {
+    case RequestedPalette::Normal:
+        return {};
+    case RequestedPalette::Light:
+        index = typeface.color_palette_usable_with(Gfx::Typeface::PaletteBackground::Light);
+        break;
+    case RequestedPalette::Dark:
+        index = typeface.color_palette_usable_with(Gfx::Typeface::PaletteBackground::Dark);
+        break;
+    }
+    return { .index = index.value_or(0), .overrides = {} };
+}
+
+// The OpenType features a request asks for, and the tags of those among them that only the features enabled by default
+// set, with the palette that it draws color fonts with.
+struct RequestedShapeFeatures {
+    Gfx::ShapeFeatures features;
+    Vector<u32, 4> tags_set_by_default;
+    RequestedPalette palette { RequestedPalette::Normal };
+};
+
+// https://drafts.csswg.org/css-fonts-4/#feature-variation-precedence
+static Gfx::ShapeFeatures shape_features_for_face(FontFaceSnapshot::Face const& face, RequestedShapeFeatures const& requested)
+{
+    if (face.feature_settings.is_empty())
+        return requested.features;
+
+    // 7. If the font is defined via an @font-face rule, the font features implied by the font-feature-settings
+    //    descriptor in the @font-face rule are applied.
+    // NB: Only the features enabled by default come before this step, so the features of later steps keep their values.
+    auto features = requested.features;
+    for (auto const& setting : face.feature_settings) {
+        auto tag = Gfx::FourCC(setting.tag).to_u32();
+        auto existing = features.find_if([&](auto const& feature) { return Gfx::FourCC(feature.tag).to_u32() == tag; });
+        if (existing == features.end())
+            features.append({ { setting.tag[0], setting.tag[1], setting.tag[2], setting.tag[3] }, setting.value });
+        else if (requested.tags_set_by_default.contains_slow(tag))
+            existing->value = setting.value;
+    }
+    return features;
+}
+
 struct FontFaceSize {
     float points;
     bool apply_size_adjust;
     bool automatic_optical_size;
+    // The axes that the font-variation-settings property sets, which no @font-face descriptor changes.
+    Vector<Gfx::FourCC, 2> axes_set_by_property;
 };
+
+// https://drafts.csswg.org/css-fonts-4/#feature-variation-precedence
+static Optional<Gfx::FontVariationSettings> variations_with_face_descriptors(FontFaceSnapshot::Face const& face, FontFaceSize const& size, Gfx::FontVariationSettings const& requested_variations)
+{
+    // 2. Font variations as enabled by the font-weight, font-width, and font-style properties are applied.
+    //    If the selected font is defined in an @font-face rule, then the values applied at this step should be clamped
+    //    to the value of the font-weight, font-width, and font-style descriptors in that @font-face rule.
+    auto clamps_width = face.width_descriptor.has_value() && !size.axes_set_by_property.contains_slow(Gfx::FourCC("wdth"));
+    if (!clamps_width && face.variation_settings.is_empty())
+        return {};
+
+    auto variations = requested_variations;
+    if (clamps_width) {
+        auto width = requested_variations.axes.get(Gfx::FourCC("wdth")).value_or(100);
+        variations.set_width(clamp(width, face.width_descriptor->min, face.width_descriptor->max));
+    }
+
+    // 6. If the font is defined via an @font-face rule, the font variations implied by the font-variation-settings
+    //    descriptor in the @font-face rule are applied.
+    // AD-HOC: The spec applies the optical size of font-optical-sizing in a later step, but an "opsz" value of the
+    //         descriptor takes precedence over it, as in other browsers. Only the axes of the font-variation-settings
+    //         property, which come in a later step, keep their values.
+    for (auto const& [tag, value] : face.variation_settings.axes) {
+        if (size.axes_set_by_property.contains_slow(tag))
+            continue;
+        variations.axes.set(tag, value);
+    }
+    return variations;
+}
 
 // What one face of the snapshot renders with. A face still waiting on its load becomes a pending entry: a cascade is
 // frozen and laid out on whichever thread resolves it, so the entry reads the snapshot and the typeface the face
 // publishes, and only selecting it for a rendered code point, on the document thread, reaches the face, by its number
 // through the document's registry.
-static RefPtr<Gfx::FontCascadeListBuilder> font_for_face(FontFaceSnapshot::Face const& face, FontFaceKey const& key, FontFaceSize size, Gfx::FontVariationSettings const& requested_variations, Gfx::ShapeFeatures const& shape_features, Gfx::FontSynthesisRequest const& synthesis_request)
+static RefPtr<Gfx::FontCascadeListBuilder> font_for_face(FontFaceSnapshot::Face const& face, FontFaceKey const& key, FontFaceSize size, Gfx::FontVariationSettings const& requested_variations, RequestedShapeFeatures const& requested_shape_features, Gfx::FontSynthesisRequest const& synthesis_request)
 {
     if (face.is_unusable)
         return {};
+    auto shape_features = shape_features_for_face(face, requested_shape_features);
     auto point_size = size.points;
-    Optional<Gfx::FontVariationSettings> adjusted_variations;
+    auto adjusted_variations = variations_with_face_descriptors(face, size, requested_variations);
     if (size.apply_size_adjust && face.size_adjust != 1) {
         point_size = clamp(size.points * face.size_adjust, 0.0, CSSPixels::max().to_double() * 0.75);
-        if (size.automatic_optical_size) {
-            adjusted_variations = requested_variations;
+        if (size.automatic_optical_size && !face.variation_settings.axes.contains(Gfx::FourCC("opsz"))) {
+            if (!adjusted_variations.has_value())
+                adjusted_variations = requested_variations;
             adjusted_variations->set_optical_sizing(point_size / 0.75f);
         }
     }
     auto const& variations = adjusted_variations.has_value() ? *adjusted_variations : requested_variations;
     auto font_list = Gfx::FontCascadeListBuilder::create();
     if (face.typeface) {
-        font_list->add(face.typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *face.typeface, synthesis_request, variations)), face.unicode_ranges);
+        font_list->add(face.typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *face.typeface, synthesis_request, variations), face.metrics_overrides, palette_for_typeface(*face.typeface, requested_shape_features.palette)), face.unicode_ranges);
     } else if (face.has_urls) {
-        font_list->add_pending_face(face.unicode_ranges, face.id, face.rendering_state, [face, key, rendering_typeface = face.rendering_typeface, point_size, variations, shape_features, synthesis_request]() -> RefPtr<Gfx::Font const> {
+        font_list->add_pending_face(face.unicode_ranges, face.id, face.rendering_state, [face, key, rendering_typeface = face.rendering_typeface, point_size, variations, shape_features, synthesis_request, palette = requested_shape_features.palette]() -> RefPtr<Gfx::Font const> {
             if (auto typeface = rendering_typeface->get())
-                return typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *typeface, synthesis_request, variations));
+                return typeface->font(point_size, variations, shape_features, synthesis_for_face(face, key, *typeface, synthesis_request, variations), face.metrics_overrides, palette_for_typeface(*typeface, palette));
             return {};
         });
     }
@@ -136,7 +225,7 @@ enum class WeightAxisFollowsFontWeight : u8 {
 // If the selected font is defined in an @font-face rule, then the values applied at this step should be clamped to the
 // value of the font-weight, font-width, and font-style descriptors in that @font-face rule.
 // NB: This returns nothing when clamping leaves the variations as they are.
-// FIXME: Clamp the values that font-width and font-style apply as well.
+// FIXME: Clamp the value that font-style applies as well.
 static Optional<Gfx::FontVariationSettings> variations_clamped_to_weight_descriptor(Gfx::FontVariationSettings const& variations, WeightAxisFollowsFontWeight weight_axis_follows_font_weight, FontWeightRange weight_range)
 {
     if (weight_axis_follows_font_weight == WeightAxisFollowsFontWeight::No)
@@ -166,11 +255,11 @@ struct MatchingFontCandidate {
     unsigned width { Gfx::FontWidth::Normal };
     Gfx::Typeface const* system_typeface { nullptr };
 
-    [[nodiscard]] RefPtr<Gfx::FontCascadeListBuilder> font_with_point_size(FontFaceSnapshot const& snapshot, FontFaceSize size, Gfx::FontVariationSettings const& variations, WeightAxisFollowsFontWeight weight_axis_follows_font_weight, Gfx::ShapeFeatures const& shape_features, Gfx::FontSynthesisRequest const& synthesis_request) const
+    [[nodiscard]] RefPtr<Gfx::FontCascadeListBuilder> font_with_point_size(FontFaceSnapshot const& snapshot, FontFaceSize size, Gfx::FontVariationSettings const& variations, WeightAxisFollowsFontWeight weight_axis_follows_font_weight, RequestedShapeFeatures const& shape_features, Gfx::FontSynthesisRequest const& synthesis_request) const
     {
         if (system_typeface) {
             auto font_list = Gfx::FontCascadeListBuilder::create();
-            font_list->add(system_typeface->font(size.points, variations, shape_features, system_typeface->synthesis_for(synthesis_request, variations)));
+            font_list->add(system_typeface->font(size.points, variations, shape_features.features, system_typeface->synthesis_for(synthesis_request, variations), {}, palette_for_typeface(*system_typeface, shape_features.palette)));
             return font_list;
         }
 
@@ -204,7 +293,7 @@ enum class FontFamilySource : u8 {
     SystemOnly,
 };
 
-static RefPtr<Gfx::FontCascadeListBuilder> font_matching_algorithm(FontFaceSnapshot const& snapshot, Utf16FlyString const& family_name, int weight, Percentage const& font_width, int slope, FontFaceSize size, Gfx::FontVariationSettings const& variations, WeightAxisFollowsFontWeight weight_axis_follows_font_weight, Gfx::ShapeFeatures const& shape_features, Gfx::FontSynthesisRequest const& synthesis_request, FontFamilySource source)
+static RefPtr<Gfx::FontCascadeListBuilder> font_matching_algorithm(FontFaceSnapshot const& snapshot, Utf16FlyString const& family_name, int weight, Percentage const& font_width, int slope, FontFaceSize size, Gfx::FontVariationSettings const& variations, WeightAxisFollowsFontWeight weight_axis_follows_font_weight, RequestedShapeFeatures const& shape_features, Gfx::FontSynthesisRequest const& synthesis_request, FontFamilySource source)
 {
     // If a font family match occurs, the user agent assembles the set of font faces in that family and then
     // narrows the set to a single face using other font properties in the order given below.
@@ -217,8 +306,8 @@ static RefPtr<Gfx::FontCascadeListBuilder> font_matching_algorithm(FontFaceSnaps
             }
         }
     }
-    if (matching_family_fonts.is_empty()) {
-        Gfx::FontDatabase::the().for_each_typeface_with_family_name(family_name, [&](Gfx::Typeface const& typeface) {
+    auto add_installed_family = [&](Utf16FlyString const& name) {
+        Gfx::FontDatabase::the().for_each_typeface_with_family_name(name, [&](Gfx::Typeface const& typeface) {
             matching_family_fonts.append({
                 .key = {
                     .family_name = typeface.family(),
@@ -230,6 +319,22 @@ static RefPtr<Gfx::FontCascadeListBuilder> font_matching_algorithm(FontFaceSnaps
                 .system_typeface = &typeface,
             });
         });
+    };
+    if (matching_family_fonts.is_empty())
+        add_installed_family(family_name);
+
+    // https://drafts.csswg.org/css-fonts-4/#font-matching-algorithm
+    // 3. For other family names, the user agent attempts to find the family name among fonts defined via @font-face
+    //    rules and then among available installed fonts (this may include font aliases), ...
+    // NB: A quoted generic family name, such as "monospace", names a family, so the platform's default font for that
+    //     generic family isn't an alias of it.
+    if (matching_family_fonts.is_empty()) {
+        auto family_name_utf8 = MUST(family_name.view().to_utf8());
+        auto keyword = keyword_from_string(family_name_utf8);
+        auto names_generic_family = keyword.has_value() && keyword_to_generic_font_family(*keyword).has_value();
+        auto alias = names_generic_family ? Optional<Utf16FlyString> {} : Gfx::FontDatabase::the().resolve_family(family_name_utf8, 400, 0);
+        if (alias.has_value() && !alias->equals_ignoring_ascii_case(family_name))
+            add_installed_family(*alias);
     }
 
     if (matching_family_fonts.is_empty())
@@ -256,12 +361,12 @@ static void const* feature_value_data(ComputedFontCacheKey const& key, FontResol
 }
 
 // The OpenType features a request asks of the fonts of a family, with the family's @font-feature-values, if any.
-static Gfx::ShapeFeatures shape_features_for(ComputedFontCacheKey const& key, FontFeatureValues const* family_feature_values)
+static RequestedShapeFeatures shape_features_for(ComputedFontCacheKey const& key, FontFeatureValues const* family_feature_values)
 {
     Array<void const*, font_resolution_feature_input_count> values;
     for (size_t index = 0; index < values.size(); ++index)
         values[index] = feature_value_data(key, static_cast<FontResolutionFeatureInput>(index));
-    Gfx::ShapeFeatures features;
+    RequestedShapeFeatures features;
     Parser::ValueParserFFI::rust_font_shape_features(
         values.data(), family_feature_values,
         [](void const* family_feature_values, Parser::ValueParserFFI::FontFeatureValuesRuleKind kind, Parser::ValueParserFFI::FfiUtf16View name, size_t* count) -> u32 const* {
@@ -272,10 +377,20 @@ static Gfx::ShapeFeatures shape_features_for(ComputedFontCacheKey const& key, Fo
             return values->data();
         },
         &features,
-        [](void* features, u32 tag, u32 value, bool set_by_feature_settings, bool requested_by_font_variant_caps) {
+        [](void* features, u32 tag, u32 value, bool set_by_feature_settings, bool requested_by_font_variant_caps, bool set_by_default) {
+            auto& requested = *static_cast<RequestedShapeFeatures*>(features);
             auto four_cc = Gfx::FourCC::from_u32(tag);
-            static_cast<Gfx::ShapeFeatures*>(features)->append({ { four_cc.cc[0], four_cc.cc[1], four_cc.cc[2], four_cc.cc[3] }, value, set_by_feature_settings, requested_by_font_variant_caps });
+            requested.features.append({ { four_cc.cc[0], four_cc.cc[1], four_cc.cc[2], four_cc.cc[3] }, value, set_by_feature_settings, requested_by_font_variant_caps });
+            if (set_by_default)
+                requested.tags_set_by_default.append(tag);
         });
+    // FIXME: Resolve a <palette-identifier> against the @font-palette-values rules for the family.
+    if (auto const& palette = key.feature_values[to_underlying(FontResolutionFeatureInput::FontPalette)]; palette && palette->is_keyword()) {
+        if (palette->to_keyword() == Keyword::Light)
+            features.palette = RequestedPalette::Light;
+        else if (palette->to_keyword() == Keyword::Dark)
+            features.palette = RequestedPalette::Dark;
+    }
     return features;
 }
 
@@ -343,10 +458,11 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
     auto weight_axis_follows_font_weight = WeightAxisFollowsFontWeight::Yes;
     // https://drafts.csswg.org/css-fonts-5/#size-adjust-desc
     // The font-size-adjust property cancels the descriptor's scale by normalizing the font's metrics to font-size.
-    FontFaceSize face_size { .points = 0, .apply_size_adjust = !key.font_size_adjust.has_value() && !key.is_font_size_adjust_probe, .automatic_optical_size = false };
+    FontFaceSize face_size { .points = 0, .apply_size_adjust = !key.font_size_adjust.has_value() && !key.is_font_size_adjust_probe, .automatic_optical_size = false, .axes_set_by_property = {} };
     auto select_fonts_at = [&](float font_size_used_value) {
         variation = {};
         face_size.automatic_optical_size = font_optical_sizing == FontOpticalSizing::Auto;
+        face_size.axes_set_by_property.clear_with_capacity();
         variation.set_weight(font_weight);
         variation.set_width(font_width.value());
 
@@ -361,16 +477,18 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
             Gfx::FontVariationSettings& variation;
             WeightAxisFollowsFontWeight& weight_axis_follows_font_weight;
             bool& automatic_optical_size;
-        } target { variation, weight_axis_follows_font_weight, face_size.automatic_optical_size };
+            Vector<Gfx::FourCC, 2>& axes_set_by_property;
+        } target { variation, weight_axis_follows_font_weight, face_size.automatic_optical_size, face_size.axes_set_by_property };
         weight_axis_follows_font_weight = WeightAxisFollowsFontWeight::Yes;
         Parser::ValueParserFFI::rust_font_variation_axes(feature_value_data(key, FontResolutionFeatureInput::FontVariationSettings), &target, [](void* target, u32 tag, double value) {
-            auto& [variation, weight_axis_follows_font_weight, automatic_optical_size] = *static_cast<FontVariationSettingsTarget*>(target);
+            auto& [variation, weight_axis_follows_font_weight, automatic_optical_size, axes_set_by_property] = *static_cast<FontVariationSettingsTarget*>(target);
             auto four_cc = Gfx::FourCC::from_u32(tag);
             if (four_cc == Gfx::FourCC("wght"))
                 weight_axis_follows_font_weight = WeightAxisFollowsFontWeight::No;
             if (four_cc == Gfx::FourCC("opsz"))
                 automatic_optical_size = false;
             variation.axes.set(four_cc, value);
+            axes_set_by_property.append(four_cc);
         });
 
         // FIXME: Implement the full font-matching algorithm: https://www.w3.org/TR/css-fonts-4/#font-matching-algorithm
@@ -426,7 +544,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
             return {};
 
         auto font_list = Gfx::FontCascadeListBuilder::create();
-        font_list->add(typeface->font(face_size.points, variation, shape_features, typeface->synthesis_for(synthesis_request, variation)));
+        font_list->add(typeface->font(face_size.points, variation, shape_features.features, typeface->synthesis_for(synthesis_request, variation), {}, palette_for_typeface(*typeface, shape_features.palette)));
         return font_list;
     };
 #endif
@@ -533,7 +651,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
 
     // NB: @font-feature-values can't apply to the default font since it's not loaded from CSS
     auto find_default_font = [&] -> NonnullRefPtr<Gfx::Font> {
-        auto font = Platform::FontPlugin::the().default_font(face_size.points, variation, shape_features_for(key, nullptr));
+        auto font = Platform::FontPlugin::the().default_font(face_size.points, variation, shape_features_for(key, nullptr).features);
         return font->with_small_caps_synthesis_allowed(synthesis_request.allows_small_caps);
     };
     auto default_font = find_default_font();
@@ -572,7 +690,7 @@ NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot 
             .weight = static_cast<u16>(clamp(weight, 1, 1000)),
             .width = static_cast<u16>(font_width_bucket_from_percentage(font_width.value())),
             .slope = static_cast<u8>(slope),
-            .shape_features = shape_features_for(key, nullptr),
+            .shape_features = shape_features_for(key, nullptr).features,
             .allows_small_caps_synthesis = synthesis_request.allows_small_caps,
         };
         font_list->set_system_fallback_request(move(request));
@@ -615,13 +733,11 @@ NonnullRefPtr<Gfx::FontCascadeList const> FontCascadeMemo::resolve(FontFaceSnaps
     MutexLocker locker(m_mutex);
     // A style update that flew resolves against the snapshot it was sealed with, which a change to the
     // @font-face table beside it leaves older than the memo. Where the memo keeps a cascade that answers for that
-    // table as well, it is the answer; any other answer is the transaction's own, and stays out of the memo, retired
-    // with the cascades the change forgot.
+    // table as well, it is the answer; any other answer is the transaction's own, and stays out of the memo.
     if (snapshot.generation() < m_generation) {
         if (auto font_list = cascade_resolved_by(snapshot.generation(), key))
             return font_list.release_nonnull();
         auto font_list = resolve_font_cascade(snapshot, key, font_feature_values_for_family);
-        m_retired.append(font_list);
         m_resolutions_against_older_tables.append({ key, font_list });
         return font_list;
     }
@@ -662,25 +778,17 @@ RefPtr<Gfx::FontCascadeList const> FontCascadeMemo::cascade_resolved_by(u64 gene
 
 void FontCascadeMemo::forget_matching(u64 environment_generation, Function<bool(ComputedFontCacheKey const&, NonnullRefPtr<Gfx::FontCascadeList const> const&)> const& predicate)
 {
+    // NB: The memo may hold the last reference to a cascade it forgets, whose destructor runs outside the lock.
+    Vector<NonnullRefPtr<Gfx::FontCascadeList const>> forgotten;
     MutexLocker locker(m_mutex);
     VERIFY(environment_generation > m_generation);
     m_generation = environment_generation;
     m_cascades.remove_all_matching([&](auto const& key, auto const& cascade) {
         if (!predicate(key, cascade.font_list))
             return false;
-        m_retired.append(cascade.font_list);
+        forgotten.append(cascade.font_list);
         return true;
     });
-}
-
-void FontCascadeMemo::release_retired() const
-{
-    // NB: A cascade's destructor releases fonts into the document thread's caches, so it runs outside the lock.
-    Vector<NonnullRefPtr<Gfx::FontCascadeList const>> retired;
-    {
-        MutexLocker locker(m_mutex);
-        retired = move(m_retired);
-    }
 }
 
 Vector<FontCascadeMemo::ResolutionAgainstOlderTable> FontCascadeMemo::take_resolutions_against_older_tables() const
@@ -765,11 +873,9 @@ static StyleEngineFFI::FfiResolvedFont resolve_font_for_style_engine(void const*
     // The metric probe must not load a face: the first available font answers without one.
     auto const& first_available_font = font_list->first_available_font();
     auto const metrics = first_available_font.pixel_metrics();
-    // NB: The engine takes no reference. The memo keeps the cascade alive until the font environment generation
-    //     changes, and the engine's resolver cache answers only for the generation it was filled at. A fork of the
-    //     render state, which sees no generation change, takes the reference it is handed instead.
-    if (resolved_for == ResolvedFor::Fork)
-        font_list->ref();
+    // NB: The engine takes over a reference to the cascade, which its resolver cache holds for as long as it answers
+    //     with the cascade.
+    font_list->ref();
     return {
         // Handles, not pointers: the engine names these host objects and hands them back here.
         .first_available_font = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(&first_available_font),
@@ -787,7 +893,8 @@ static StyleEngineFFI::FfiResolvedFont resolve_font_for_style_engine(void const*
 }
 
 // The style engine resolves a font through this, with nothing but the table and memo it was given and the request: the
-// request's family is an opaque handle the engine holds, which becomes a value again here.
+// request's family is an opaque handle the engine holds, which becomes a value again here. It takes over a reference
+// to the cascade.
 extern "C" Web::CSS::StyleEngineFFI::FfiResolvedFont web_css_resolve_font(void const* memo, void const* snapshot, Web::CSS::StyleEngineFFI::FfiFontResolutionRequest request)
 {
     return Web::CSS::resolve_font_for_style_engine(memo, snapshot, request, Web::CSS::ResolvedFor::Engine);

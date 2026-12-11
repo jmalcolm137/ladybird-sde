@@ -9,15 +9,13 @@
 
 use core::cell::Cell;
 
-use libjs_rust::api::{Gc, Object, Realm, Throw, Trace, Value, Vm};
+use libjs_rust::api::{Gc, Realm, Throw, Trace, Value, Vm};
 
 use crate::bindings::conversions::FromJs;
 use crate::bindings::interface::{Ref, Wrappable, allocate, implementation_of, wrap};
-use crate::bindings::promise::{
-    WebIdlPromise, create_promise, create_resolved_promise, promise_realm, react_to_promise, reject_promise,
-    resolve_promise, upon_fulfillment,
-};
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
+use crate::bindings::world::with_call_context;
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
 use crate::streams::algorithms::{
     AbortAlgorithm, CancelAlgorithm, CloseAlgorithm, FlushAlgorithm, PullAlgorithm, SizeAlgorithm, StartAlgorithm,
@@ -51,7 +49,7 @@ pub(crate) struct TransformStream {
     #[gc(untraced)]
     backpressure: Cell<Option<bool>>,
     // https://streams.spec.whatwg.org/#transformstream-backpressurechangepromise
-    backpressure_change_promise: Cell<Option<WebIdlPromise>>,
+    backpressure_change_promise: Cell<Option<StoredPromise>>,
     // https://streams.spec.whatwg.org/#transformstream-controller
     controller: Cell<Option<Ref<TransformStreamDefaultController>>>,
     // https://streams.spec.whatwg.org/#transformstream-detached
@@ -124,33 +122,32 @@ impl TransformStream {
         self.backpressure.set(backpressure);
     }
 
-    pub(crate) fn backpressure_change_promise(&self) -> Option<WebIdlPromise> {
+    pub(crate) fn backpressure_change_promise(&self) -> Option<StoredPromise> {
         self.backpressure_change_promise.get()
     }
 
-    pub(crate) fn set_backpressure_change_promise(&self, promise: Option<WebIdlPromise>) {
+    pub(crate) fn set_backpressure_change_promise(&self, promise: Option<StoredPromise>) {
         self.backpressure_change_promise.set(promise);
     }
 
     /// The realm of the stream's [[backpressureChangePromise]].
     pub(crate) fn backpressure_change_promise_realm(&self) -> Gc<Realm> {
-        promise_realm(
-            self.backpressure_change_promise()
-                .expect("the stream has a backpressure change promise"),
-        )
+        self.backpressure_change_promise()
+            .expect("the stream has a backpressure change promise")
+            .realm()
     }
 
     // https://streams.spec.whatwg.org/#ts-constructor
-    pub(crate) fn construct(
-        cx: &mut CallContext,
-        transformer: Option<Gc<Object>>,
+    pub(crate) fn construct<'w>(
+        cx: &mut BrandedCallContext<'w>,
+        transformer: Option<world::Object<'w>>,
         writable_strategy: QueuingStrategy,
         readable_strategy: QueuingStrategy,
     ) -> WebIdlResult<Ref<Self>> {
         let this = allocate(cx.vm(), |_| Self::new(cx.realm()));
 
         // 1. If transformer is missing, set it to null.
-        let transformer = transformer.map_or(Value::NULL, Value::from_object);
+        let transformer = transformer.map_or(Value::NULL, |transformer| Value::from_object(transformer.raw()));
 
         // 2. Let transformerDict be transformer, converted to an IDL value of type Transformer.
         let transformer_dict = Transformer::from_js(cx.vm(), transformer)?;
@@ -178,7 +175,7 @@ impl TransformStream {
         let writable_size_algorithm = extract_size_algorithm(&writable_strategy);
 
         // 9. Let startPromise be a new promise.
-        let start_promise = create_promise(cx.vm(), cx.realm());
+        let start_promise = StoredPromise::create(cx.vm(), cx.realm());
 
         // 10. Perform ! InitializeTransformStream(this, startPromise, writableHighWaterMark, writableSizeAlgorithm,
         //     readableHighWaterMark, readableSizeAlgorithm).
@@ -202,25 +199,25 @@ impl TransformStream {
             let controller = this
                 .controller()
                 .expect("a transform stream that is set up has a controller");
-            let result = start.invoke(Some(transformer), &[Value::from_object(wrap(cx, controller))])?;
-            resolve_promise(cx.vm(), start_promise, result);
+            let result = start.invoke_detached(cx.vm(), transformer, (controller,))?;
+            start_promise.resolve(cx.vm(), result.raw());
         }
         // 13. Otherwise, resolve startPromise with undefined.
         else {
-            resolve_promise(cx.vm(), start_promise, Value::UNDEFINED);
+            start_promise.resolve(cx.vm(), world::Value::UNDEFINED);
         }
 
         Ok(this)
     }
 
     // https://streams.spec.whatwg.org/#ts-readable
-    pub(crate) fn readable(&self, _: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn readable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         // 1. Return this.[[readable]].
         Ok(self.readable_stream())
     }
 
     // https://streams.spec.whatwg.org/#ts-writable
-    pub(crate) fn writable(&self, _: &mut CallContext) -> WebIdlResult<Ref<WritableStream>> {
+    pub(crate) fn writable(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<WritableStream>> {
         // 1. Return this.[[writable]].
         Ok(self.writable_stream())
     }
@@ -255,7 +252,7 @@ impl TransformStream {
         let cancel_algorithm_wrapper = cancel_algorithm;
 
         // 8. Let startPromise be a promise resolved with undefined.
-        let start_promise = create_resolved_promise(cx.vm(), cx.realm(), Value::UNDEFINED);
+        let start_promise = StoredPromise::create_resolved(cx.vm(), cx.realm(), world::Value::UNDEFINED);
 
         // 9. Perform ! InitializeTransformStream(stream, startPromise, writableHighWaterMark, writableSizeAlgorithm,
         //    readableHighWaterMark, readableSizeAlgorithm).
@@ -283,6 +280,27 @@ impl TransformStream {
         );
     }
 
+    /// https://streams.spec.whatwg.org/#create-an-identity-transformstream, in the realm of the context.
+    /// NB: Fetching sets the stream up with a flushAlgorithm as well, which is FlushAlgorithm::ReturnsResolvedUndefined
+    ///     for none.
+    pub(crate) fn create_identity(cx: &CallContext, flush_algorithm: FlushAlgorithm) -> Ref<Self> {
+        // 1. Let transformStream be a new TransformStream.
+        let transform_stream = allocate(cx.vm(), |_| Self::new(cx.realm()));
+
+        // 2. Set up transformStream with transformAlgorithm set to an algorithm which, given chunk, enqueues chunk in
+        //    transformStream.
+        Self::set_up(
+            transform_stream,
+            cx,
+            TransformAlgorithm::Identity(transform_stream),
+            flush_algorithm,
+            CancelAlgorithm::ReturnsResolvedUndefined,
+        );
+
+        // 3. Return transformStream.
+        transform_stream
+    }
+
     // https://streams.spec.whatwg.org/#transformstream-enqueue
     pub(crate) fn enqueue(this: Ref<Self>, vm: &Vm, chunk: Value) -> WebIdlResult<()> {
         // To enqueue the JavaScript value chunk into a TransformStream stream, perform
@@ -292,11 +310,9 @@ impl TransformStream {
         let controller = this
             .controller()
             .expect("a transform stream that is set up has a controller");
-        transform_stream_default_controller_enqueue(
-            &CallContext::new(vm, this.backpressure_change_promise_realm()),
-            controller,
-            chunk,
-        )
+        with_call_context(vm, this.backpressure_change_promise_realm(), |cx| {
+            transform_stream_default_controller_enqueue(cx, controller, chunk)
+        })
     }
 }
 
@@ -306,11 +322,7 @@ impl Transferable for TransformStream {
     }
 
     // https://streams.spec.whatwg.org/#ref-for-transfer-steps②
-    fn transfer_steps(
-        this: &Ref<Self>,
-        cx: &mut CallContext,
-        data_holder: &mut TransferDataWriter,
-    ) -> WebIdlResult<()> {
+    fn transfer_steps(this: &Ref<Self>, cx: &CallContext, data_holder: &mut TransferDataWriter) -> WebIdlResult<()> {
         // 1. Let readable be value.[[readable]].
         let readable = this.readable_stream();
 
@@ -347,7 +359,7 @@ impl Transferable for TransformStream {
     }
 
     // https://streams.spec.whatwg.org/#ref-for-transfer-receiving-steps②
-    fn transfer_receiving_steps(cx: &mut CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Ref<Self>> {
+    fn transfer_receiving_steps(cx: &CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Ref<Self>> {
         let value = allocate(cx.vm(), |_| Self::new(cx.realm()));
 
         // 1. Let readableRecord be ! StructuredDeserializeWithTransfer(dataHolder.[[readable]], the current Realm).
@@ -385,7 +397,7 @@ pub(crate) fn readable_default_controller(readable: Ref<ReadableStream>) -> Ref<
 pub(crate) fn initialize_transform_stream(
     cx: &CallContext,
     stream: Ref<TransformStream>,
-    start_promise: WebIdlPromise,
+    start_promise: StoredPromise,
     writable_high_water_mark: f64,
     writable_size_algorithm: SizeAlgorithm,
     readable_high_water_mark: f64,
@@ -495,11 +507,11 @@ pub(crate) fn transform_stream_set_backpressure(cx: &CallContext, stream: Ref<Tr
     // 2. If stream.[[backpressureChangePromise]] is not undefined, resolve stream.[[backpressureChangePromise]] with
     //    undefined.
     if let Some(backpressure_change_promise) = stream.backpressure_change_promise() {
-        resolve_promise(cx.vm(), backpressure_change_promise, Value::UNDEFINED);
+        backpressure_change_promise.resolve(cx.vm(), world::Value::UNDEFINED);
     }
 
     // 3. Set stream.[[backpressureChangePromise]] to a new promise.
-    stream.set_backpressure_change_promise(Some(create_promise(cx.vm(), cx.realm())));
+    stream.set_backpressure_change_promise(Some(StoredPromise::create(cx.vm(), cx.realm())));
 
     // 4. Set stream.[[backpressure]] to backpressure.
     stream.set_backpressure(Some(backpressure));
@@ -509,11 +521,9 @@ pub(crate) fn transform_stream_set_backpressure(cx: &CallContext, stream: Ref<Tr
 pub(crate) fn transform_stream_unblock_write(cx: &CallContext, stream: Ref<TransformStream>) {
     // 1. If stream.[[backpressure]] is true, perform ! TransformStreamSetBackpressure(stream, false).
     if stream.backpressure() == Some(true) {
-        transform_stream_set_backpressure(
-            &CallContext::new(cx.vm(), stream.backpressure_change_promise_realm()),
-            stream,
-            false,
-        );
+        with_call_context(cx.vm(), stream.backpressure_change_promise_realm(), |cx| {
+            transform_stream_set_backpressure(cx, stream, false);
+        });
     }
 }
 
@@ -522,7 +532,7 @@ pub(crate) fn transform_stream_default_sink_write_algorithm(
     cx: &CallContext,
     stream: Ref<TransformStream>,
     chunk: Value,
-) -> WebIdlPromise {
+) -> StoredPromise {
     // 1. Assert: stream.[[writable]].[[state]] is "writable".
     assert!(stream.writable_stream().state() == WritableStreamState::Writable);
 
@@ -541,9 +551,8 @@ pub(crate) fn transform_stream_default_sink_write_algorithm(
             backpressure_change_promise.expect("a stream with backpressure has a backpressure change promise");
 
         // 3. Return the result of reacting to backpressureChangePromise with the following fulfillment steps:
-        return upon_fulfillment(
+        return backpressure_change_promise.upon_fulfillment(
             cx.vm(),
-            backpressure_change_promise,
             (stream, controller, chunk),
             |cx, (stream, controller, chunk), _| {
                 // 1. Let writable be stream.[[writable]].
@@ -562,7 +571,7 @@ pub(crate) fn transform_stream_default_sink_write_algorithm(
 
                 // 5. Return ! TransformStreamDefaultControllerPerformTransform(controller, chunk).
                 let promise = transform_stream_default_controller_perform_transform(cx, controller, chunk);
-                Ok(Value::from_object(promise.promise()))
+                Ok(promise.to_world_value(cx))
             },
         );
     }
@@ -576,7 +585,7 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
     cx: &CallContext,
     stream: Ref<TransformStream>,
     reason: Value,
-) -> WebIdlPromise {
+) -> StoredPromise {
     let vm = cx.vm();
     let realm = stream.backpressure_change_promise_realm();
 
@@ -594,7 +603,7 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
     let readable = stream.readable_stream();
 
     // 4. Let controller.[[finishPromise]] be a new promise.
-    controller.set_finish_promise(Some(create_promise(vm, realm)));
+    controller.set_finish_promise(Some(StoredPromise::create(vm, realm)));
 
     // 5. Let cancelPromise be the result of performing controller.[[cancelAlgorithm]], passing reason.
     // AD-HOC: terminate() and an error clear the algorithms without setting controller.[[finishPromise]], and script can
@@ -602,16 +611,15 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
     //         to run then.
     let cancel_promise = match controller.cancel_algorithm() {
         Some(cancel_algorithm) => cancel_algorithm.run(&stream.context(vm), reason),
-        None => create_resolved_promise(vm, realm, Value::UNDEFINED),
+        None => StoredPromise::create_resolved(vm, realm, world::Value::UNDEFINED),
     };
 
     // 6. Perform ! TransformStreamDefaultControllerClearAlgorithms(controller).
     transform_stream_default_controller_clear_algorithms(controller);
 
     // 7. React to cancelPromise:
-    react_to_promise(
+    cancel_promise.react(
         vm,
-        cancel_promise,
         (readable, controller, reason),
         // 1. If cancelPromise was fulfilled, then:
         Some(|cx, (readable, controller, reason), _| {
@@ -622,7 +630,7 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
 
             // 1. If readable.[[state]] is "errored", reject controller.[[finishPromise]] with readable.[[storedError]].
             if readable.state() == ReadableStreamState::Errored {
-                reject_promise(vm, finish_promise, readable.stored_error());
+                finish_promise.reject(vm, readable.stored_error());
             }
             // 2. Otherwise:
             else {
@@ -634,10 +642,10 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
                 );
 
                 // 2. Resolve controller.[[finishPromise]] with undefined.
-                resolve_promise(vm, finish_promise, Value::UNDEFINED);
+                finish_promise.resolve(vm, world::Value::UNDEFINED);
             }
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 2. If cancelPromise was rejected with reason r, then:
         Some(|cx, (readable, controller, _), reason| {
@@ -647,16 +655,16 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
             readable_stream_default_controller_error(
                 &readable.context(vm),
                 readable_default_controller(readable),
-                reason,
+                reason.raw(),
             );
 
             // 2. Reject controller.[[finishPromise]] with r.
             let finish_promise = controller
                 .finish_promise()
                 .expect("the controller has a finish promise");
-            reject_promise(vm, finish_promise, reason);
+            finish_promise.reject(vm, reason);
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
     );
 
@@ -670,7 +678,7 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm(
 pub(crate) fn transform_stream_default_sink_close_algorithm(
     cx: &CallContext,
     stream: Ref<TransformStream>,
-) -> WebIdlPromise {
+) -> StoredPromise {
     let vm = cx.vm();
     let realm = stream.backpressure_change_promise_realm();
 
@@ -688,22 +696,21 @@ pub(crate) fn transform_stream_default_sink_close_algorithm(
     let readable = stream.readable_stream();
 
     // 4. Let controller.[[finishPromise]] be a new promise.
-    controller.set_finish_promise(Some(create_promise(vm, realm)));
+    controller.set_finish_promise(Some(StoredPromise::create(vm, realm)));
 
     // 5. Let flushPromise be the result of performing controller.[[flushAlgorithm]].
     // AD-HOC: As with the abort algorithm, there is nothing left to run once the algorithms are cleared.
     let flush_promise = match controller.flush_algorithm() {
         Some(flush_algorithm) => flush_algorithm.run(&stream.context(vm)),
-        None => create_resolved_promise(vm, realm, Value::UNDEFINED),
+        None => StoredPromise::create_resolved(vm, realm, world::Value::UNDEFINED),
     };
 
     // 6. Perform ! TransformStreamDefaultControllerClearAlgorithms(controller).
     transform_stream_default_controller_clear_algorithms(controller);
 
     // 7. React to flushPromise:
-    react_to_promise(
+    flush_promise.react(
         vm,
-        flush_promise,
         (controller, readable),
         // 1. If flushPromise was fulfilled, then:
         Some(|cx, (controller, readable), _| {
@@ -714,7 +721,7 @@ pub(crate) fn transform_stream_default_sink_close_algorithm(
 
             // 1. If readable.[[state]] is "errored", reject controller.[[finishPromise]] with readable.[[storedError]].
             if readable.state() == ReadableStreamState::Errored {
-                reject_promise(vm, finish_promise, readable.stored_error());
+                finish_promise.reject(vm, readable.stored_error());
             }
             // 2. Otherwise:
             else {
@@ -722,10 +729,10 @@ pub(crate) fn transform_stream_default_sink_close_algorithm(
                 readable_stream_default_controller_close(&readable.context(vm), readable_default_controller(readable));
 
                 // 2. Resolve controller.[[finishPromise]] with undefined.
-                resolve_promise(vm, finish_promise, Value::UNDEFINED);
+                finish_promise.resolve(vm, world::Value::UNDEFINED);
             }
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 2. If flushPromise was rejected with reason r, then:
         Some(|cx, (controller, readable), reason| {
@@ -735,16 +742,16 @@ pub(crate) fn transform_stream_default_sink_close_algorithm(
             readable_stream_default_controller_error(
                 &readable.context(vm),
                 readable_default_controller(readable),
-                reason,
+                reason.raw(),
             );
 
             // 2. Reject controller.[[finishPromise]] with r.
             let finish_promise = controller
                 .finish_promise()
                 .expect("the controller has a finish promise");
-            reject_promise(vm, finish_promise, reason);
+            finish_promise.reject(vm, reason);
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
     );
 
@@ -759,7 +766,7 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
     cx: &CallContext,
     stream: Ref<TransformStream>,
     reason: Value,
-) -> WebIdlPromise {
+) -> StoredPromise {
     let vm = cx.vm();
     let realm = stream.backpressure_change_promise_realm();
 
@@ -777,7 +784,7 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
     let writable = stream.writable_stream();
 
     // 4. Let controller.[[finishPromise]] be a new promise.
-    controller.set_finish_promise(Some(create_promise(vm, realm)));
+    controller.set_finish_promise(Some(StoredPromise::create(vm, realm)));
 
     // 5. Let cancelPromise be the result of performing controller.[[cancelAlgorithm]], passing reason.
     // AD-HOC: terminate() and an error clear the algorithms without setting controller.[[finishPromise]], and script can
@@ -785,16 +792,15 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
     //         to run then.
     let cancel_promise = match controller.cancel_algorithm() {
         Some(cancel_algorithm) => cancel_algorithm.run(&stream.context(vm), reason),
-        None => create_resolved_promise(vm, realm, Value::UNDEFINED),
+        None => StoredPromise::create_resolved(vm, realm, world::Value::UNDEFINED),
     };
 
     // 6. Perform ! TransformStreamDefaultControllerClearAlgorithms(controller).
     transform_stream_default_controller_clear_algorithms(controller);
 
     // 7. React to cancelPromise:
-    react_to_promise(
+    cancel_promise.react(
         vm,
-        cancel_promise,
         (stream, writable, controller, reason),
         // 1. If cancelPromise was fulfilled, then:
         Some(|cx, (stream, writable, controller, reason), _| {
@@ -805,7 +811,7 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
 
             // 1. If writable.[[state]] is "errored", reject controller.[[finishPromise]] with writable.[[storedError]].
             if writable.state() == WritableStreamState::Errored {
-                reject_promise(vm, finish_promise, writable.stored_error());
+                finish_promise.reject(vm, writable.stored_error());
             }
             // 2. Otherwise:
             else {
@@ -817,10 +823,10 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
                 transform_stream_unblock_write(cx, stream);
 
                 // 3. Resolve controller.[[finishPromise]] with undefined.
-                resolve_promise(vm, finish_promise, Value::UNDEFINED);
+                finish_promise.resolve(vm, world::Value::UNDEFINED);
             }
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
         // 2. If cancelPromise was rejected with reason r, then:
         Some(|cx, (stream, writable, controller, _), reason| {
@@ -828,7 +834,11 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
 
             // 1. Perform ! WritableStreamDefaultControllerErrorIfNeeded(writable.[[controller]], r).
             let writable_controller = writable.controller().expect("a writable stream has a controller");
-            writable_stream_default_controller_error_if_needed(&writable.context(vm), writable_controller, reason);
+            writable_stream_default_controller_error_if_needed(
+                &writable.context(vm),
+                writable_controller,
+                reason.raw(),
+            );
 
             // 2. Perform ! TransformStreamUnblockWrite(stream).
             transform_stream_unblock_write(cx, stream);
@@ -837,9 +847,9 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
             let finish_promise = controller
                 .finish_promise()
                 .expect("the controller has a finish promise");
-            reject_promise(vm, finish_promise, reason);
+            finish_promise.reject(vm, reason);
 
-            Ok(Value::UNDEFINED)
+            Ok(world::Value::UNDEFINED)
         }),
     );
 
@@ -853,7 +863,7 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm(
 pub(crate) fn transform_stream_default_source_pull_algorithm(
     cx: &CallContext,
     stream: Ref<TransformStream>,
-) -> WebIdlPromise {
+) -> StoredPromise {
     // 1. Assert: stream.[[backpressure]] is true.
     assert!(stream.backpressure() == Some(true));
 
@@ -861,11 +871,9 @@ pub(crate) fn transform_stream_default_source_pull_algorithm(
     assert!(stream.backpressure_change_promise().is_some());
 
     // 3. Perform ! TransformStreamSetBackpressure(stream, false).
-    transform_stream_set_backpressure(
-        &CallContext::new(cx.vm(), stream.backpressure_change_promise_realm()),
-        stream,
-        false,
-    );
+    with_call_context(cx.vm(), stream.backpressure_change_promise_realm(), |cx| {
+        transform_stream_set_backpressure(cx, stream, false);
+    });
 
     // 4. Return stream.[[backpressureChangePromise]].
     stream

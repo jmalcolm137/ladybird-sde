@@ -30,7 +30,9 @@ use crate::bindings::promise::{
     TaskId, TaskSource, WebIdlPromise, currently_running_task, queue_a_global_task, react_to_promise, remove_tasks,
 };
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
-use crate::bindings::{CallContext, Exception, MustNotThrow as _, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
 
@@ -235,19 +237,19 @@ impl FileReader {
     }
 
     // https://w3c.github.io/FileAPI/#filereaderConstrctr
-    pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         let reader = allocate(cx.vm(), |_| Self::new(cx.realm()));
         reader.event_target.set_owner(reader);
         Ok(reader)
     }
 
     // https://w3c.github.io/FileAPI/#dom-filereader-readystate
-    pub(crate) fn ready_state(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn ready_state(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         Ok(self.state.get() as u16)
     }
 
     // https://w3c.github.io/FileAPI/#dom-filereader-result
-    pub(crate) fn result(&self, cx: &mut CallContext) -> WebIdlResult<Option<DOMStringOrArrayBuffer>> {
+    pub(crate) fn result(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Option<DOMStringOrArrayBuffer>> {
         let result = self.result.borrow();
         let Some(result) = &*result else {
             return Ok(None);
@@ -284,7 +286,7 @@ impl FileReader {
     }
 
     // https://w3c.github.io/FileAPI/#dom-filereader-error
-    pub(crate) fn error(&self, _: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         // A FileReader has an associated error (null or a DOMException). It is initially null.
         // https://w3c.github.io/FileAPI/#filereader-error
         // NB: Nothing sets the error yet, so it stays null.
@@ -320,7 +322,7 @@ impl FileReader {
     // https://w3c.github.io/FileAPI/#readOperation
     fn read_operation(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         blob: &AnyBlob,
         r#type: Type,
         encoding_name: Option<Utf16String>,
@@ -347,7 +349,7 @@ impl FileReader {
         // NB: The error is always null, see error().
 
         // 5. Let stream be the result of calling get stream on blob.
-        let stream = blob.stream(&mut CallContext::new(vm, realm))?;
+        let stream = with_call_context(vm, realm, |cx| blob.stream(cx))?;
 
         // 6. Let reader be the result of getting a reader from stream.
         let reader = ReadableStream::get_a_reader(stream, vm)?;
@@ -356,7 +358,7 @@ impl FileReader {
         let bytes = Vec::new();
 
         // 8. Let chunkPromise be the result of reading a chunk from stream with reader.
-        let chunk_promise = ReadableStreamDefaultReader::read(&reader, &mut CallContext::new(vm, realm))?;
+        let chunk_promise = with_call_context(vm, realm, |cx| ReadableStreamDefaultReader::read_steps(&reader, cx))?;
 
         // 9. Let isFirstChunk be true.
         let is_first_chunk = true;
@@ -380,7 +382,7 @@ impl FileReader {
             (*this, state, chunk_promise),
             |vm, (this, state, chunk_promise)| {
                 with_temporary_execution_context_and_callbacks(this.realm, || {
-                    Self::process_next_chunk(vm, this, state, chunk_promise);
+                    Self::process_next_chunk(vm, this, state, chunk_promise.raw());
                 });
             },
         );
@@ -484,9 +486,11 @@ impl FileReader {
             }
 
             // 4. Set chunkPromise to the result of reading a chunk from stream with reader.
-            let next_chunk_promise =
-                ReadableStreamDefaultReader::read(&state.reader, &mut CallContext::new(vm, this.realm)).must();
-            Self::process_next_chunk(vm, this, state, next_chunk_promise);
+            let next_chunk_promise = with_call_context(vm, this.realm, |cx| {
+                ReadableStreamDefaultReader::read_steps(&state.reader, cx)
+            })
+            .must();
+            Self::process_next_chunk(vm, this, state, next_chunk_promise.raw());
         }
         // 5. Otherwise, if chunkPromise is fulfilled with an object whose done property is true, queue a task to run the following steps and abort this algorithm:
         else if done.as_bool() {
@@ -525,7 +529,7 @@ impl FileReader {
     }
 
     // https://w3c.github.io/FileAPI/#dfn-readAsDataURL
-    pub(crate) fn read_as_data_url(this: &Ref<Self>, cx: &mut CallContext, blob: AnyBlob) -> WebIdlResult<()> {
+    pub(crate) fn read_as_data_url(this: &Ref<Self>, cx: &BrandedCallContext<'_>, blob: AnyBlob) -> WebIdlResult<()> {
         // The readAsDataURL(blob) method, when invoked, must initiate a read operation for blob with DataURL.
         Self::read_operation(this, cx, &blob, Type::DataURL, None)
     }
@@ -533,7 +537,7 @@ impl FileReader {
     // https://w3c.github.io/FileAPI/#dfn-readAsText
     pub(crate) fn read_as_text(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         blob: AnyBlob,
         encoding: Option<Utf16String>,
     ) -> WebIdlResult<()> {
@@ -542,20 +546,28 @@ impl FileReader {
     }
 
     // https://w3c.github.io/FileAPI/#dfn-readAsArrayBuffer
-    pub(crate) fn read_as_array_buffer(this: &Ref<Self>, cx: &mut CallContext, blob: AnyBlob) -> WebIdlResult<()> {
+    pub(crate) fn read_as_array_buffer(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        blob: AnyBlob,
+    ) -> WebIdlResult<()> {
         // The readAsArrayBuffer(blob) method, when invoked, must initiate a read operation for blob with ArrayBuffer.
         Self::read_operation(this, cx, &blob, Type::ArrayBuffer, None)
     }
 
     // https://w3c.github.io/FileAPI/#dfn-readAsBinaryString
-    pub(crate) fn read_as_binary_string(this: &Ref<Self>, cx: &mut CallContext, blob: AnyBlob) -> WebIdlResult<()> {
+    pub(crate) fn read_as_binary_string(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        blob: AnyBlob,
+    ) -> WebIdlResult<()> {
         // The readAsBinaryString(blob) method, when invoked, must initiate a read operation for blob with BinaryString.
         // NOTE: The use of readAsArrayBuffer() is preferred over readAsBinaryString(), which is provided for backwards compatibility.
         Self::read_operation(this, cx, &blob, Type::BinaryString, None)
     }
 
     // https://w3c.github.io/FileAPI/#dfn-abort
-    pub(crate) fn abort(&self, _: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn abort(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If this's state is "empty" or if this's state is "done" set this's result to null and terminate this algorithm.
         if self.state.get() == State::Empty || self.state.get() == State::Done {
             self.set_result(None);

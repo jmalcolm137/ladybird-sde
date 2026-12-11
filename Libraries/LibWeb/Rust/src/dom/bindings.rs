@@ -16,8 +16,11 @@ use core::ptr::NonNull;
 use super::adopt::adopt;
 use super::attr::AttrCore;
 use super::attr::GetOrRemove;
+use super::attr::NAMED_NODE_MAP_CORE_OFFSET;
+use super::attr::NamedNodeMapCore;
 use super::attr::attr_value as attr_core_value;
 use super::attr::get_or_remove_attribute_node;
+use super::attr::named_node_map_item as attr_named_node_map_item;
 use super::attr::set_an_attribute_node;
 use super::attr::set_an_existing_attribute_value;
 use super::attributes::HTML_NAMESPACE;
@@ -39,9 +42,13 @@ use super::character_data::split_text_after_checking_offset;
 use super::character_data::substring_data as character_data_substring_data;
 use super::character_data::whole_text as text_whole_text;
 use super::clone::{CloneError, Cloning, clone_a_node};
+use super::collection;
+use super::collection::COLLECTION_LENGTH_UNKNOWN;
 use super::collection::CollectionCell;
 pub use super::collection::CollectionFilter;
 use super::collection::cached_collection;
+use super::dispatch::event_composed_path as dispatch_event_composed_path;
+use super::dispatch::retarget_node;
 pub use super::event::EventCell;
 use super::event::EventRef;
 use super::event_listeners::callback_object_identity;
@@ -54,12 +61,15 @@ use super::event_target::EventTargetRef;
 use super::hooks;
 pub use super::hooks::FallbackRegistry;
 pub use super::hooks::HookException;
+pub use super::hooks::TokenListAttribute;
 use super::id_map::get_an_element_by_id;
 use super::insert::with_nodes_to_insert;
 use super::node::Node;
 use super::node::NodeCell;
+use super::node::decompress;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
+use super::node_core::DocumentCore;
 use super::node_core::NodeCore;
 use super::node_core::NodeType;
 use super::node_interface::node_value as node_interface_node_value;
@@ -71,16 +81,21 @@ pub use super::node_mixins::NodeOrString;
 pub use super::node_mixins::NodeOrStringKind;
 pub use super::node_mixins::NodesOrStringsMethod;
 use super::node_mixins::insert_nodes_or_strings as node_mixins_insert_nodes_or_strings;
+use super::node_objects::DOM_IMPLEMENTATION_DOCUMENT_OFFSET;
 use super::node_objects::create_attr;
 use super::node_objects::create_cdata_section as node_objects_create_cdata_section;
 use super::node_objects::create_comment as node_objects_create_comment;
 use super::node_objects::create_document_fragment as node_objects_create_document_fragment;
+use super::node_objects::create_document_type as node_objects_create_document_type;
 use super::node_objects::create_processing_instruction as node_objects_create_processing_instruction;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 pub use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert as pre_insert_nodes;
 use super::prefix::AttrPrefix;
+use super::prefix::CUSTOM_ELEMENT_STATE_CUSTOM;
+use super::prefix::DocumentPrefix;
+use super::prefix::ElementPrefix;
 use super::prefix::NodePrefix;
 use super::prefix::ShadowRootPrefix;
 use super::prefix::WrappablePrefix;
@@ -91,6 +106,7 @@ use super::qualified_name::ensure as ensure_qualified_name;
 use super::qualified_name::is_valid_attribute_local_name as qualified_name_is_valid_attribute_local_name;
 use super::qualified_name::is_valid_name;
 use super::qualified_name::validate_and_extract;
+use super::queries;
 use super::queries::LocatedNamespace;
 use super::queries::LocatedNamespaceKind;
 use super::queries::XMLNS_NAMESPACE;
@@ -131,6 +147,7 @@ use super::remove::remove;
 use super::replace::replace;
 use super::rooted_nodes::with_rooted_node_list;
 use super::slots;
+use super::slots::SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS;
 use super::slots::SHADOW_ROOT_CLONABLE;
 use super::slots::SHADOW_ROOT_DELEGATES_FOCUS;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
@@ -141,8 +158,12 @@ use super::strings::units_contain_ascii_string;
 use super::strings::units_equal_ascii;
 pub use super::xml_serialization::XmlSerializationException;
 use super::xml_serialization::serialize_to_string as xml_serialization_serialize_to_string;
+use crate::html::all_collection;
+use crate::html::all_collection::AllNamedElements;
+use crate::html::all_collection::HTML_ALL_COLLECTION_ROOT_OFFSET;
 use crate::html::attr_associated;
 pub use crate::html::attr_associated::ReflectedElementAttribute;
+use crate::html::autocomplete as html_autocomplete;
 use crate::html::button;
 pub use crate::html::close_watcher::CloseWatcherException;
 pub use crate::html::close_watcher::CloseWatcherId;
@@ -152,6 +173,7 @@ pub use crate::html::close_watcher::destroy_for_script as close_watcher_destroy;
 pub use crate::html::close_watcher::establish_for_script as close_watcher_establish;
 pub use crate::html::close_watcher::request_to_close_for_script as close_watcher_request_close;
 use crate::html::constraint_validation;
+use crate::html::constraint_validation::ELEMENT_INTERNALS_TARGET_ELEMENT_OFFSET;
 pub use crate::html::constraint_validation::{
     VALIDITY_ALL, VALIDITY_BAD_INPUT, VALIDITY_CUSTOM_ERROR, VALIDITY_PATTERN_MISMATCH, VALIDITY_RANGE_OVERFLOW,
     VALIDITY_RANGE_UNDERFLOW, VALIDITY_STEP_MISMATCH, VALIDITY_STOP_AT_FIRST, VALIDITY_TOO_LONG, VALIDITY_TOO_SHORT,
@@ -182,6 +204,7 @@ pub use crate::html::input::InputException;
 use crate::html::input_state;
 use crate::html::label;
 use crate::html::legend;
+use crate::html::marquee;
 pub use crate::html::media::MediaException;
 use crate::html::option;
 pub use crate::html::option::OptionMember;
@@ -191,7 +214,13 @@ pub use crate::html::options_collection::OptionsException;
 use crate::html::output;
 use crate::html::popover;
 pub use crate::html::popover::PopoverException;
+use crate::html::radio_button_group;
+use crate::html::radio_node_list;
+use crate::html::reflected_token_lists;
+use crate::html::script;
 use crate::html::select;
+use crate::html::select_rendering;
+pub use crate::html::select_rendering::ShowPickerException;
 use crate::html::table;
 pub use crate::html::table::TableException;
 use crate::html::template;
@@ -200,6 +229,8 @@ use crate::html::text_control;
 pub use crate::html::text_control::SelectionMode;
 use crate::html::title;
 use crate::stage::MainThread;
+use crate::svg::reflected_objects;
+pub use crate::svg::reflected_objects::SynchronizeSteps as SvgSynchronizeSteps;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -219,6 +250,9 @@ pub const NODE_PREVIOUS_SIBLING_OFFSET: usize =
     core::mem::offset_of!(NodePrefix, core) + NodeCore::PREVIOUS_SIBLING_OFFSET;
 /// The offset of the GC::Member that names the next sibling of a node.
 pub const NODE_NEXT_SIBLING_OFFSET: usize = core::mem::offset_of!(NodePrefix, core) + NodeCore::NEXT_SIBLING_OFFSET;
+/// The offset of the GC::Member that names the script element that a document's currentScript returns.
+pub const DOCUMENT_CURRENT_SCRIPT_OFFSET: usize =
+    core::mem::offset_of!(DocumentPrefix, core) + DocumentCore::CURRENT_SCRIPT_OFFSET;
 /// The offset of the GC::Member that names the element of an Attr node.
 pub const ATTR_OWNER_ELEMENT_OFFSET: usize = core::mem::offset_of!(AttrPrefix, core) + AttrCore::OWNER_ELEMENT_OFFSET;
 
@@ -243,6 +277,8 @@ pub enum EventBoolean {
     Composed,
     /// https://dom.spec.whatwg.org/#dom-event-istrusted
     IsTrusted,
+    /// https://dom.spec.whatwg.org/#dispatch-flag
+    Dispatch,
 }
 
 /// The boolean `which` of `this`, an event.
@@ -269,6 +305,60 @@ pub unsafe fn event_boolean(this: &EventCell, which: EventBoolean) -> bool {
         EventBoolean::Composed => core.composed(),
         // The isTrusted attribute must return the value it was initialized to.
         EventBoolean::IsTrusted => core.is_trusted(),
+        EventBoolean::Dispatch => core.dispatch(),
+    }
+}
+
+/// Why dispatchEvent() threw an "InvalidStateError" DOMException.
+pub enum DispatchEventError {
+    /// The event's dispatch flag is set.
+    BeingDispatched,
+    /// The event's initialized flag is not set.
+    NotInitialized,
+}
+
+/// Steps 1 and 2 of dispatchEvent(), which come before dispatching the event.
+/// https://dom.spec.whatwg.org/#dom-eventtarget-dispatchevent
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn prepare_to_dispatch_event_for_bindings(event: &EventCell) -> Result<(), DispatchEventError> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(event, &main_thread) };
+    let core = event.core();
+
+    // 1. If event's dispatch flag is set, or if its initialized flag is not set, then throw an "InvalidStateError"
+    //    DOMException.
+    if core.dispatch() {
+        return Err(DispatchEventError::BeingDispatched);
+    }
+    if !core.initialized() {
+        return Err(DispatchEventError::NotInitialized);
+    }
+
+    // 2. Initialize event's isTrusted attribute to false.
+    core.set_is_trusted(false);
+    Ok(())
+}
+
+/// https://w3c.github.io/uievents/#dom-uievent-detail
+///
+/// # Safety
+///
+/// The event must be a live UIEvent.
+#[inline(always)]
+pub unsafe fn ui_event_detail(this: &EventCell) -> i32 {
+    // SAFETY: A UIEvent keeps its detail UI_EVENT_DETAIL_OFFSET bytes into its cell, which UIEvent.cpp asserts, and the
+    //         caller passes a live one.
+    unsafe {
+        core::ptr::from_ref(this)
+            .byte_add(crate::dom::event::UI_EVENT_DETAIL_OFFSET)
+            .cast::<i32>()
+            .read()
     }
 }
 
@@ -284,6 +374,54 @@ pub unsafe fn event_phase(this: &EventCell) -> u16 {
     // SAFETY: The event is live.
     let event = unsafe { EventRef::from_cell(this, &main_thread) };
     u16::from(event.core().event_phase())
+}
+
+/// https://dom.spec.whatwg.org/#dom-event-target
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_target_attribute(this: &EventCell) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    // SAFETY: The event is live, and keeps its target alive.
+    let target = unsafe { event.core().target() }?;
+    NonNull::new(target.as_ptr().cast_mut())
+}
+
+/// https://dom.spec.whatwg.org/#dom-event-composedpath
+///
+/// The event keeps the targets alive until it is dispatched anew, which no step that does not run script does.
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+pub unsafe fn event_composed_path(this: &EventCell) -> Vec<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let composed_path = unsafe { dispatch_event_composed_path(this) };
+    composed_path
+        .into_iter()
+        .filter_map(|target| NonNull::new(target.as_ptr().cast_mut()))
+        .collect()
+}
+
+/// https://dom.spec.whatwg.org/#dom-event-currenttarget
+///
+/// # Safety
+///
+/// The event must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn event_current_target(this: &EventCell) -> Option<NonNull<EventTargetCell>> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The event is live.
+    let event = unsafe { EventRef::from_cell(this, &main_thread) };
+    // SAFETY: The event is live, and keeps its current target alive.
+    let current_target = unsafe { event.core().current_target() }?;
+    NonNull::new(current_target.as_ptr().cast_mut())
 }
 
 /// The offset of the GC::Member that names the start node of a range.
@@ -303,6 +441,18 @@ pub unsafe fn node_class_id_of_wrappable(wrappable: NonNull<c_void>) -> NodeClas
     //     for a cell that is no node. See Bindings::Wrappable::node_class_id().
     // SAFETY: Guaranteed by the caller.
     unsafe { NodeClassId::of_cell(wrappable.as_ptr().cast_const()) }
+}
+
+/// Whether the element that a wrapper wraps is custom.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of a live DOM::Element.
+#[inline(always)]
+pub unsafe fn element_of_wrappable_is_custom(wrappable: NonNull<c_void>) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { prefix_of::<ElementPrefix, _>(wrappable.as_ptr()) };
+    element.custom_element_state.get() == CUSTOM_ELEMENT_STATE_CUSTOM
 }
 
 /// Whether the C++ object that a wrapper wraps is a range that implements `interface`.
@@ -440,6 +590,49 @@ pub unsafe fn wrappable_main_world_wrapper(wrappable: NonNull<c_void>) -> Option
     unsafe { prefix_of::<WrappablePrefix, _>(wrappable.as_ptr()).main_world_wrapper() }
 }
 
+/// Makes the Bindings::Wrappable whose cell starts at `wrappable` remember `wrapper` as its wrapper in the main world,
+/// weakly, or forget the wrapper it has there.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable, `wrapper` the start of a live cell, and the
+/// call made on the thread that owns their heap.
+#[inline]
+pub unsafe fn set_wrappable_main_world_wrapper(wrappable: NonNull<c_void>, wrapper: Option<NonNull<c_void>>) {
+    // SAFETY: As in wrappable_main_world_wrapper(), and guaranteed by the caller.
+    unsafe { prefix_of::<WrappablePrefix, _>(wrappable.as_ptr()).set_main_world_wrapper(wrapper) }
+}
+
+/// Whether the Bindings::GCAllocatedWrappable whose cell starts at `wrappable` keeps its wrapper in the main world alive.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::Wrappable.
+#[inline(always)]
+pub unsafe fn wrappable_main_world_wrapper_is_preserved(wrappable: NonNull<c_void>) -> bool {
+    // SAFETY: As in wrappable_main_world_wrapper().
+    unsafe {
+        prefix_of::<WrappablePrefix, _>(wrappable.as_ptr())
+            .has_preservation_flag(crate::dom::event_target::WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED)
+    }
+}
+
+/// Makes the Bindings::GCAllocatedWrappable whose cell starts at `wrappable` keep its wrapper in the main world alive,
+/// which its visit_edges() visits from now on.
+///
+/// # Safety
+///
+/// `wrappable` must be the start of the cell of a live Bindings::GCAllocatedWrappable that has a wrapper in the main
+/// world, and the call made on the thread that owns its heap.
+#[inline]
+pub unsafe fn preserve_wrappable_main_world_wrapper(wrappable: NonNull<c_void>) {
+    // SAFETY: As in wrappable_main_world_wrapper(), and guaranteed by the caller.
+    unsafe {
+        prefix_of::<WrappablePrefix, _>(wrappable.as_ptr())
+            .set_preservation_flag(crate::dom::event_target::WRAPPABLE_MAIN_WORLD_WRAPPER_IS_PRESERVED);
+    }
+}
+
 /// The node, as the steps of a member of an interface it implements hold it.
 ///
 /// # Safety
@@ -520,6 +713,20 @@ pub unsafe fn get_root_node(this: &NodeCell, composed: bool) -> &NodeCell {
         false => node.root(),
     };
     cell_of(this, root)
+}
+
+/// https://w3c.github.io/pointerlock/#dom-documentorshadowroot-pointerlockelement
+///
+/// # Safety
+///
+/// The nodes must be live, and the call must be made on the main thread.
+pub unsafe fn pointer_lock_element<'a>(this: &'a NodeCell, pointer_lock_target: &NodeCell) -> Option<&'a NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let (this_node, target) = unsafe { (node(this), node(pointer_lock_target)) };
+    // While the pointer is locked, returns the result of retargeting the element, which is the target for mouse events,
+    // against this element if the result and this element are in the same tree, otherwise returns null.
+    let candidate = retarget_node(target, this_node);
+    (candidate.root() == this_node.root()).then(|| cell_of(this, candidate))
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-document
@@ -833,10 +1040,10 @@ pub unsafe fn base_element_href(this: &NodeCell) -> ak::Utf16String {
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
 
-    // 1. Let document be element's node document.
+    // 1. Let document be this's node document.
     let document = element.document();
 
-    // 2. Let url be the value of the href attribute of this element, if it has one, and the empty string otherwise.
+    // 2. Let url be the value of this's href content attribute, if present, or the empty string otherwise.
     let href = ReflectedAttribute::short("href").expect("href is a short string");
     let url = get_the_content_attribute(&mut main_thread, element, href)
         .map_or_else(ak::Utf16String::default, |index| attribute_value_at(element, index));
@@ -938,6 +1145,191 @@ pub unsafe fn constraint_validation_report_validity(this: &NodeCell) -> bool {
     constraint_validation::report_validity_steps(&mut main_thread, element)
 }
 
+/// The root of the HTMLAllCollection whose cell starts at `collection`.
+///
+/// # Safety
+///
+/// `collection` must be the start of the cell of a live HTMLAllCollection.
+#[inline(always)]
+pub unsafe fn html_all_collection_root<'a>(collection: NonNull<c_void>) -> &'a NodeCell {
+    // SAFETY: An HTMLAllCollection holds a pointer to its root HTML_ALL_COLLECTION_ROOT_OFFSET bytes into its cell, which
+    //         keeps the root alive, and the caller passes a live one.
+    unsafe {
+        &**collection
+            .as_ptr()
+            .cast_const()
+            .byte_add(HTML_ALL_COLLECTION_ROOT_OFFSET)
+            .cast::<*const NodeCell>()
+    }
+}
+
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-htmlallcollection-length
+///
+/// # Safety
+///
+/// The node must be the live root of an HTMLAllCollection, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_all_collection_length(root: &NodeCell) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    all_collection::length(unsafe { node(root) })
+}
+
+/// What getting the "all"-indexed or named element(s) of an HTMLAllCollection finds.
+pub enum AllIndexedOrNamed<'a> {
+    /// Null.
+    None,
+    /// The element to return.
+    One(&'a NodeCell),
+    /// More than one element, whose HTMLCollection is to be returned.
+    Many,
+}
+
+/// The result of getting the "all"-indexed or named element(s) of the HTMLAllCollection rooted at `root` given
+/// `name_or_index` where `allow_index` is true, or of getting the "all"-named element(s) given it where it is false.
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#concept-get-all-indexed-or-named
+///
+/// # Safety
+///
+/// The node must be the live root of an HTMLAllCollection, and the call must be made on the main thread.
+pub unsafe fn html_all_collection_indexed_or_named<'a>(
+    root: &'a NodeCell,
+    name_or_index: &ak::Utf16String,
+    allow_index: bool,
+) -> AllIndexedOrNamed<'a> {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The root is live.
+    let root_ref = unsafe { NodeRef::from_cell(root, &main_thread) };
+    match all_collection::get_the_all_indexed_or_named_elements(
+        &main_thread,
+        root_ref,
+        name_or_index.as_units(),
+        allow_index,
+    ) {
+        AllNamedElements::None => AllIndexedOrNamed::None,
+        AllNamedElements::One(element) => AllIndexedOrNamed::One(cell_of(root, element)),
+        AllNamedElements::Many => AllIndexedOrNamed::Many,
+    }
+}
+
+/// The associated document of the DOMImplementation whose cell starts at `implementation`.
+/// https://dom.spec.whatwg.org/#interface-domimplementation
+///
+/// # Safety
+///
+/// `implementation` must be the start of the cell of a live DOMImplementation.
+#[inline(always)]
+pub unsafe fn dom_implementation_document<'a>(implementation: NonNull<c_void>) -> &'a NodeCell {
+    // SAFETY: A DOMImplementation holds a pointer to its associated document DOM_IMPLEMENTATION_DOCUMENT_OFFSET bytes
+    //         into its cell, which keeps the document alive, and the caller passes a live one.
+    unsafe {
+        &**implementation
+            .as_ptr()
+            .cast_const()
+            .byte_add(DOM_IMPLEMENTATION_DOCUMENT_OFFSET)
+            .cast::<*const NodeCell>()
+    }
+}
+
+/// https://dom.spec.whatwg.org/#valid-doctype-name
+fn is_valid_doctype_name(name: ak::Utf16StringUnits<'_>) -> bool {
+    // A string is a valid doctype name if it does not contain ASCII whitespace, U+0000 NULL, or U+003E (>).
+    let is_invalid = |unit: u16| matches!(unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20 | 0x00 | 0x3E);
+    match name {
+        ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => {
+            !units.iter().any(|&unit| is_invalid(u16::from(unit)))
+        }
+        ak::Utf16StringUnits::Utf16(units) => !units.iter().any(|&unit| is_invalid(unit)),
+    }
+}
+
+/// https://dom.spec.whatwg.org/#dom-domimplementation-createdocumenttype
+///
+/// `document` is the associated document of this. Answers none where it throws an "InvalidCharacterError" DOMException.
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn create_document_type<'a>(
+    document: &'a NodeCell,
+    name: &ak::Utf16String,
+    public_id: ak::Utf16String,
+    system_id: ak::Utf16String,
+) -> Option<&'a NodeCell> {
+    // 1. If name is not a valid doctype name, then throw an "InvalidCharacterError" DOMException.
+    if !is_valid_doctype_name(name.as_units()) {
+        return None;
+    }
+
+    // 2. Return the result of creating a doctype given the associated document of this, name, publicId, and systemId.
+    // NB: A doctype keeps its name as an interned string.
+    let name = fly_string_of(borrowed(name));
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let document_ref = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let doctype = node_objects_create_document_type(&mut main_thread, document_ref, name, public_id, system_id);
+    Some(cell_of(document, doctype))
+}
+
+/// The target element of the ElementInternals whose cell starts at `internals`.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#internals-target
+///
+/// # Safety
+///
+/// `internals` must be the start of the cell of a live ElementInternals.
+#[inline(always)]
+pub unsafe fn element_internals_target_element<'a>(internals: NonNull<c_void>) -> &'a NodeCell {
+    // SAFETY: An ElementInternals holds a pointer to its target element ELEMENT_INTERNALS_TARGET_ELEMENT_OFFSET bytes
+    //         into its cell, which keeps the element alive, and the caller passes a live one.
+    unsafe {
+        &**internals
+            .as_ptr()
+            .cast_const()
+            .byte_add(ELEMENT_INTERNALS_TARGET_ELEMENT_OFFSET)
+            .cast::<*const NodeCell>()
+    }
+}
+
+/// Whether the element is a form-associated custom element.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#form-associated-custom-element
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn is_form_associated_custom_element(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, element) = unsafe { constraint_validation_element(this) };
+    form_owner::is_form_associated_custom_element(element)
+}
+
+/// The validation message of the form-associated custom element.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#face-validation-message
+///
+/// # Safety
+///
+/// The node must be a live form-associated custom element, and the call must be made on the main thread.
+pub unsafe fn face_validation_message(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let (_, element) = unsafe { constraint_validation_element(this) };
+    constraint_validation::face_validation_message(element)
+}
+
+/// Steps 6 to 8 of the setValidity() method of ElementInternals, with the VALIDITY_* bits of
+/// html/constraint_validation.rs of the flags that are true.
+/// https://html.spec.whatwg.org/multipage/custom-elements.html#dom-elementinternals-setvalidity
+///
+/// # Safety
+///
+/// The node must be a live form-associated custom element, and the call must be made on the main thread.
+pub unsafe fn set_face_validity(this: &NodeCell, flags: u16, message: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { constraint_validation_element(this) };
+    constraint_validation::set_face_validity(&mut main_thread, element, flags, message);
+}
+
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-cva-setcustomvalidity
 ///
 /// # Safety
@@ -1007,6 +1399,86 @@ pub unsafe fn input_step_up_or_down(this: &NodeCell, is_down: bool, n: i32) -> R
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
     input::step_up_or_down(&mut main_thread, input, is_down, n, false).map(|_| ())
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_checked(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { constraint_validation_element(this) };
+    // The checked IDL attribute allows scripts to manipulate the checkedness of an input element. On getting, it must
+    // return the current checkedness of the element; and on setting, it must set the element's checkedness to the new
+    // value and set the element's dirty checkedness flag to true.
+    radio_button_group::is_checked(input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-checked
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_checked(this: &NodeCell, checked: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    radio_button_group::set_checkedness(&mut main_thread, input, checked);
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_indeterminate(this: &NodeCell) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let (_, input) = unsafe { constraint_validation_element(this) };
+    // The indeterminate getter steps are to return this's indeterminateness.
+    radio_button_group::is_indeterminate(input)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-indeterminate
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_indeterminate(this: &NodeCell, indeterminate: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    // The indeterminate setter steps are to set this's indeterminateness to the given value.
+    radio_button_group::set_indeterminateness(&mut main_thread, input, indeterminate);
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-type
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_type(this: &NodeCell, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    // The type IDL attribute must reflect the respective content attribute of the same name, limited to only known
+    // values.
+    let local_name = ak::Utf16FlyString::from_utf8("type");
+    set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-width
+/// https://html.spec.whatwg.org/multipage/input.html#dom-input-height
+///
+/// # Safety
+///
+/// The node must be a live input element, and the call must be made on the main thread.
+pub unsafe fn input_set_dimension(this: &NodeCell, is_height: bool, value: u32) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, input) = unsafe { constraint_validation_element(this) };
+    // On setting, they must act as if they reflected the respective content attributes of the same name.
+    // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+    let value = if value > 2147483647 { 0 } else { value };
+    let local_name = ak::Utf16FlyString::from_utf8(if is_height { "height" } else { "width" });
+    let value = ak::Utf16String::from_utf8(&value.to_string());
+    set_an_attribute_value(&mut main_thread, input, local_name.raw_identity(), value, 0, 0);
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-value
@@ -1316,6 +1788,34 @@ pub unsafe fn set_button_member(this: &NodeCell, member: ButtonMember, value: ak
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     button::set_member(&mut main_thread, element, member, value);
+}
+
+/// The closedBy IDL attribute of `this`, a dialog element.
+///
+/// # Safety
+///
+/// The node must be a live dialog element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn dialog_element_closed_by(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    dialog::closed_by(&main_thread, element)
+}
+
+/// Sets the closedBy IDL attribute of `this`, a dialog element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live dialog element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn set_dialog_element_closed_by(this: &NodeCell, value: ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    dialog::set_closed_by(&mut main_thread, element, value);
 }
 
 /// The returnValue IDL attribute of `this`, a dialog element.
@@ -1787,6 +2287,20 @@ pub unsafe fn option_form(this: &NodeCell) -> Option<&NodeCell> {
     Some(cell_of(this, form))
 }
 
+/// The legacy factory function's step that sets the selectedness of `this`, a new option element, to `selected`.
+/// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option
+///
+/// # Safety
+///
+/// The node must be a live option element, and the call must be made on the main thread.
+pub unsafe fn option_set_selectedness(this: &NodeCell, selected: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let option = unsafe { NodeRef::from_cell(this, &main_thread) };
+    option::set_selectedness(&mut main_thread, option, selected);
+}
+
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-selectedindex
 ///
 /// # Safety
@@ -1843,6 +2357,20 @@ pub unsafe fn set_select_value(this: &NodeCell, value: &ak::Utf16String) {
     select::set_value(&mut main_thread, select, value);
 }
 
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fe-autocomplete
+///
+/// # Safety
+///
+/// The node must be a live input, select or textarea element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn autocomplete(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    html_autocomplete::autocomplete(&main_thread, element)
+}
+
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-type
 ///
 /// # Safety
@@ -1883,6 +2411,117 @@ pub unsafe fn set_select_size(this: &NodeCell, size: u32) {
     // SAFETY: The node is live.
     let select = unsafe { NodeRef::from_cell(this, &main_thread) };
     select::set_size(&mut main_thread, select, size);
+}
+
+/// The HTMLCollection whose cell starts at `collection`, if C++ keeps no state of its own for it, which C++ otherwise
+/// needs to find the elements it represents.
+///
+/// # Safety
+///
+/// The collection must be a live HTMLCollection, which the caller holds for as long as it holds the reference, and the
+/// call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn html_collection_without_cpp_state<'a>(collection: NonNull<c_void>) -> Option<&'a CollectionCell> {
+    // SAFETY: Guaranteed by the caller.
+    let collection = unsafe { collection.cast::<CollectionCell>().as_ref() };
+    (!collection.has_cpp_state()).then_some(collection)
+}
+
+/// https://dom.spec.whatwg.org/#dom-htmlcollection-length
+///
+/// # Safety
+///
+/// The collection must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn collection_length(collection: &CollectionCell) -> u32 {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    collection::length(&mut main_thread, collection)
+}
+
+/// https://dom.spec.whatwg.org/#dom-htmlcollection-item
+///
+/// # Safety
+///
+/// The collection must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn collection_item(collection: &CollectionCell, index: u32) -> Option<&NodeCell> {
+    // NB: A collection never represents as many nodes as its length then tells it does not know.
+    if index == COLLECTION_LENGTH_UNKNOWN {
+        return None;
+    }
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    let node = collection::item(&mut main_thread, collection, index)?;
+    // SAFETY: The collection keeps the nodes it represents alive for as long as the caller holds the collection.
+    Some(unsafe { &*core::ptr::from_ref(node.cell()) })
+}
+
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
+///
+/// # Safety
+///
+/// The list must be a live RadioNodeList whose nodes C++ brought up to date, and the call must be made on the main
+/// thread.
+#[inline(always)]
+pub unsafe fn radio_node_list_value(list: NonNull<c_void>) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: A RadioNodeList is a collection, see DOM::LiveNodeList.
+    radio_node_list::value(&mut main_thread, unsafe { list.cast::<CollectionCell>().as_ref() })
+}
+
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#dom-radionodelist-value
+///
+/// # Safety
+///
+/// The list must be a live RadioNodeList whose nodes C++ brought up to date, and the call must be made on the main
+/// thread.
+#[inline(always)]
+pub unsafe fn set_radio_node_list_value(list: NonNull<c_void>, value: &ak::Utf16String) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: A RadioNodeList is a collection, see DOM::LiveNodeList.
+    radio_node_list::set_value(
+        &mut main_thread,
+        unsafe { list.cast::<CollectionCell>().as_ref() },
+        value.as_units(),
+    );
+}
+
+/// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+///
+/// # Safety
+///
+/// The node must be a live HTML script element.
+#[inline(always)]
+pub unsafe fn script_element_force_async(this: &NodeCell) -> bool {
+    script::force_async(this)
+}
+
+/// Sets the force async of the HTML script element.
+/// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+///
+/// # Safety
+///
+/// The node must be a live HTML script element.
+#[inline(always)]
+pub unsafe fn set_script_element_force_async(this: &NodeCell, value: bool) {
+    script::set_force_async(this, value);
+}
+
+/// https://dom.spec.whatwg.org/#concept-child-text-content
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn child_text_content(this: &NodeCell) -> ak::Utf16String {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let node = unsafe { NodeRef::from_cell(this, &main_thread) };
+    queries::child_text_content(&main_thread, node)
 }
 
 /// The select element on which the options collection whose cell starts at `collection` is rooted.
@@ -1926,6 +2565,20 @@ pub unsafe fn set_select_length(this: &NodeCell, value: u32) -> Result<(), Optio
     // SAFETY: The node is live.
     let select = unsafe { NodeRef::from_cell(this, &main_thread) };
     options_collection::set_length(&mut main_thread, select, value)
+}
+
+/// https://html.spec.whatwg.org/multipage/input.html#dom-select-showpicker
+///
+/// # Safety
+///
+/// The node must be a live select element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn select_show_picker(this: &NodeCell) -> Result<(), ShowPickerException> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let select = unsafe { NodeRef::from_cell(this, &main_thread) };
+    select_rendering::show_picker(&mut main_thread, select)
 }
 
 /// https://html.spec.whatwg.org/multipage/form-elements.html#dom-select-item
@@ -2520,6 +3173,50 @@ pub unsafe fn set_progress_member(
     gauges::set_progress_member(&mut main_thread, progress, member, value, serialize);
 }
 
+/// The loop IDL attribute of `this`, a marquee element.
+/// https://html.spec.whatwg.org/multipage/obsolete.html#dom-marquee-loop
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn marquee_loop(this: &NodeCell) -> i32 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    marquee::loop_count(&main_thread, marquee)
+}
+
+/// Sets the loop IDL attribute of `this`, a marquee element, to `value`.
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn set_marquee_loop(this: &NodeCell, value: i32) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    marquee::set_loop(&mut main_thread, marquee, value);
+}
+
+/// Turns `this`, a marquee element, on, where `start` is true, or off.
+///
+/// # Safety
+///
+/// The node must be a live marquee element, and the call must be made on the main thread.
+pub unsafe fn turn_marquee_on_or_off(this: &NodeCell, start: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let marquee = unsafe { NodeRef::from_cell(this, &main_thread) };
+    if start {
+        marquee::start(&mut main_thread, marquee);
+    } else {
+        marquee::stop(&mut main_thread, marquee);
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/links.html#api-for-a-and-area-elements
 #[derive(Clone, Copy)]
 pub enum HyperlinkMember {
@@ -2602,6 +3299,45 @@ pub unsafe fn hyperlink_element_rel_list(this: &NodeCell) -> NonNull<c_void> {
     // SAFETY: The node is live.
     let element = unsafe { NodeRef::from_cell(this, &main_thread) };
     hyperlink::rel_list(&mut main_thread, element)
+}
+
+/// The DOMTokenList of the reflected IDL attribute of `this` that reflects `attribute`, as the start of its cell.
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes
+///
+/// # Safety
+///
+/// The node must be a live element of a class whose payload Rust does not define, and the call must be made on the main
+/// thread.
+#[inline(always)]
+pub unsafe fn reflected_token_list(this: &NodeCell, attribute: TokenListAttribute) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    reflected_token_lists::reflected_token_list(&mut main_thread, element, attribute)
+}
+
+/// The object that the reflecting IDL attribute of `this` returns that reflects `attribute`, the one that `slot`
+/// numbers among those of the attribute, which `create` makes the first time it is asked for, as the start of its
+/// cell. `synchronize` runs on the object after each change to the attribute.
+/// https://svgwg.org/svg2-draft/types.html#TermReflect
+///
+/// # Safety
+///
+/// The node must be a live SVG element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn svg_reflected_object(
+    this: &NodeCell,
+    attribute: &'static str,
+    slot: u8,
+    synchronize: Option<SvgSynchronizeSteps>,
+    create: impl FnOnce() -> NonNull<c_void>,
+) -> NonNull<c_void> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(this, &main_thread) };
+    reflected_objects::reflected_object(&mut main_thread, element, attribute, slot, synchronize, create)
 }
 
 /// https://html.spec.whatwg.org/multipage/text-level-semantics.html#dom-a-text
@@ -3933,6 +4669,105 @@ pub unsafe fn set_attribute_node<'a>(
     Ok(old_attr.map(|old_attr| cell_of(this, old_attr)))
 }
 
+/// The element whose attribute list the NamedNodeMap whose cell starts at `map` is.
+///
+/// # Safety
+///
+/// `map` must be the start of the cell of a live NamedNodeMap, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn named_node_map_element<'a>(map: NonNull<c_void>) -> &'a NodeCell {
+    // SAFETY: A NamedNodeMap embeds its core NAMED_NODE_MAP_CORE_OFFSET bytes into its cell, which NamedNodeMap.cpp
+    //         asserts, and the caller passes a live one.
+    let core = unsafe {
+        &*map
+            .as_ptr()
+            .cast_const()
+            .byte_add(NAMED_NODE_MAP_CORE_OFFSET)
+            .cast::<NamedNodeMapCore>()
+    };
+    // SAFETY: The map keeps its element alive.
+    unsafe { decompress(core.element()).as_ref() }
+}
+
+/// The size of the attribute list of the element whose NamedNodeMap the bindings run on.
+/// https://dom.spec.whatwg.org/#dom-namednodemap-length
+///
+/// # Safety
+///
+/// The node must be a live element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn attribute_list_size(element: &NodeCell) -> usize {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    // NB: Script may have changed the declarations of the element's inline style since they were last written to its
+    //     style attribute, which may then have to be appended first.
+    synchronize_attribute(&mut main_thread, element, || true);
+    element
+        .element_core()
+        .expect("only an element has attributes")
+        .attributes()
+        .len()
+}
+
+/// https://dom.spec.whatwg.org/#dom-namednodemap-item
+///
+/// # Safety
+///
+/// The node must be a live element that has a NamedNodeMap, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn named_node_map_item(element: &NodeCell, index: u32) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element_ref = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let attr = attr_named_node_map_item(&mut main_thread, element_ref, index as usize)?;
+    Some(cell_of(element, attr))
+}
+
+/// The Attr node of the attribute that removing an attribute given `qualified_name` and the element removes, if any.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-name
+///
+/// # Safety
+///
+/// The node must be a live element that has a NamedNodeMap, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn remove_attribute_node_by_name<'a>(
+    element: &'a NodeCell,
+    qualified_name: &ak::Utf16String,
+) -> Option<&'a NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element_ref = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let index = get_an_attribute_by_name(&mut main_thread, element_ref, borrowed(qualified_name));
+    let attr = get_or_remove_attribute_node(&mut main_thread, element_ref, index, GetOrRemove::Remove)?;
+    Some(cell_of(element, attr))
+}
+
+/// The Attr node of the attribute that removing an attribute given `namespace`, `local_name` and the element removes,
+/// if any.
+/// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-namespace
+///
+/// # Safety
+///
+/// The node must be a live element that has a NamedNodeMap, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn remove_attribute_node_by_namespace_and_local_name<'a>(
+    element: &'a NodeCell,
+    namespace: Option<&ak::Utf16String>,
+    local_name: &ak::Utf16String,
+) -> Option<&'a NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The node is live.
+    let element_ref = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let index = find_attribute_by_namespace_and_local_name(&mut main_thread, element_ref, namespace, local_name);
+    let attr = get_or_remove_attribute_node(&mut main_thread, element_ref, index, GetOrRemove::Remove)?;
+    Some(cell_of(element, attr))
+}
+
 /// https://dom.spec.whatwg.org/#dom-element-removeattributenode
 ///
 /// Answers false where it throws a "NotFoundError" DOMException.
@@ -4019,6 +4854,28 @@ pub unsafe fn document_element(this: &NodeCell) -> Option<&NodeCell> {
     core::iter::successors(node.first_child(), |child| child.next_sibling())
         .find(|child| child.is_element())
         .map(|child| cell_of(this, child))
+}
+
+/// The script element that the document's currentScript returns, and whether it is an HTML script element rather
+/// than an SVG one.
+/// https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
+///
+/// # Safety
+///
+/// The node must be a live document, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn document_current_script(this: &NodeCell) -> Option<(&NodeCell, bool)> {
+    // SAFETY: Guaranteed by the caller.
+    let node = unsafe { node(this) };
+    let script = node.document_core().current_script()?;
+    let is_html_script = script
+        .element_core()
+        .expect("a script is an element")
+        .qualified_name()
+        .parts()
+        .namespace()
+        .is_some_and(|namespace| units_equal_ascii(namespace.units(), HTML_NAMESPACE));
+    Some((cell_of(this, script), is_html_script))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-createdocumentfragment
@@ -4288,6 +5145,19 @@ pub unsafe fn open_shadow_root(this: &NodeCell) -> Option<&NodeCell> {
     Some(cell_of(this, shadow))
 }
 
+/// The shadow root of the element, which is null if the element is no shadow host.
+/// https://dom.spec.whatwg.org/#concept-element-shadow-root
+///
+/// # Safety
+///
+/// The node must be a live element, and the call must be made on the main thread.
+#[inline(always)]
+pub unsafe fn shadow_root(this: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { node(this) };
+    Some(cell_of(this, element.shadow_root()?))
+}
+
 /// https://dom.spec.whatwg.org/#dom-shadowroot-mode
 ///
 /// Answers whether the mode is "closed", rather than "open".
@@ -4312,6 +5182,8 @@ pub enum ShadowRootFlag {
     Serializable,
     /// https://dom.spec.whatwg.org/#shadowroot-clonable
     Clonable,
+    /// https://dom.spec.whatwg.org/#shadowroot-available-to-element-internals
+    AvailableToElementInternals,
 }
 
 /// https://dom.spec.whatwg.org/#dom-shadowroot-delegatesfocus
@@ -4328,6 +5200,7 @@ pub unsafe fn shadow_root_flag(this: &NodeCell, flag: ShadowRootFlag) -> bool {
         ShadowRootFlag::DelegatesFocus => SHADOW_ROOT_DELEGATES_FOCUS,
         ShadowRootFlag::Serializable => SHADOW_ROOT_SERIALIZABLE,
         ShadowRootFlag::Clonable => SHADOW_ROOT_CLONABLE,
+        ShadowRootFlag::AvailableToElementInternals => SHADOW_ROOT_AVAILABLE_TO_ELEMENT_INTERNALS,
     };
     // SAFETY: Guaranteed by the caller.
     unsafe { shadow_root_core_of(this) }.flags() & bit != 0

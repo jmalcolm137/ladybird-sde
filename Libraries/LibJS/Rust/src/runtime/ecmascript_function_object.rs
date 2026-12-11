@@ -52,7 +52,6 @@ use crate::runtime::shape::Shape;
 use crate::runtime::shared_function_instance_data::{
     ClassFieldInitializerName, ClosureCount, ConstructorKind, FunctionKind, SharedFunctionInstanceData, ThisMode,
 };
-use crate::source_code::SourceCode;
 use crate::utf16::to_utf16_fly_string;
 
 #[derive(Default, Trace)]
@@ -635,6 +634,8 @@ impl EcmascriptFunctionObject {
             return Ok(executable);
         }
         let rust_executable = SharedFunctionInstanceData::compile_function(vm, shared_data, false)?;
+        #[cfg(feature = "jit")]
+        crate::jit::hints::attach(vm, &rust_executable, &shared_data);
         shared_data.set_executable(Some(rust_executable));
         rust_executable.set_name(self.name());
         if should_dump_bytecode() {
@@ -1172,6 +1173,7 @@ impl EcmascriptFunctionObject {
         self.class_data_to_add_to().borrow_mut(vm).private_methods.push(method);
     }
 
+    #[inline]
     pub fn shared_data(&self) -> Gc<SharedFunctionInstanceData> {
         // SAFETY: An ECMAScript function object gets its shared data when it is created, and keeps it.
         unsafe { self.fields().shared_data.get_unchecked() }
@@ -1216,16 +1218,13 @@ impl EcmascriptFunctionObject {
         self.with_rare_data()?.private_environment.get()
     }
 
+    #[inline]
     pub fn script_or_module(&self) -> ScriptOrModule {
         self.shared_data().script_or_module.get()
     }
 
     pub fn constructor_kind(&self) -> ConstructorKind {
         self.shared_data().constructor_kind()
-    }
-
-    pub fn set_constructor_kind(&self, constructor_kind: ConstructorKind) {
-        self.shared_data().set_constructor_kind(constructor_kind);
     }
 
     pub fn this_mode(&self) -> ThisMode {
@@ -1270,16 +1269,6 @@ impl EcmascriptFunctionObject {
 
     pub fn set_source_text(&self, source_text: Utf16String) {
         self.shared_data().set_source_text(source_text);
-    }
-
-    pub fn set_source_text_range(
-        &self,
-        source_code: &Rc<SourceCode>,
-        source_text_offset: usize,
-        source_text_length: usize,
-    ) {
-        self.shared_data()
-            .set_source_text_range(source_code, source_text_offset, source_text_length);
     }
 
     // This is for IsSimpleParameterList (static semantics)
@@ -1364,7 +1353,10 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             }
 
-            caller = as_ecmascript_function_object(function);
+            // NB: Script never sees a caller of a realm whose frames it may not see.
+            if vm.realm_may_see_frame(vm.current_realm(), &frame) {
+                caller = as_ecmascript_function_object(function);
+            }
             ControlFlow::Break(())
         });
 

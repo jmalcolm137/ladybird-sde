@@ -19,7 +19,7 @@ namespace Web::Fetch {
 
 // https://fetch.spec.whatwg.org/#response-class
 // Response is implemented in Bindings/Rust/src/fetch/response.rs.
-class Response final : public Bindings::RustInterfaceCell {
+class WEB_API Response final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(Response, response)
 
 public:
@@ -28,12 +28,6 @@ public:
 
     // https://fetch.spec.whatwg.org/#concept-response-response
     [[nodiscard]] GC::Ref<Infrastructure::ResponseView> response() const;
-
-    // https://fetch.spec.whatwg.org/#dom-response-ok
-    [[nodiscard]] bool ok() const;
-
-    // https://fetch.spec.whatwg.org/#dom-body-arraybuffer
-    void array_buffer(GC::Ref<WebIDL::Promise>) const;
 };
 
 }

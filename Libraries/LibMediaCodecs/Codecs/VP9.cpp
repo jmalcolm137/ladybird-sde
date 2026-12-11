@@ -68,6 +68,24 @@ static Optional<Subsampling> subsampling_from_encoded_value(u8 value)
 }
 
 // https://www.webmproject.org/vp9/mp4/
+Array<u8, 8> VP9::configuration_record(Parameters const& parameters)
+{
+    auto const& cicp = parameters.color_parameters.cicp;
+    auto chroma_subsampling = chroma_subsampling_of(parameters.color_parameters.subsampling).value_or(ChromaSubsampling::Colocated420);
+    u8 full_range = cicp.video_full_range_flag() == VideoFullRangeFlag::Full ? 1 : 0;
+    return Array<u8, 8> {
+        parameters.profile,
+        parameters.level.value_or(0),
+        static_cast<u8>((parameters.bit_depth << 4) | (to_underlying(chroma_subsampling) << 1) | full_range),
+        static_cast<u8>(to_underlying(cicp.color_primaries())),
+        static_cast<u8>(to_underlying(cicp.transfer_characteristics())),
+        static_cast<u8>(to_underlying(cicp.matrix_coefficients())),
+        0,
+        0, // codecInitializationDataSize
+    };
+}
+
+// https://www.webmproject.org/vp9/mp4/
 Optional<VP9::Parameters> VP9::parse_codec_parameters(GenericLexer& lexer)
 {
     if (!lexer.consume_specific('.'))
@@ -293,7 +311,12 @@ Optional<VP9::ColorParameters> parse_color_config(BitReader& reader, u8 profile,
     return color_parameters;
 }
 
-Optional<VP9::FrameHeader> parse_single_frame_header(ReadonlyBytes frame)
+struct SingleFrameHeader {
+    VP9::FrameHeader header;
+    bool is_keyframe { false };
+};
+
+Optional<SingleFrameHeader> parse_single_frame_header(ReadonlyBytes frame)
 {
     static constexpr u8 FRAME_MARKER = 2;
     static constexpr Array<u8, 3> FRAME_SYNC_CODE { 0x49, 0x83, 0x42 };
@@ -364,7 +387,7 @@ Optional<VP9::FrameHeader> parse_single_frame_header(ReadonlyBytes frame)
     header.size = { static_cast<int>(reader.read_bits<u32>(16)) + 1, static_cast<int>(reader.read_bits<u32>(16)) + 1 };
     if (reader.has_overrun())
         return {};
-    return header;
+    return SingleFrameHeader { header, is_keyframe };
 }
 
 }
@@ -374,9 +397,18 @@ Optional<VP9::FrameHeader> VP9::parse_frame_header(ReadonlyBytes coded_frame)
     Optional<FrameHeader> header;
     for (auto frame : split_superframe(coded_frame)) {
         if (auto frame_header = parse_single_frame_header(frame); frame_header.has_value())
-            header = frame_header;
+            header = frame_header.value().header;
     }
     return header;
+}
+
+bool VP9::starts_with_keyframe(ReadonlyBytes coded_frame)
+{
+    auto frames = split_superframe(coded_frame);
+    if (frames.is_empty())
+        return false;
+    auto frame_header = parse_single_frame_header(frames.first());
+    return frame_header.has_value() && frame_header.value().is_keyframe;
 }
 
 }

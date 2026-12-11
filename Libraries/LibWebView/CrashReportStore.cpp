@@ -33,7 +33,6 @@
 #else
 #    include <fcntl.h>
 #    include <stdlib.h>
-#    include <sys/file.h>
 #    include <time.h>
 #    include <unistd.h>
 #endif
@@ -185,8 +184,8 @@ static ErrorOr<Core::Directory> open_report_directory(ByteString const& path,
     auto status = TRY(file->stat());
     if (!(status.st_mode & S_IFDIR))
         return Error::from_errno(ENOTDIR);
-    TRY(ensure_owned_by_current_user(to_handle(file->fd())));
-    return Core::Directory::adopt_fd(file->leak_fd(), LexicalPath { path });
+    TRY(ensure_owned_by_current_user(file->handle().native()));
+    return Core::Directory::adopt_handle(file->leak_handle(), LexicalPath { path });
 }
 
 static Optional<ReportFileStatus> regular_file_status(DWORD attributes, FILETIME modified, DWORD size_high, DWORD size_low)
@@ -211,7 +210,7 @@ static Optional<ReportFileStatus> owned_regular_file_at(Core::Directory const& d
 static Optional<ReportFileStatus> owned_regular_file(Core::File const& file)
 {
     BY_HANDLE_FILE_INFORMATION information {};
-    if (!GetFileInformationByHandle(to_handle(file.fd()), &information))
+    if (!GetFileInformationByHandle(file.handle().native(), &information))
         return {};
     return regular_file_status(information.dwFileAttributes, information.ftLastWriteTime, information.nFileSizeHigh, information.nFileSizeLow);
 }
@@ -253,22 +252,11 @@ static ErrorOr<void> finish_report_file(Core::File& file, UnixDateTime crashed_a
     FILE_BASIC_INFO information {};
     information.LastWriteTime.QuadPart = crashed_at.nanoseconds_since_epoch() / 100 + windows_epoch_offset_in_100_nanoseconds;
     information.FileAttributes = FILE_ATTRIBUTE_READONLY;
-    if (!SetFileInformationByHandle(to_handle(file.fd()), FileBasicInfo, &information, sizeof(information)))
+    if (!SetFileInformationByHandle(file.handle().native(), FileBasicInfo, &information, sizeof(information)))
         return Error::from_windows_error();
-    if (!FlushFileBuffers(to_handle(file.fd())))
+    if (!FlushFileBuffers(file.handle().native()))
         return Error::from_windows_error();
     return {};
-}
-
-static ErrorOr<bool> try_lock_for_lifetime(Core::File& file)
-{
-    OVERLAPPED overlapped {};
-    overlapped.OffsetHigh = 0x80000000;
-    if (LockFileEx(to_handle(file.fd()), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped))
-        return true;
-    if (GetLastError() == ERROR_LOCK_VIOLATION)
-        return false;
-    return Error::from_windows_error();
 }
 
 static void remove_path(ByteString const& path)
@@ -367,15 +355,6 @@ static ErrorOr<void> finish_report_file(Core::File& file, UnixDateTime crashed_a
     if (fsync(file.fd()) < 0)
         return Error::from_errno(errno);
     return {};
-}
-
-static ErrorOr<bool> try_lock_for_lifetime(Core::File& file)
-{
-    if (flock(file.fd(), LOCK_EX | LOCK_NB) == 0)
-        return true;
-    if (errno == EWOULDBLOCK)
-        return false;
-    return Error::from_errno(errno);
 }
 
 static void remove_path(ByteString const& path)
@@ -723,7 +702,7 @@ ErrorOr<size_t> CrashReportStore::recover_pending_reports() const
 
         // A running browser holds this lock for its lifetime, so taking it means the owner is gone.
         // Process IDs are recycled, which makes them an unreliable way to tell.
-        if (auto locked = try_lock_for_lifetime(*file.value()); locked.is_error() || !locked.value())
+        if (auto locked = file.value()->try_lock_until_closed(); locked.is_error() || !locked.value())
             continue;
 
         auto status = owned_regular_file(*file.value());
@@ -772,14 +751,13 @@ ErrorOr<void> CrashReportStore::initialize_browser_crash_handler()
     *s_browser_pending_path = directory.path().append(pending_name).string();
 
     // Held until this process exits. Recovery takes it to tell a crashed browser from a live one.
-    if (!TRY(try_lock_for_lifetime(*file)))
+    if (!TRY(file->try_lock_until_closed()))
         return Error::from_string_literal("Could not lock the browser crash record");
 
-    auto fd = file->fd();
     *s_browser_crash_report = make<CrashReport>(move(file), ProcessType::Browser);
     if (auto result = (*s_browser_crash_report)->record_build_description(CrashReport::describe_current_build(ProcessType::Browser)); result.is_error())
         warnln("Could not record the build for Browser crash reports: {}", result.error());
-    TRY(Core::CrashHandler::initialize(fd));
+    TRY(Core::CrashHandler::initialize((*s_browser_crash_report)->handle()));
     if (atexit(remove_clean_browser_report) != 0)
         return Error::from_string_literal("Could not register browser crash report cleanup");
     return {};

@@ -116,10 +116,6 @@
     "openssl",
     "pdfjs",
     {
-      "name": "pthread",
-      "platform": "windows"
-    },
-    {
       "name": "qtbase",
       "platform": "freebsd",
       "default-features": false,
@@ -350,11 +346,11 @@
     },
     {
       "name": "ffmpeg",
-      "version": "9.0.2#1"
+      "version": "9.1#0"
     },
     {
       "name": "ffmpeg-bin2c",
-      "version": "9.0.2#0",
+      "version": "9.1#0",
       "$comment": "ffmpeg-bin2c is a host tool built from the FFmpeg sources, so keep it on the same version as ffmpeg."
     },
     {
@@ -423,7 +419,7 @@
     },
     {
       "name": "mimalloc",
-      "version": "2.2.7#1"
+      "version": "2.2.7#2"
     },
     {
       "name": "nghttp2",
@@ -436,10 +432,6 @@
     {
       "name": "pdfjs",
       "version": "6.5.438#0"
-    },
-    {
-      "name": "pthread",
-      "version": "3.0.0#2"
     },
     {
       "name": "qtbase",
@@ -471,7 +463,7 @@
     },
     {
       "name": "skia",
-      "version": "148#2"
+      "version": "148#3"
     },
     {
       "name": "sparkle",

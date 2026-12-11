@@ -47,6 +47,7 @@ use crate::dom::event::EventRef;
 use crate::dom::hooks;
 use crate::dom::hooks::FormStep;
 use crate::dom::hooks::FormString;
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::TokenListAttribute;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -71,6 +72,7 @@ use crate::html::form_owner::default_button;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
 use crate::html::form_owner::is_listed;
+use crate::html::form_owner::reset_form_owner;
 use crate::html::form_submission;
 use crate::html::html_element;
 use crate::html::input_state;
@@ -78,6 +80,7 @@ use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::select;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -298,6 +301,33 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, form: NodeRef) {
     core.default_button_for_style_initialized.set(true);
 }
 
+/// https://html.spec.whatwg.org/multipage/forms.html#the-form-element:html-element-removing-steps
+pub(crate) fn removing_steps(
+    main_thread: &mut MainThread<'_>,
+    removed_node: NodeRef,
+    _: IsSubtreeRoot,
+    _: NodeRef,
+    old_root: NodeRef,
+) {
+    // The form HTML element removing steps, given removedNode, isSubtreeRoot, and oldAncestor, are:
+
+    // 1. For each form-associated element element that is an inclusive descendant of oldAncestor's root and whose form
+    //    owner is removedNode, in tree order:
+    let mut index = 0;
+    while let Some(elements) = associated_elements(removed_node)
+        && index < elements.len()
+    {
+        let element = elements.get(index);
+        if element.root() != old_root {
+            index += 1;
+            continue;
+        }
+
+        // 1. Reset the form owner of element.
+        reset_form_owner(main_thread, element);
+    }
+}
+
 /// The attribute change steps of form elements.
 pub(crate) fn attribute_change_steps(
     main_thread: &mut MainThread<'_>,
@@ -310,8 +340,7 @@ pub(crate) fn attribute_change_steps(
         && units_equal_ascii(name.local_name().units(), "rel")
         && let Some(list) = form_core(form).rel_list.get()
     {
-        let value = attribute_in_no_namespace(as_element(main_thread, form), "rel").map(StringField::to_utf16_string);
-        hooks::dom_token_list_attribute_changed(main_thread, list, value.as_ref());
+        hooks::dom_token_list_attribute_changed(main_thread, list);
     }
 }
 
@@ -359,25 +388,32 @@ fn number_of_fields_blocking_implicit_submission(form: NodeRef) -> usize {
         .map(|index| elements.get(index))
         .filter(|element| {
             element.class_id() == NodeClassId::HTMLInputElement
-                && element.element_core().is_some_and(|core| {
-                    matches!(
-                        core.class_state(),
-                        INPUT_TYPE_STATE_TEXT
-                            | INPUT_TYPE_STATE_SEARCH
-                            | INPUT_TYPE_STATE_TELEPHONE
-                            | INPUT_TYPE_STATE_URL
-                            | INPUT_TYPE_STATE_EMAIL
-                            | INPUT_TYPE_STATE_PASSWORD
-                            | INPUT_TYPE_STATE_DATE
-                            | INPUT_TYPE_STATE_MONTH
-                            | INPUT_TYPE_STATE_WEEK
-                            | INPUT_TYPE_STATE_TIME
-                            | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME
-                            | INPUT_TYPE_STATE_NUMBER
-                    )
-                })
+                && element
+                    .element_core()
+                    .is_some_and(|core| blocks_implicit_submission(core.class_state()))
         })
         .count()
+}
+
+/// Whether an input element whose type attribute is in the state `type_state` is a field that blocks implicit
+/// submission of its form owner.
+/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#field-that-blocks-implicit-submission
+pub(crate) fn blocks_implicit_submission(type_state: u8) -> bool {
+    matches!(
+        type_state,
+        INPUT_TYPE_STATE_TEXT
+            | INPUT_TYPE_STATE_SEARCH
+            | INPUT_TYPE_STATE_TELEPHONE
+            | INPUT_TYPE_STATE_URL
+            | INPUT_TYPE_STATE_EMAIL
+            | INPUT_TYPE_STATE_PASSWORD
+            | INPUT_TYPE_STATE_DATE
+            | INPUT_TYPE_STATE_MONTH
+            | INPUT_TYPE_STATE_WEEK
+            | INPUT_TYPE_STATE_TIME
+            | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME
+            | INPUT_TYPE_STATE_NUMBER
+    )
 }
 
 /// The user navigation involvement of `event`, as HTML::UserNavigationInvolvement numbers it.
@@ -547,7 +583,12 @@ pub(crate) fn submit_form(
             with_rooted_node_list(|fields| {
                 collect_submittable_elements(form, fields);
                 for index in 0..fields.len() {
-                    hooks::form_step(main_thread, fields.get(index), FormStep::SetUserValidity, None, true);
+                    let field = fields.get(index);
+                    if field.class_id() == NodeClassId::HTMLSelectElement {
+                        select::set_user_validity(main_thread, field, true);
+                    } else {
+                        hooks::form_step(main_thread, field, FormStep::SetUserValidity, None, true);
+                    }
                 }
             });
         }
@@ -620,7 +661,7 @@ pub(crate) fn submit_form(
         //    2. Set result to the concatenation of x, ",", and y.
         // 5. Otherwise, if submitter is a submit button, then set result to submitter's optional value.
         let result = if is_image_button(submitter) {
-            hooks::form_string(main_thread, submitter, FormString::SelectedCoordinate)
+            Some(crate::html::input_extras::selected_coordinate_string(submitter))
         } else if is_submit_button(main_thread, submitter) {
             optional_value(main_thread, submitter)
         } else {
@@ -1259,54 +1300,6 @@ unsafe fn form_ref(form: &NodeCell, main_thread: &MainThread<'_>) -> NodeRef {
     let form = unsafe { NodeRef::from_cell(form, main_thread) };
     assert!(form.class_id() == NodeClassId::HTMLFormElement);
     form
-}
-
-/// Submits `form` from `submitter`, with userInvolvement set to `user_involvement`, as HTML::UserNavigationInvolvement
-/// numbers it, for C++.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-submit
-///
-/// # Safety
-///
-/// The form and the submitter must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_submit_form(form: &NodeCell, submitter: &NodeCell, user_involvement: u8) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    // SAFETY: The submitter is live.
-    let submitter = unsafe { NodeRef::from_cell(submitter, &main_thread) };
-    submit_form(&mut main_thread, form, submitter, false, user_involvement);
-}
-
-/// Submits `form` implicitly, for C++.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#implicit-submission
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_implicitly_submit_form(form: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    implicitly_submit_form(&mut main_thread, form);
-}
-
-/// Resets `form`, for C++.
-/// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_reset_form(form: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    reset_form(&mut main_thread, form);
 }
 
 /// Restyles the old and the new default button of `form` and `element`, an input element whose :default state was

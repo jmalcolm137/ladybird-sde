@@ -6,19 +6,15 @@
 
 //! SVGStringList, https://svgwg.org/svg2-draft/types.html#InterfaceSVGStringList
 
-use core::ffi::c_void;
-
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{Trace, Vm};
 
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16String;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::dom::element::CppElement;
 use crate::svg::svg_list::{SVGList, SVGListInterface, svg_list_members};
 
 /// How the reflected attribute separates its strings.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub(crate) enum Separator {
     Comma,
     Whitespace,
@@ -115,8 +111,23 @@ impl SVGListInterface for SVGStringList {
 impl SVGStringList {
     svg_list_members!(Utf16String);
 
+    /// A new SVGStringList that reflects the attribute of the element, whose strings are separated as `separator` says.
+    pub(crate) fn create(
+        vm: &Vm,
+        element: CppElement,
+        reflected_attribute: Utf16FlyString,
+        separator: Separator,
+    ) -> Ref<Self> {
+        let list: Ref<SVGStringList> = allocate(vm, |_| SVGStringList {
+            list: SVGList::new(element, reflected_attribute, false),
+            separator,
+        });
+        list.synchronize(vm);
+        list
+    }
+
     // https://svgwg.org/svg2-draft/types.html#TermSynchronizeList
-    fn synchronize(&self, vm: &Vm) {
+    pub(crate) fn synchronize(&self, vm: &Vm) {
         // NB: The list does not need to be synchronized with a value that it has just reserialized itself.
         if self.list.is_reserializing() {
             return;
@@ -131,53 +142,5 @@ impl SVGStringList {
         //    1. Replace the list with a new list consisting of the values in value.
         let items = value.map_or_else(Vec::new, |value| parse(&value, self.separator));
         self.list.replace_items(vm, items);
-    }
-}
-
-/// A new SVGStringList that reflects the attribute of the element with the name, a raw AK::Utf16String that C++ hands
-/// over, whose strings are separated as `separator` says.
-///
-/// # Safety
-///
-/// `element` must be a live SVGElement.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_svg_string_list_create(
-    vm: &Vm,
-    element: *mut c_void,
-    reflected_attribute: Utf16String,
-    separator: Separator,
-) -> *mut c_void {
-    // SAFETY: The caller passes a live element.
-    let element = unsafe { CppElement::from_raw(element) };
-    let list: Ref<SVGStringList> = allocate(vm, |_| SVGStringList {
-        list: SVGList::new(element, Utf16FlyString::from_utf16_string(&reflected_attribute), false),
-        separator,
-    });
-    list.synchronize(vm);
-    cell_into_abi(list)
-}
-
-/// https://svgwg.org/svg2-draft/types.html#SynchronizingReflectedValues
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_svg_string_list_synchronize(vm: &Vm, list: &InterfaceCell) {
-    list.implementation::<SVGStringList>().synchronize(vm);
-}
-
-/// Calls `callback` with each string of the value, an attribute value whose strings are separated as `separator` says,
-/// as a raw AK::Utf16String that the callback adopts.
-///
-/// # Safety
-///
-/// `context` must be valid for `callback`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_svg_string_list_parse(
-    value: LentUtf16String<'_>,
-    separator: Separator,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, usize),
-) {
-    for string in parse(&value.to_utf16_string(), separator) {
-        // SAFETY: The caller passes a context that is valid for the callback.
-        unsafe { callback(context, string.into_raw()) };
     }
 }

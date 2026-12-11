@@ -14,14 +14,15 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Trace, Vm};
+use libjs_rust::api::Trace;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 // https://w3c.github.io/uievents/#textevent
 #[derive(Trace)]
@@ -39,14 +40,14 @@ impl Wrappable for TextEvent {
 
 impl TextEvent {
     // https://w3c.github.io/uievents/#dom-textevent-data
-    pub(crate) fn data(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn data(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.data.borrow().clone())
     }
 
     // https://w3c.github.io/uievents/#dom-textevent-inittextevent
     pub(crate) fn init_text_event(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         r#type: Utf16String,
         bubbles: bool,
         cancelable: bool,
@@ -75,10 +76,10 @@ impl TextEvent {
 /// Makes the RustUIEvent a TextEvent with the data.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn web_ui_events_initialize_text_event(
-    vm: &Vm,
     event: &LentCppCell<cpp_class::Event>,
     data: LentUtf16String<'_>,
 ) {
+    let vm = event.vm();
     let object = allocate(vm, |_| TextEvent {
         event: CppEvent::from_lent(event),
         data: RefCell::new(data.to_utf16_string()),

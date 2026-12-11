@@ -28,6 +28,9 @@ pub const EVENT_CORE_OFFSET: usize = 32;
 /// Where DOM::Event keeps the GC::Member that names its target, in bytes from the start of the event's cell.
 pub const EVENT_TARGET_MEMBER_OFFSET: usize = EVENT_CORE_OFFSET + offset_of!(EventCore, target);
 
+/// Where UIEvents::UIEvent keeps its detail, in bytes from the start of the event's cell, which UIEvent.cpp asserts.
+pub const UI_EVENT_DETAIL_OFFSET: usize = 128;
+
 /// The values of the eventPhase attribute, which C++ names DOM::Event::Phase.
 /// https://dom.spec.whatwg.org/#dom-event-eventphase
 pub const EVENT_PHASE_NONE: u8 = 0;
@@ -333,6 +336,9 @@ pub struct EventCore {
     dispatch: Cell<bool>,
     /// https://dom.spec.whatwg.org/#dom-event-istrusted
     is_trusted: Cell<bool>,
+    /// Whether the event is dispatched only to the listeners of one wrapper world, which the object of the interface
+    /// that owns the event knows. C++ reads and sets it.
+    is_for_one_world: Cell<bool>,
     /// https://dom.spec.whatwg.org/#event-path
     path: EventPath,
 }
@@ -423,6 +429,26 @@ impl EventCore {
     #[inline(always)]
     pub(super) fn is_trusted(&self) -> bool {
         self.is_trusted.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn is_for_one_world(&self) -> bool {
+        self.is_for_one_world.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn set_is_trusted(&self, is_trusted: bool) {
+        self.is_trusted.set(is_trusted);
+    }
+
+    #[inline(always)]
+    pub(super) fn initialized(&self) -> bool {
+        self.initialized.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn dispatch(&self) -> bool {
+        self.dispatch.get()
     }
 
     #[inline(always)]
@@ -522,6 +548,7 @@ impl EventCore {
             initialized: Cell::new(true),
             dispatch: Cell::new(false),
             is_trusted: Cell::new(false),
+            is_for_one_world: Cell::new(false),
             path: EventPath {
                 items: Cell::new(core::ptr::null_mut()),
                 size: Cell::new(0),
@@ -562,4 +589,5 @@ const _: () = assert!(offset_of!(EventCore, composed) == 19);
 const _: () = assert!(offset_of!(EventCore, initialized) == 20);
 const _: () = assert!(offset_of!(EventCore, dispatch) == 21);
 const _: () = assert!(offset_of!(EventCore, is_trusted) == 22);
+const _: () = assert!(offset_of!(EventCore, is_for_one_world) == 23);
 const _: () = assert!(offset_of!(EventCore, path) == 24);

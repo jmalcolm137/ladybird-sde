@@ -1,0 +1,11 @@
+Desktop drop with text and URLs:
+drop
+    types: text/plain,text/uri-list
+    text/plain: dropped text
+    text/uri-list: "https://example.com/a\r\nhttps://example.com/b"
+
+Drag of a selection:
+dragstart
+    target: P
+    types: text/plain
+    text/plain: Dragged selection text

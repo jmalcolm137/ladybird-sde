@@ -14,8 +14,9 @@
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 
+/// Creates a file that only its descriptors keep alive, to share memory through.
 #[cfg(target_os = "linux")]
-pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     // NB: memfd_create() reads a NUL-terminated name and returns a new descriptor.
     let fd = unsafe { libc::memfd_create(c"".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
@@ -87,14 +88,15 @@ impl MappedPayload {
         if status.st_size as u64 != size as u64 {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
-        // NB: A file of larger pages than the system's, as one in hugetlbfs, is mapped in those pages, and the size of
-        //     the payload would not unmap them.
-        // NB: sysconf() only reads a system value.
-        if status.st_blksize as libc::c_long != unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "payload file of unusual pages",
-            ));
+        // NB: Reading a page of hugetlbfs that the sender never wrote allocates a huge page, and fails with SIGBUS if
+        //     none is left, but SEEK_HOLE finds no holes there.
+        let mut file_system: libc::statfs = unsafe { std::mem::zeroed() };
+        // NB: The call writes the file system of the owned file to the local.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut file_system) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if file_system.f_type as u32 == libc::HUGETLBFS_MAGIC as u32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "payload file in hugetlbfs"));
         }
         // NB: Reading a hole through the mapping has to allocate a page, and fails with SIGBUS if it can't. The sender
         //     writes the whole payload, so a file with holes is refused.
@@ -143,8 +145,9 @@ impl Drop for MappedPayload {
     }
 }
 
+/// Creates a file that only its descriptors keep alive, to share memory through.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn create_anonymous_file() -> io::Result<OwnedFd> {
+pub fn create_anonymous_file() -> io::Result<OwnedFd> {
     use std::hash::{BuildHasher, RandomState};
     use std::os::fd::AsRawFd;
 
