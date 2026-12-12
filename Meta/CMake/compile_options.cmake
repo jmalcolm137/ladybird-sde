@@ -57,7 +57,21 @@ function(add_cxx_link_option_if_supported option)
 endfunction()
 
 # RUSTC_TARGET_CPU_FLAGS names the same CPU for rustc, so that Rust code runs on the instruction set C++ code does.
-if (LADYBIRD_BASELINE_CPU_TARGET)
+if (LADYBIRD_MINIMAL_CPU_TARGET)
+    # The oldest supported x86-64 baseline: no SSE4.2, POPCNT, AVX or BMI.
+    # This keeps the binary usable on Core 2 era machines such as the 2009
+    # MacBook Pro, which has SSE4.1 but no SSE4.2/POPCNT.
+    if (APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
+        add_cxx_compile_options(-mcpu=apple-m1)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=apple-m1)
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        add_cxx_compile_options(-march=armv8.2-a)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-feature=+v8.2a)
+    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        add_cxx_compile_options(-march=x86-64)
+        set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=x86-64)
+    endif()
+elseif (LADYBIRD_BASELINE_CPU_TARGET)
     # Binaries that run on other machines, and ccache caches that different runners share, need a common architecture.
     if (APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
         add_cxx_compile_options(-mcpu=apple-m1)

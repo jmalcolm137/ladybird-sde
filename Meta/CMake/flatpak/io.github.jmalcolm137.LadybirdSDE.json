@@ -820,6 +820,7 @@
                 "-DCMAKE_C_COMPILER=clang",
                 "-DCMAKE_CXX_COMPILER=clang++",
                 "-DLADYBIRD_BASELINE_CPU_TARGET=ON",
+                "-DLADYBIRD_MINIMAL_CPU_TARGET=ON",
                 "-DLADYBIRD_GENERATE_SYMBOL_FILES=OFF",
                 "-DENABLE_INSTALL_HEADERS=OFF",
                 "-DBUILD_TESTING=OFF",

@@ -48,6 +48,7 @@ endif()
 option(LADYBIRD_GENERATE_DSYM "Generate dSYM bundles for binaries and libraries (macOS only)" OFF)
 option(LADYBIRD_GENERATE_SYMBOL_FILES "Build with debug info and write the symbols of the installed executables to separate files" OFF)
 option(LADYBIRD_BASELINE_CPU_TARGET "Use a common CPU baseline for portable binaries and ccache sharing" OFF)
+option(LADYBIRD_MINIMAL_CPU_TARGET "Use the oldest x86-64 baseline (no SSE4.2, POPCNT or AVX)" OFF)
 
 set(LADYBIRD_BROWSER_NAME "Ladybird" CACHE STRING "Name of the browser built around the Ladybird engine")
 if (LADYBIRD_BROWSER_NAME STREQUAL "")
