@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Check shell scripts syntax
         run: |
@@ -42,10 +42,10 @@ jobs:
   build-and-test-engine:
     name: Build LadybirdEngine & Run Regression Suite
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
 
       - name: Install build dependencies
         run: |
@@ -54,52 +54,94 @@ jobs:
             autoconf \
             autoconf-archive \
             automake \
+            bison \
             build-essential \
             ccache \
             clang-20 \
             cmake \
             curl \
+            findutils \
+            flex \
+            fonts-liberation2 \
             git \
+            glslang-tools \
+            gperf \
             libdrm-dev \
             libgl1-mesa-dev \
+            libncurses-dev \
+            libpipewire-0.3-dev \
+            libpulse-dev \
             libtool \
+            libwayland-dev \
+            libxcb-icccm4-dev \
+            libxkbcommon-dev \
+            mesa-vulkan-drivers \
             nasm \
             ninja-build \
             openssl \
+            perl \
             pkg-config \
             python3 \
+            python3-venv \
             tar \
             unzip \
             zip
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
 
       - name: Cache vcpkg & ccache
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cache/vcpkg
+            Build/caches/vcpkg-binary-cache
             ~/.cache/ccache
           key: ladybird-sde-vcpkg-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}
           restore-keys: |
             ladybird-sde-vcpkg-
 
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Libraries/LibJS/Flap/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Fetch cargo dependencies
+        run: |
+          cargo fetch --locked
+          if [ -f Libraries/LibJS/Flap/Cargo.toml ] && [ -f Libraries/LibJS/Flap/Cargo.lock ]; then
+            cargo fetch --locked --manifest-path Libraries/LibJS/Flap/Cargo.toml
+          fi
+
+      - name: Install vcpkg
+        run: |
+          ./Meta/ladybird.py vcpkg --preset Release
+
       - name: Configure LadybirdEngine (Release)
         env:
           CC: clang-20
           CXX: clang++-20
-          CMAKE_C_COMPILER_LAUNCHER: ccache
-          CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
-          cmake --preset Release -DBUILD_TESTING=OFF
+          cmake --preset Release \
+            -DBUILD_TESTING=OFF \
+            -DLADYBIRD_BUILD_QT_UI=OFF \
+            -DCMAKE_MAKE_PROGRAM="$(command -v ninja)"
 
       - name: Build LadybirdEngine
         run: |
           cmake --build Build/release --target LadybirdEngine --parallel "$(nproc)"
 
       - name: Run LadybirdEngine regression tests
+        env:
+          SERENITY_RES_ROOT: ${{ github.workspace }}/Base/res
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/runtime
         run: |
+          mkdir -p "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
           ./scripts/test-stage1-safety.py
           ./scripts/test-stage2-perf.py
           ./scripts/test-stage3-security.py
