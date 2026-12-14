@@ -780,8 +780,14 @@ fn numeric_description(operation: crate::intrinsic::NumericOperation) -> &'stati
                     .aarch64(spec().scratches(&[X9]))
             }
         }
-        CountLeadingZeros32 | CountTrailingZeros32 | PopulationCount32 | CountLeadingZeros64 | CountTrailingZeros64
-        | PopulationCount64 => &const { plain(&[GprOut, GprIn]) },
+        CountLeadingZeros32 | CountTrailingZeros32 | CountLeadingZeros64 | CountTrailingZeros64 => {
+            &const { plain(&[GprOut, GprIn]) }
+        }
+        PopulationCount32 | PopulationCount64 => &const { plain(&[GprOut, GprIn]) },
+        // The software sequence needs scratch registers on x86-64: one for the 32-bit
+        // parallel bit count, two for the 64-bit one (the masks do not fit in imm32).
+        PopulationCount32Software => &const { plain(&[GprOut, GprIn]).x86_64(spec().scratches(&[R11])) },
+        PopulationCount64Software => &const { plain(&[GprOut, GprIn]).x86_64(spec().scratches(&[R11, RAX])) },
         RotateLeft32 | RotateRight32 | RotateLeft64 | RotateRight64 => {
             &const { plain(&[GprInOut, GprIn]).x86_64(spec().fixed(&[(1, RCX)])) }
         }

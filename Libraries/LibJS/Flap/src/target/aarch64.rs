@@ -1461,6 +1461,7 @@ mod tests {
             has_jscvt: false,
             has_lzcnt: false,
             has_bmi1: false,
+            has_popcnt: false,
             enable_assertions: false,
             profiling: false,
             profile: crate::Profile::JavaScript,

@@ -1,7 +1,7 @@
 # Flap compiler baseline CPU support (`flapc-work`)
 
-Status: requirements, not yet implemented
-Last updated: 2026-12-13
+Status: implemented (2026-12-14); see section 9
+Last updated: 2026-12-14
 
 ## Summary
 
@@ -76,7 +76,8 @@ generated code, the interpreter would execute a `popcnt` instruction and fault.
   leaves its destination undefined for zero.
 - `CountTrailingZeros32/64` uses `tzcnt` when `emit.has_bmi1`, otherwise
   `bsf` plus a zero guard.
-- `PopulationCount32/64` has no such branch; it always emits `popcnt`.
+- `PopulationCount32/64` originally had no such branch and always emitted
+  `popcnt`. See section 9 for the completed fallback.
 
 `LibWasm/Engine/build.rs` already derives `has_lzcnt` and `has_bmi1` from
 `CARGO_CFG_TARGET_FEATURE`, so `-Ctarget-cpu=x86-64` produces the bit-scan
@@ -366,3 +367,41 @@ come from the same `CARGO_CFG_TARGET_FEATURE`.
 - `Libraries/LibWasm/Engine/src/runtime/jit.rs` — JIT gate.
 - `Libraries/LibWasm/Interpreter/interpreter.flap` — `I32Popcnt`/`I64Popcnt`
   handlers.
+
+## 9. Implementation status
+
+Implemented in the SDE fork on 2026-12-14:
+
+- `CompileOptions` has `has_popcnt`, `flapc` accepts `--has-popcnt`, and every
+  `CompileOptions` literal in the tree is updated. The JavaScript profile
+  compiler in `Libraries/LibJS/Rust/build.rs` keeps `has_popcnt = false`.
+- `Libraries/LibWasm/Engine/build.rs` derives `has_popcnt` from
+  `CARGO_CFG_TARGET_FEATURE`.
+- `Libraries/LibJS/Flap/src/lib.rs` selects the software population-count
+  operations in `Compiler::lower` only for x86-64 when `has_popcnt` is false.
+  The hardware `PopulationCount32`/`PopulationCount64` operations keep their
+  original single-instruction description with no scratch operands, so
+  `has_popcnt = true` builds are unchanged.
+- `Libraries/LibJS/Flap/src/target/x86_64/finalize.rs` lowers
+  `PopulationCount32Software` to a 32-bit parallel bit count using `R11` as a
+  scratch, and `PopulationCount64Software` to a 64-bit sequence using `R11`
+  and `RAX` (the 64-bit masks are loaded with `movabs`).
+- `interpreter::check_cpu_features()` requires SSSE3 and SSE4.1 on x86-64 and
+  requires SSE4.2, POPCNT, LZCNT and BMI1 only when the build targets them.
+  `cpu_supports_jit()` still requires SSE4.2 and POPCNT, so the JIT stays
+  disabled on Penryn and the interpreter runs.
+- SSE4.2 audit: the Flap x86-64 backend has no SSE4.2-only lowering. Its
+  explicit feature uses are POPCNT (`popcnt32`/`popcnt64`), LZCNT and BMI1
+  (`clz`/`ctz`); the interpreter uses SSSE3/SSE4.1 operations such as
+  `pminuw`, which Penryn has. The old unconditional SSE4.2 requirement was
+  conservative and is now conditional.
+- Tests: `Libraries/LibJS/Flap/tests/wasm_profile.rs` gained
+  `counts_bits_without_popcnt`, which checks the software sequence and the
+  absence of `popcnt`; the existing
+  `compiles_numeric_operations_to_single_instructions` continues to check the
+  hardware `popcnt` with `has_popcnt = true`. `cargo test` in
+  `Libraries/LibJS/Flap` passes (369 unit and 37 integration tests), and
+  `RUSTFLAGS="-Ctarget-cpu=x86-64" cargo test -p libwasm_engine` passes.
+- The interpreter generated for `-Ctarget-cpu=x86-64` contains zero `popcnt`
+  instructions in both `interpreter.S` and `interpreter.o` (the 64-bit software
+  sequence contributes `movabs`/`shr`/`and`/`add` instructions instead).

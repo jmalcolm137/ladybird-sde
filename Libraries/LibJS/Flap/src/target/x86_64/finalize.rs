@@ -254,6 +254,101 @@ fn push_multiply(emit: &mut Emit<'_>, destination: PhysicalRegister, source: Phy
     emit!(emit.output, X86_64; Opcode::Multiply64Register => [register destination, register source];);
 }
 
+// Population count without POPCNT. The 32-bit masks fit in an immediate, so
+// the 32-bit sequence needs one scratch. The 64-bit masks do not fit in imm32,
+// so that sequence loads them into a second scratch.
+fn software_popcount_32(
+    emit: &mut Emit<'_>,
+    destination: PhysicalRegister,
+    source: PhysicalRegister,
+    scratch: PhysicalRegister,
+) {
+    use super::AluOperation;
+
+    if destination != source {
+        push_move_register(emit, destination, source, IntegerWidth::U32);
+    }
+    emit!(emit.output, X86_64;
+        Opcode::Move32Register => [register scratch, register destination];
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U32 } => [register scratch, immediate 1];
+        Opcode::AluImmediate { operation: AluOperation::And, width: IntegerWidth::U32 } => [register scratch, immediate 0x5555_5555];
+        Opcode::AluRegister { operation: AluOperation::Subtract, width: IntegerWidth::U32 } => [register destination, register scratch];
+        Opcode::Move32Register => [register scratch, register destination];
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U32 } => [register scratch, immediate 2];
+        Opcode::AluImmediate { operation: AluOperation::And, width: IntegerWidth::U32 } => [register scratch, immediate 0x3333_3333];
+        Opcode::AluImmediate { operation: AluOperation::And, width: IntegerWidth::U32 } => [register destination, immediate 0x3333_3333];
+        Opcode::AluRegister { operation: AluOperation::Add, width: IntegerWidth::U32 } => [register destination, register scratch];
+        Opcode::Move32Register => [register scratch, register destination];
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U32 } => [register scratch, immediate 4];
+        Opcode::AluRegister { operation: AluOperation::Add, width: IntegerWidth::U32 } => [register destination, register scratch];
+        Opcode::AluImmediate { operation: AluOperation::And, width: IntegerWidth::U32 } => [register destination, immediate 0x0F0F_0F0F];
+        Opcode::Move32Register => [register scratch, register destination];
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U32 } => [register scratch, immediate 8];
+        Opcode::AluRegister { operation: AluOperation::Add, width: IntegerWidth::U32 } => [register destination, register scratch];
+        Opcode::Move32Register => [register scratch, register destination];
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U32 } => [register scratch, immediate 16];
+        Opcode::AluRegister { operation: AluOperation::Add, width: IntegerWidth::U32 } => [register destination, register scratch];
+        Opcode::AluImmediate { operation: AluOperation::And, width: IntegerWidth::U32 } => [register destination, immediate 0x3F];
+    );
+}
+
+fn software_popcount_64(
+    emit: &mut Emit<'_>,
+    destination: PhysicalRegister,
+    source: PhysicalRegister,
+    scratch: PhysicalRegister,
+    scratch2: PhysicalRegister,
+) {
+    use super::AluOperation;
+
+    if destination != source {
+        push_move_register(emit, destination, source, IntegerWidth::U64);
+    }
+    push_move_register(emit, scratch, destination, IntegerWidth::U64);
+    emit!(emit.output, X86_64;
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 1];
+        Opcode::MoveAbsolute64Immediate => [register scratch2, immediate 0x5555_5555_5555_5555];
+    );
+    push_alu_register(emit, AluOperation::And, IntegerWidth::U64, scratch, scratch2);
+    push_alu_register(emit, AluOperation::Subtract, IntegerWidth::U64, destination, scratch);
+
+    push_move_register(emit, scratch, destination, IntegerWidth::U64);
+    emit!(emit.output, X86_64;
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 2];
+        Opcode::MoveAbsolute64Immediate => [register scratch2, immediate 0x3333_3333_3333_3333];
+    );
+    push_alu_register(emit, AluOperation::And, IntegerWidth::U64, scratch, scratch2);
+    push_alu_register(emit, AluOperation::And, IntegerWidth::U64, destination, scratch2);
+    push_alu_register(emit, AluOperation::Add, IntegerWidth::U64, destination, scratch);
+
+    push_move_register(emit, scratch, destination, IntegerWidth::U64);
+    emit!(emit.output, X86_64;
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 4];
+        Opcode::MoveAbsolute64Immediate => [register scratch2, immediate 0x0F0F_0F0F_0F0F_0F0F];
+    );
+    push_alu_register(emit, AluOperation::Add, IntegerWidth::U64, destination, scratch);
+    push_alu_register(emit, AluOperation::And, IntegerWidth::U64, destination, scratch2);
+
+    push_move_register(emit, scratch, destination, IntegerWidth::U64);
+    emit!(emit.output, X86_64;
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 8];
+    );
+    push_alu_register(emit, AluOperation::Add, IntegerWidth::U64, destination, scratch);
+
+    push_move_register(emit, scratch, destination, IntegerWidth::U64);
+    emit!(emit.output, X86_64;
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 16];
+    );
+    push_alu_register(emit, AluOperation::Add, IntegerWidth::U64, destination, scratch);
+
+    push_move_register(emit, scratch, destination, IntegerWidth::U64);
+    emit!(emit.output, X86_64;
+        Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 32];
+    );
+    push_alu_register(emit, AluOperation::Add, IntegerWidth::U64, destination, scratch);
+    push_alu_immediate(emit, AluOperation::And, IntegerWidth::U64, destination, 0x7F);
+}
+
 fn branch_value_representation(
     emit: &mut Emit<'_>,
     value: PhysicalRegister,
@@ -2440,8 +2535,16 @@ impl Backend for X86_64Backend {
         use crate::intrinsic::NumericOperation::*;
         use crate::target::registers::x86_64::{RAX, RDX};
         let width = match operation {
-            DivideSigned32 | DivideUnsigned32 | RemainderSigned32 | RemainderUnsigned32 | CountLeadingZeros32
-            | CountTrailingZeros32 | PopulationCount32 | RotateLeft32 | RotateRight32 => IntegerWidth::U32,
+            DivideSigned32
+            | DivideUnsigned32
+            | RemainderSigned32
+            | RemainderUnsigned32
+            | CountLeadingZeros32
+            | CountTrailingZeros32
+            | PopulationCount32
+            | PopulationCount32Software
+            | RotateLeft32
+            | RotateRight32 => IntegerWidth::U32,
             _ => IntegerWidth::U64,
         };
         let bits: i64 = if width == IntegerWidth::U32 { 32 } else { 64 };
@@ -2504,6 +2607,14 @@ impl Backend for X86_64Backend {
             PopulationCount32 | PopulationCount64 => {
                 let [destination, source] = operands.physical_registers();
                 emit!(emit.output, X86_64; Opcode::PopulationCount(width) => [register destination, register source];);
+            }
+            PopulationCount32Software => {
+                let [destination, source, scratch] = operands.physical_registers();
+                software_popcount_32(emit, destination, source, scratch);
+            }
+            PopulationCount64Software => {
+                let [destination, source, scratch, scratch2] = operands.physical_registers();
+                software_popcount_64(emit, destination, source, scratch, scratch2);
             }
             RotateLeft32 | RotateLeft64 => {
                 let [destination, _] = operands.physical_registers();

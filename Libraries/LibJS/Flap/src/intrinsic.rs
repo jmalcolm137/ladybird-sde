@@ -664,9 +664,11 @@ define_named_intrinsic_enum! {
         CountLeadingZeros32 => "clz32" signatures [signature!([In U32] -> U32)];
         CountTrailingZeros32 => "ctz32" signatures [signature!([In U32] -> U32)];
         PopulationCount32 => "popcnt32" signatures [signature!([In U32] -> U32)];
+        PopulationCount32Software => "popcnt32_sw" signatures [signature!([In U32] -> U32)];
         CountLeadingZeros64 => "clz64" signatures [signature!([In U64] -> U64)];
         CountTrailingZeros64 => "ctz64" signatures [signature!([In U64] -> U64)];
         PopulationCount64 => "popcnt64" signatures [signature!([In U64] -> U64)];
+        PopulationCount64Software => "popcnt64_sw" signatures [signature!([In U64] -> U64)];
         RotateLeft32 => "rotl32" signatures [signature!([In U32, In U32] -> U32)];
         RotateRight32 => "rotr32" signatures [signature!([In U32, In U32] -> U32)];
         RotateLeft64 => "rotl64" signatures [signature!([In U64, In U64] -> U64)];

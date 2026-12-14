@@ -254,6 +254,7 @@ pub(crate) fn finalize_numeric(
             | CountLeadingZeros32
             | CountTrailingZeros32
             | PopulationCount32
+            | PopulationCount32Software
             | RotateLeft32
             | RotateRight32
     );
@@ -287,7 +288,7 @@ pub(crate) fn finalize_numeric(
             instruction(emit, "rbit", &[gpr(X9), gpr(source)]);
             instruction(emit, "clz", &[gpr(destination), gpr(X9)]);
         }
-        PopulationCount32 | PopulationCount64 => {
+        PopulationCount32 | PopulationCount32Software | PopulationCount64 | PopulationCount64Software => {
             let [destination, source] = operands.physical_registers();
             if narrow {
                 instruction(emit, "fmov", &[s(D16), w(source)]);

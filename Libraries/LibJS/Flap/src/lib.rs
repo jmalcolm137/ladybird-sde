@@ -96,6 +96,8 @@ pub struct CompileOptions {
     /// Whether the x86-64 target has BMI1, and with it TZCNT. Without it, `tzcnt` runs as `bsf`, which leaves the
     /// destination undefined for zero.
     pub has_bmi1: bool,
+    /// Whether the x86-64 target has POPCNT. Without it, `popcnt` is lowered to a software population count.
+    pub has_popcnt: bool,
     pub enable_assertions: bool,
     /// Compile the profiling variant of the interpreter: inline functions
     /// annotated with `@profiling` keep their bodies, and the entry points get
@@ -629,6 +631,28 @@ impl Compiler {
             program.handlers.push(handler);
         }
 
+        // When the target has no POPCNT, use the software population count.
+        // Selecting it here keeps the hardware path's instruction description
+        // unchanged, with no scratch operands on CPUs that have POPCNT.
+        if self.options.target.architecture == Architecture::X86_64 && !self.options.has_popcnt {
+            use crate::intrinsic::NumericOperation;
+            use crate::target::description::Operation;
+
+            for handler in &mut program.handlers {
+                for instruction in &mut handler.instructions {
+                    instruction.opcode = match instruction.opcode {
+                        Operation::Numeric(NumericOperation::PopulationCount32) => {
+                            Operation::Numeric(NumericOperation::PopulationCount32Software)
+                        }
+                        Operation::Numeric(NumericOperation::PopulationCount64) => {
+                            Operation::Numeric(NumericOperation::PopulationCount64Software)
+                        }
+                        operation => operation,
+                    };
+                }
+            }
+        }
+
         Ok(program)
     }
 
@@ -852,6 +876,7 @@ const HEAP_REGION_OFFSET_MASK = 0x7FFFFFFFF
             has_jscvt: false,
             has_lzcnt: false,
             has_bmi1: false,
+            has_popcnt: false,
             enable_assertions: false,
             profiling: false,
             profile: Profile::JavaScript,

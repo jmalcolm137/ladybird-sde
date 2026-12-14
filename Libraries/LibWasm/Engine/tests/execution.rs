@@ -595,3 +595,92 @@ fn knows_the_types_of_its_own_identities() {
     assert!(store.knows_type(reference_to(0)));
     assert!(!store.knows_type(reference_to(1)));
 }
+
+fn leb128_u32(mut value: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        bytes.push(byte);
+        if value == 0 {
+            return bytes;
+        }
+    }
+}
+
+fn wasm_section(id: u8, contents: &[u8]) -> Vec<u8> {
+    let mut section = vec![id];
+    section.extend(leb128_u32(contents.len() as u32));
+    section.extend_from_slice(contents);
+    section
+}
+
+// A module exporting pop32(i32) -> i32 and pop64(i64) -> i64, each a single
+// popcnt instruction. The interpreter executes these with either the hardware
+// POPCNT or the software fallback depending on the build.
+fn popcount_module() -> Vec<u8> {
+    let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let types = [0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7e, 0x01, 0x7e];
+    module.extend(wasm_section(1, &types));
+    module.extend(wasm_section(3, &[0x02, 0x00, 0x01]));
+
+    let mut exports = vec![0x02];
+    for (name, index) in [("pop32", 0u8), ("pop64", 1u8)] {
+        exports.push(name.len() as u8);
+        exports.extend_from_slice(name.as_bytes());
+        exports.push(0x00);
+        exports.push(index);
+    }
+    module.extend(wasm_section(7, &exports));
+
+    let body32 = [0x00, 0x20, 0x00, 0x69, 0x0b];
+    let body64 = [0x00, 0x20, 0x00, 0x7b, 0x0b];
+    let mut code = vec![0x02];
+    code.extend(leb128_u32(body32.len() as u32));
+    code.extend_from_slice(&body32);
+    code.extend(leb128_u32(body64.len() as u32));
+    code.extend_from_slice(&body64);
+    module.extend(wasm_section(10, &code));
+    module
+}
+
+#[test]
+fn executes_population_counts() {
+    let module = libwasm_engine::compile(&popcount_module()).unwrap();
+    let mut store = Store::new();
+    let instance = store.instantiate(Arc::new(module), &[]).unwrap();
+
+    for (input, expected) in [
+        (0u32, 0u32),
+        (1, 1),
+        (2, 1),
+        (3, 2),
+        (0x5555_5555, 16),
+        (0xaaaa_aaaa, 16),
+        (0x1234_5678, 13),
+        (u32::MAX, 32),
+    ] {
+        assert_eq!(
+            call(&mut store, instance, "pop32", &[Value::I32(input as i32)]),
+            Ok(MarkedValues::without_references(&[Value::I32(expected as i32)]))
+        );
+    }
+
+    for (input, expected) in [
+        (0u64, 0u64),
+        (1, 1),
+        (0x5555_5555_5555_5555, 32),
+        (0xaaaa_aaaa_aaaa_aaaa, 32),
+        (0x0123_4567_89ab_cdef, 32),
+        (0x8000_0000_0000_0001, 2),
+        (u64::MAX, 64),
+    ] {
+        assert_eq!(
+            call(&mut store, instance, "pop64", &[Value::I64(input as i64)]),
+            Ok(MarkedValues::without_references(&[Value::I64(expected as i64)]))
+        );
+    }
+}

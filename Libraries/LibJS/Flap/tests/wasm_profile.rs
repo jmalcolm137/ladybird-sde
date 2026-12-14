@@ -15,6 +15,7 @@ fn compiler(architecture: Architecture) -> Compiler {
         has_jscvt: false,
         has_lzcnt: true,
         has_bmi1: true,
+        has_popcnt: true,
         enable_assertions: true,
         profiling: false,
         profile: Profile::WebAssembly,
@@ -160,6 +161,7 @@ fn compile_for_with_constants(target: Target, source: &str, constants: &str) -> 
         has_jscvt: false,
         has_lzcnt: false,
         has_bmi1: false,
+        has_popcnt: false,
         enable_assertions: true,
         profiling: false,
         profile: Profile::WebAssembly,
@@ -1173,6 +1175,37 @@ handler Fallback() @fallback {
     }
     for instruction in ["lzcnt", "tzcnt"] {
         assert!(!zeros.contains(instruction), "unexpected {instruction}:\n{zeros}");
+    }
+}
+
+#[test]
+fn counts_bits_without_popcnt() {
+    let assembly = compile_for(
+        Target {
+            architecture: Architecture::X86_64,
+            object_format: ObjectFormat::Elf,
+        },
+        r#"
+handler Bits() @opcode(0x01) {
+    let slots: Sequence<u64> = alias(vsp);
+    let narrow = popcnt32(u32(slots[0]));
+    let wide = popcnt64(slots[1]);
+    let wide_narrow: u64 = alias(narrow);
+    slots[2] = wide_narrow;
+    slots[3] = wide;
+    dispatch_next;
+}
+
+handler Fallback() @fallback {
+    exit();
+}
+"#,
+    )
+    .unwrap();
+    let bits = handler(&assembly, "Bits");
+    assert!(!bits.contains("popcnt"), "{bits}");
+    for instruction in ["mov r11d,", "shr r11d, 1", ", 63", "movabs rax,", "shr r11, 1", ", 127"] {
+        assert!(bits.contains(instruction), "missing {instruction}:\n{bits}");
     }
 }
 

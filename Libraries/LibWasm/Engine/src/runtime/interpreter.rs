@@ -82,9 +82,10 @@ fn memory_fault_handler() -> usize {
     dispatch_table_entry(crate::abi::OPCODE_MEMORY_FAULT)
 }
 
-/// The CPU features the interpreter's code uses: SSSE3, SSE4.1, SSE4.2 and POPCNT, and LZCNT and BMI1 where the build
-/// targets them (see build.rs), on x86-64, and NEON, LSE and RDM on AArch64. A CPU without them would not fault but compute wrong results (lzcnt
-/// runs as bsr on older CPUs), so the engine refuses to start instead.
+/// The CPU features the interpreter's code uses: SSSE3 and SSE4.1 on x86-64, plus SSE4.2, POPCNT, LZCNT and BMI1
+/// when the build targets them (see build.rs), and NEON, LSE and RDM on AArch64. A CPU without them would not fault
+/// but compute wrong results (lzcnt runs as bsr on older CPUs), so the engine refuses to start instead. POPCNT is
+/// optional: when the build does not target it, flapc emits a software population count instead.
 pub fn check_cpu_features() {
     let missing = missing_interpreter_cpu_features();
     assert!(
@@ -119,7 +120,15 @@ macro_rules! missing_cpu_features {
 
 #[cfg(target_arch = "x86_64")]
 fn missing_interpreter_cpu_features() -> Vec<&'static str> {
-    let mut missing = missing_cpu_features!("ssse3", "sse4.1", "sse4.2", "popcnt");
+    // The Flap-generated interpreter only uses SSE4.2 and POPCNT when the build targets them; the x86-64 Rust code
+    // is compiled with the same target features. Keep the baseline at SSSE3 + SSE4.1 (Penryn and newer).
+    let mut missing = missing_cpu_features!("ssse3", "sse4.1");
+    if cfg!(target_feature = "sse4.2") {
+        missing.extend(missing_cpu_features!("sse4.2"));
+    }
+    if cfg!(target_feature = "popcnt") {
+        missing.extend(missing_cpu_features!("popcnt"));
+    }
     if cfg!(target_feature = "lzcnt") {
         missing.extend(missing_cpu_features!("lzcnt"));
     }
