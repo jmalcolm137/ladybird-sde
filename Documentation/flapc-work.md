@@ -405,3 +405,10 @@ Implemented in the SDE fork on 2026-12-14:
 - The interpreter generated for `-Ctarget-cpu=x86-64` contains zero `popcnt`
   instructions in both `interpreter.S` and `interpreter.o` (the 64-bit software
   sequence contributes `movabs`/`shr`/`and`/`add` instructions instead).
+- Packaged build: the `ladybird-engine-without-avx` r2 APK (built with
+  `LADYBIRD_MINIMAL_CPU_TARGET=ON` and `-Ctarget-cpu=x86-64`) has zero `popcnt`
+  instructions in `liblagom-web` (the WebAssembly interpreter). Its
+  `ladybird-probe` and `LadybirdEngine --help` run under
+  `qemu-x86_64 -cpu Penryn-v1`, and the `libwasm_engine` `execution` test suite
+  (19 tests, including `executes_population_counts`) passes under Penryn-v1 for
+  a musl build with `-Ctarget-cpu=x86-64`.
