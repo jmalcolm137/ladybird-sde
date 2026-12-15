@@ -289,6 +289,7 @@ fn interpreter_compiler(target: &Target, profiling: bool) -> flapc::Compiler {
         has_lzcnt: false,
         has_bmi1: false,
         has_popcnt: false,
+        has_sse4_2: false,
         enable_assertions: true,
         profiling,
         profile: flapc::Profile::JavaScript,

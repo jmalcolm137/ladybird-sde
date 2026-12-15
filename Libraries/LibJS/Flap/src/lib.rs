@@ -98,6 +98,8 @@ pub struct CompileOptions {
     pub has_bmi1: bool,
     /// Whether the x86-64 target has POPCNT. Without it, `popcnt` is lowered to a software population count.
     pub has_popcnt: bool,
+    /// Whether the x86-64 target has SSE4.2. Without it, `v128_gt_s_i64` is lowered without `pcmpgtq`.
+    pub has_sse4_2: bool,
     pub enable_assertions: bool,
     /// Compile the profiling variant of the interpreter: inline functions
     /// annotated with `@profiling` keep their bodies, and the entry points get
@@ -631,21 +633,25 @@ impl Compiler {
             program.handlers.push(handler);
         }
 
-        // When the target has no POPCNT, use the software population count.
-        // Selecting it here keeps the hardware path's instruction description
-        // unchanged, with no scratch operands on CPUs that have POPCNT.
-        if self.options.target.architecture == Architecture::X86_64 && !self.options.has_popcnt {
-            use crate::intrinsic::NumericOperation;
+        // Select software lowerings for instructions the x86-64 target does
+        // not have. Selecting them here keeps the hardware path's instruction
+        // descriptions unchanged, with no scratch operands on CPUs that have
+        // the instructions.
+        if self.options.target.architecture == Architecture::X86_64 {
+            use crate::intrinsic::{NumericOperation, VectorOperation};
             use crate::target::description::Operation;
 
             for handler in &mut program.handlers {
                 for instruction in &mut handler.instructions {
                     instruction.opcode = match instruction.opcode {
-                        Operation::Numeric(NumericOperation::PopulationCount32) => {
+                        Operation::Numeric(NumericOperation::PopulationCount32) if !self.options.has_popcnt => {
                             Operation::Numeric(NumericOperation::PopulationCount32Software)
                         }
-                        Operation::Numeric(NumericOperation::PopulationCount64) => {
+                        Operation::Numeric(NumericOperation::PopulationCount64) if !self.options.has_popcnt => {
                             Operation::Numeric(NumericOperation::PopulationCount64Software)
+                        }
+                        Operation::Vector(VectorOperation::GreaterSignedI64) if !self.options.has_sse4_2 => {
+                            Operation::Vector(VectorOperation::GreaterSignedI64Software)
                         }
                         operation => operation,
                     };
@@ -877,6 +883,7 @@ const HEAP_REGION_OFFSET_MASK = 0x7FFFFFFFF
             has_lzcnt: false,
             has_bmi1: false,
             has_popcnt: false,
+            has_sse4_2: false,
             enable_assertions: false,
             profiling: false,
             profile: Profile::JavaScript,

@@ -84,8 +84,9 @@ fn memory_fault_handler() -> usize {
 
 /// The CPU features the interpreter's code uses: SSSE3 and SSE4.1 on x86-64, plus SSE4.2, POPCNT, LZCNT and BMI1
 /// when the build targets them (see build.rs), and NEON, LSE and RDM on AArch64. A CPU without them would not fault
-/// but compute wrong results (lzcnt runs as bsr on older CPUs), so the engine refuses to start instead. POPCNT is
-/// optional: when the build does not target it, flapc emits a software population count instead.
+/// but compute wrong results (lzcnt runs as bsr on older CPUs), or fault on an unsupported instruction, so the engine
+/// refuses to start instead. POPCNT and SSE4.2 are optional: when the build does not target them, flapc emits
+/// software lowerings instead.
 pub fn check_cpu_features() {
     let missing = missing_interpreter_cpu_features();
     assert!(

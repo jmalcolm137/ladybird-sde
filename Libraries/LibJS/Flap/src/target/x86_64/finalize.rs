@@ -349,6 +349,41 @@ fn software_popcount_64(
     push_alu_immediate(emit, AluOperation::And, IntegerWidth::U64, destination, 0x7F);
 }
 
+// Signed 64-bit lane compare without SSE4.2 (pcmpgtq), using 32-bit compares on the high and low halves.
+// Each 64-bit lane is (low, high); a > b signed iff high(a) > high(b) signed, or the highs are equal and
+// low(a) > low(b) unsigned. The unsigned low compare uses SSE4.1 pmaxud.
+fn software_greater_signed_i64(
+    emit: &mut Emit<'_>,
+    destination: PhysicalRegister,
+    rhs: PhysicalRegister,
+    scratch: PhysicalRegister,
+    scratch2: PhysicalRegister,
+    scratch3: PhysicalRegister,
+) {
+    use crate::intrinsic::VectorOperation::{And, EqualI32, GreaterSignedI32, MaximumUnsignedI32, Or, Xor};
+
+    emit!(emit.output, X86_64;
+        // Duplicate each lane's high dword across both dwords of its qword.
+        Opcode::VectorShuffleDwords(0xF5) => [register scratch, register destination];
+        Opcode::VectorShuffleDwords(0xF5) => [register scratch2, register rhs];
+        Opcode::MoveVector => [register scratch3, register scratch];
+        Opcode::VectorBinary(GreaterSignedI32) => [register scratch, register scratch2];
+        Opcode::VectorBinary(EqualI32) => [register scratch3, register scratch2];
+        // Duplicate each lane's low dword; destination is free once its low half has been copied.
+        Opcode::VectorShuffleDwords(0xA0) => [register scratch2, register destination];
+        Opcode::VectorShuffleDwords(0xA0) => [register destination, register rhs];
+        Opcode::VectorBinary(MaximumUnsignedI32) => [register scratch2, register destination];
+        Opcode::VectorBinary(EqualI32) => [register scratch2, register destination];
+        // All ones in every dword, then invert the "low <= low" mask to get "low > low".
+        Opcode::VectorBinary(EqualI32) => [register destination, register destination];
+        Opcode::VectorBinary(Xor) => [register scratch2, register destination];
+        // Combine: high_gt | (high_eq & low_gt).
+        Opcode::VectorBinary(And) => [register scratch3, register scratch2];
+        Opcode::VectorBinary(Or) => [register scratch, register scratch3];
+        Opcode::MoveVector => [register destination, register scratch];
+    );
+}
+
 fn branch_value_representation(
     emit: &mut Emit<'_>,
     value: PhysicalRegister,
@@ -2502,6 +2537,11 @@ impl Backend for X86_64Backend {
         operands: &[AllocatedOperand],
     ) -> Result<(), CompileError> {
         use crate::intrinsic::VectorOperationKind;
+        if operation == crate::intrinsic::VectorOperation::GreaterSignedI64Software {
+            let [destination, rhs, lhs_high, rhs_low, high_equal] = operands.physical_registers();
+            software_greater_signed_i64(emit, destination, rhs, lhs_high, rhs_low, high_equal);
+            return Ok(());
+        }
         match operation.kind() {
             VectorOperationKind::FromU64Pair => {
                 let [destination, low, high] = operands.physical_registers();

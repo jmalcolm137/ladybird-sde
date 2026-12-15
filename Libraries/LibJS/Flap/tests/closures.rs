@@ -16,6 +16,7 @@ fn compile(source: &str, architecture: Architecture) -> Result<String, String> {
         has_lzcnt: false,
         has_bmi1: false,
         has_popcnt: false,
+        has_sse4_2: false,
         enable_assertions: true,
         profiling: false,
         profile: flapc::Profile::JavaScript,

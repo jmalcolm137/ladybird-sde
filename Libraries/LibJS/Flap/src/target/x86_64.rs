@@ -318,6 +318,7 @@ define_machine_opcodes! {
     [UndefinedInstruction] => Self::UndefinedInstruction => [[]] printing simple!("ud2");
     [MoveFloatBits64] => Self::MoveFloatBits64 => [[AR, AR]] printing simple!("movq"; native(0), native(1));
     [MoveVector] => Self::MoveVector => [[FR, FR]] printing simple!("movaps"; native(0), native(1));
+    [VectorShuffleDwords(i64)] => Self::VectorShuffleDwords(immediate) => [[FR, FR]] printing simple!("pshufd"; native(0), native(1), SimpleOperand::Value(immediate));
     [VectorBinary(VectorOperation)] => Self::VectorBinary(operation) => [[FR, FR]] printing simple!(operation.x86_64_mnemonic(); native(0), native(1));
     [VectorUnary(VectorOperation)] => Self::VectorUnary(operation) => [[FR, FR]] printing match operation.x86_64_immediate() {
         Some(immediate) => simple!(operation.x86_64_mnemonic(); native(0), native(1), SimpleOperand::Value(immediate)),

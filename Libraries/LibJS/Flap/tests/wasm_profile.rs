@@ -16,6 +16,7 @@ fn compiler(architecture: Architecture) -> Compiler {
         has_lzcnt: true,
         has_bmi1: true,
         has_popcnt: true,
+        has_sse4_2: true,
         enable_assertions: true,
         profiling: false,
         profile: Profile::WebAssembly,
@@ -162,6 +163,7 @@ fn compile_for_with_constants(target: Target, source: &str, constants: &str) -> 
         has_lzcnt: false,
         has_bmi1: false,
         has_popcnt: false,
+        has_sse4_2: false,
         enable_assertions: true,
         profiling: false,
         profile: Profile::WebAssembly,
@@ -1206,6 +1208,43 @@ handler Fallback() @fallback {
     assert!(!bits.contains("popcnt"), "{bits}");
     for instruction in ["mov r11d,", "shr r11d, 1", ", 63", "movabs rax,", "shr r11, 1", ", 127"] {
         assert!(bits.contains(instruction), "missing {instruction}:\n{bits}");
+    }
+}
+
+#[test]
+fn compares_signed_i64_vectors_without_sse4_2() {
+    let source = r#"
+handler Vectors() @opcode(0x01) {
+    let top: u64 = vsp;
+    let mut a: v128;
+    load128(a, [top, 0]);
+    let mut b: v128;
+    load128(b, [top, 16]);
+    let value = v128_gt_s_i64(a, b);
+    store128([top, 32], value);
+    dispatch_next;
+}
+
+handler Fallback() @fallback {
+    exit();
+}
+"#;
+    let hardware = compile(source).unwrap();
+    let hardware_vectors = handler(&hardware, "Vectors");
+    assert!(hardware_vectors.contains("pcmpgtq"), "{hardware_vectors}");
+
+    let assembly = compile_for(
+        Target {
+            architecture: Architecture::X86_64,
+            object_format: ObjectFormat::Elf,
+        },
+        source,
+    )
+    .unwrap();
+    let vectors = handler(&assembly, "Vectors");
+    assert!(!vectors.contains("pcmpgtq"), "{vectors}");
+    for instruction in ["pshufd", "pcmpgtd", "pcmpeqd", "pmaxud", "pxor", "pand", "por"] {
+        assert!(vectors.contains(instruction), "missing {instruction}:\n{vectors}");
     }
 }
 

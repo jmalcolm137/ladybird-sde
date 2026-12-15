@@ -758,7 +758,7 @@ const fn scalar_ordered_branch() -> InstructionDescription {
 
 use OperandKind::*;
 use aarch64::{D16, X0, X1, X9, X10};
-use x86_64::{R11, RAX, RCX, RDX, XMM3};
+use x86_64::{R11, RAX, RCX, RDX, XMM3, XMM4, XMM5};
 
 const X86_64_LARGE_IMMEDIATE_STORE_DESCRIPTION: InstructionDescription =
     plain(&[Memory, GprInOrImm]).scratches(&[R11], &[]);
@@ -1059,6 +1059,9 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
             }
             crate::intrinsic::AtomicOperationKind::Fence => &const { plain(&[]) },
         },
+        Operation::Vector(crate::intrinsic::VectorOperation::GreaterSignedI64Software) => {
+            &const { plain(&[FprInOut, FprIn]).x86_64(spec().scratches(&[XMM3, XMM4, XMM5])) }
+        }
         Operation::Vector(operation) => match operation.kind() {
             crate::intrinsic::VectorOperationKind::FromU64Pair => &const { plain(&[FprOut, GprIn, GprIn]) },
             crate::intrinsic::VectorOperationKind::Binary => &const { plain(&[FprInOut, FprIn]) },

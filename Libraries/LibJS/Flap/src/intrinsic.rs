@@ -782,6 +782,7 @@ define_named_intrinsic_enum! {
         SubtractI64 => "v128_sub_i64" signatures [signature!([In V128, In V128] -> V128)];
         EqualI64 => "v128_eq_i64" signatures [signature!([In V128, In V128] -> V128)];
         GreaterSignedI64 => "v128_gt_s_i64" signatures [signature!([In V128, In V128] -> V128)];
+        GreaterSignedI64Software => "v128_gt_s_i64_sw" signatures [signature!([In V128, In V128] -> V128)];
         AddSaturateSignedI8 => "v128_add_sat_s_i8" signatures [signature!([In V128, In V128] -> V128)];
         AddSaturateUnsignedI8 => "v128_add_sat_u_i8" signatures [signature!([In V128, In V128] -> V128)];
         SubtractSaturateSignedI8 => "v128_sub_sat_s_i8" signatures [signature!([In V128, In V128] -> V128)];
@@ -926,6 +927,7 @@ impl VectorOperation {
             | Self::SubtractI64
             | Self::EqualI64
             | Self::GreaterSignedI64
+            | Self::GreaterSignedI64Software
             | Self::AddSaturateSignedI8
             | Self::AddSaturateUnsignedI8
             | Self::SubtractSaturateSignedI8
@@ -1054,6 +1056,9 @@ impl VectorOperation {
             Self::SubtractI64 => "psubq",
             Self::EqualI64 => "pcmpeqq",
             Self::GreaterSignedI64 => "pcmpgtq",
+            Self::GreaterSignedI64Software => {
+                unreachable!("software vector compare is expanded in the x86-64 finalizer")
+            }
             Self::AddSaturateSignedI8 => "paddsb",
             Self::AddSaturateUnsignedI8 => "paddusb",
             Self::SubtractSaturateSignedI8 => "psubsb",

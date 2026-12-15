@@ -1,21 +1,20 @@
 # Flap compiler baseline CPU support (`flapc-work`)
 
-Status: implemented (2026-12-14); see section 9
-Last updated: 2026-12-14
+Status: implemented (2026-12-15); see section 9
+Last updated: 2026-12-15
 
 ## Summary
 
 `flapc` compiles Ladybird's WebAssembly interpreter
 (`Libraries/LibWasm/Interpreter/interpreter.flap`) to machine code. The x86-64
-output currently assumes the x86-64-v2 feature set: SSSE3, SSE4.1, SSE4.2 and
-POPCNT. `Libraries/LibWasm/Engine` enforces that assumption at runtime with
-`interpreter::check_cpu_features()`, called from `Store::create()`, so a CPU
-without SSE4.2 or POPCNT cannot start the WebAssembly engine at all.
+output requires SSSE3 and SSE4.1, and uses SSE4.2, POPCNT, LZCNT and BMI1 only
+when the build targets them, with baseline lowerings otherwise.
+`Libraries/LibWasm/Engine` enforces that assumption at runtime with
+`interpreter::check_cpu_features()`, called from `Store::create()`.
 
 The rest of the browser can now be built for the oldest x86-64 baseline with
 `LADYBIRD_MINIMAL_CPU_TARGET` (no SSE4.2, POPCNT or AVX). That is what makes it
 run on a 2009 Core 2 Duo Penryn (SSSE3 and SSE4.1, but no SSE4.2/POPCNT/AVX).
-WebAssembly is the remaining part that aborts.
 
 This document defines what `flapc` must provide so the interpreter can be compiled
 for that baseline, while normal and native builds keep the single-instruction
@@ -370,45 +369,50 @@ come from the same `CARGO_CFG_TARGET_FEATURE`.
 
 ## 9. Implementation status
 
-Implemented in the SDE fork on 2026-12-14:
+Implemented in the SDE fork on 2026-12-14 and completed on 2026-12-15:
 
-- `CompileOptions` has `has_popcnt`, `flapc` accepts `--has-popcnt`, and every
-  `CompileOptions` literal in the tree is updated. The JavaScript profile
-  compiler in `Libraries/LibJS/Rust/build.rs` keeps `has_popcnt = false`.
-- `Libraries/LibWasm/Engine/build.rs` derives `has_popcnt` from
-  `CARGO_CFG_TARGET_FEATURE`.
+- `CompileOptions` has `has_popcnt` and `has_sse4_2`; `flapc` accepts
+  `--has-popcnt` and `--has-sse4-2`, and every `CompileOptions` literal in the
+  tree is updated. The JavaScript profile compiler in
+  `Libraries/LibJS/Rust/build.rs` keeps both features false.
+- `Libraries/LibWasm/Engine/build.rs` derives `has_popcnt` and `has_sse4_2`
+  from `CARGO_CFG_TARGET_FEATURE`.
 - `Libraries/LibJS/Flap/src/lib.rs` selects the software population-count
-  operations in `Compiler::lower` only for x86-64 when `has_popcnt` is false.
-  The hardware `PopulationCount32`/`PopulationCount64` operations keep their
-  original single-instruction description with no scratch operands, so
-  `has_popcnt = true` builds are unchanged.
+  operations in `Compiler::lower` only for x86-64 when `has_popcnt` is false,
+  and `GreaterSignedI64Software` when `has_sse4_2` is false. The hardware
+  `PopulationCount32`/`PopulationCount64` and `GreaterSignedI64` operations
+  keep their original single-instruction descriptions with no scratch
+  operands, so builds that target the features are unchanged.
 - `Libraries/LibJS/Flap/src/target/x86_64/finalize.rs` lowers
   `PopulationCount32Software` to a 32-bit parallel bit count using `R11` as a
   scratch, and `PopulationCount64Software` to a 64-bit sequence using `R11`
   and `RAX` (the 64-bit masks are loaded with `movabs`).
+- `GreaterSignedI64Software` implements signed 64-bit lane compare without
+  `pcmpgtq`: high 32-bit lanes are compared signed with `pcmpgtd` and checked
+  for equality with `pcmpeqd`; low 32-bit lanes are compared unsigned with
+  SSE4.1 `pmaxud` followed by `pcmpeqd` and an inverted mask; the results are
+  combined as `high_gt | (high_eq & low_gt)`. Lane duplication uses `pshufd`,
+  and three fixed XMM scratch registers carry the intermediates.
 - `interpreter::check_cpu_features()` requires SSSE3 and SSE4.1 on x86-64 and
   requires SSE4.2, POPCNT, LZCNT and BMI1 only when the build targets them.
   `cpu_supports_jit()` still requires SSE4.2 and POPCNT, so the JIT stays
   disabled on Penryn and the interpreter runs.
-- SSE4.2 audit: the Flap x86-64 backend has no SSE4.2-only lowering. Its
-  explicit feature uses are POPCNT (`popcnt32`/`popcnt64`), LZCNT and BMI1
-  (`clz`/`ctz`); the interpreter uses SSSE3/SSE4.1 operations such as
-  `pminuw`, which Penryn has. The old unconditional SSE4.2 requirement was
-  conservative and is now conditional.
+- SSE4.2 audit: the initial audit missed the explicit `v128_gt_s_i64` lowering
+  to `pcmpgtq`. The WebAssembly interpreter uses it for `i64x2.gt_s` and the
+  other signed i64 lane comparisons, and for the sign masks in `i64x2.abs` and
+  `i64x2.shr_s`. On Penryn `pcmpgtq` raises `SIGILL`; the r2 APK reproduced
+  this by crashing the WebContent process when a page executed
+  `i64x2.gt_s`. The x86-64 backend now uses the software lowering whenever
+  `has_sse4_2` is false. No other SSE4.2-only instruction remains in the
+  generated interpreter.
 - Tests: `Libraries/LibJS/Flap/tests/wasm_profile.rs` gained
-  `counts_bits_without_popcnt`, which checks the software sequence and the
-  absence of `popcnt`; the existing
-  `compiles_numeric_operations_to_single_instructions` continues to check the
-  hardware `popcnt` with `has_popcnt = true`. `cargo test` in
-  `Libraries/LibJS/Flap` passes (369 unit and 37 integration tests), and
-  `RUSTFLAGS="-Ctarget-cpu=x86-64" cargo test -p libwasm_engine` passes.
-- The interpreter generated for `-Ctarget-cpu=x86-64` contains zero `popcnt`
-  instructions in both `interpreter.S` and `interpreter.o` (the 64-bit software
-  sequence contributes `movabs`/`shr`/`and`/`add` instructions instead).
-- Packaged build: the `ladybird-engine-without-avx` r2 APK (built with
-  `LADYBIRD_MINIMAL_CPU_TARGET=ON` and `-Ctarget-cpu=x86-64`) has zero `popcnt`
-  instructions in `liblagom-web` (the WebAssembly interpreter). Its
-  `ladybird-probe` and `LadybirdEngine --help` run under
-  `qemu-x86_64 -cpu Penryn-v1`, and the `libwasm_engine` `execution` test suite
-  (19 tests, including `executes_population_counts`) passes under Penryn-v1 for
-  a musl build with `-Ctarget-cpu=x86-64`.
+  `compares_signed_i64_vectors_without_sse4_2`, which checks that the
+  `has_sse4_2 = false` lowering uses no `pcmpgtq` and that the hardware path
+  still emits it, plus the earlier `counts_bits_without_popcnt`.
+  `Libraries/LibWasm/Engine/tests/execution.rs` gained
+  `executes_signed_i64_vector_comparisons`.
+- Local validation for a musl build with `-Ctarget-cpu=x86-64`: the generated
+  interpreter contains zero `pcmpgtq` and zero `popcnt` instructions, and the
+  full `libwasm_engine` `execution` suite (20 tests, including both new tests)
+  passes under `qemu-x86_64 -cpu Penryn-v1`. The Flap test suite also passes,
+  including the new vector-compare test.

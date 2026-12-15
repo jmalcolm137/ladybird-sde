@@ -647,6 +647,42 @@ fn popcount_module() -> Vec<u8> {
     module
 }
 
+// A module exporting gt(i64, i64) -> i64, returning the first i64x2 lane of
+// i64x2.gt_s, which is -1 when the first argument is greater and 0 otherwise.
+fn i64x2_gt_module() -> Vec<u8> {
+    vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x06, 0x01, 0x02, 0x67, 0x74, 0x00, 0x00, 0x0a, 0x12, 0x01, 0x10, 0x00, 0x20, 0x00,
+        0xfd, 0x12, 0x20, 0x01, 0xfd, 0x12, 0xfd, 0xd9, 0x01, 0xfd, 0x1d, 0x00, 0x0b,
+    ]
+}
+
+#[test]
+fn executes_signed_i64_vector_comparisons() {
+    let module = libwasm_engine::compile(&i64x2_gt_module()).unwrap();
+    let mut store = Store::new();
+    let instance = store.instantiate(Arc::new(module), &[]).unwrap();
+
+    for (lhs, rhs, expected) in [
+        (1i64, 0i64, -1i64),
+        (0, 1, 0),
+        (-1, 0, 0),
+        (0, -1, -1),
+        (i64::MAX, -1, -1),
+        (i64::MIN, 0, 0),
+        (i64::MIN, i64::MAX, 0),
+        (0x1_0000_0000, 0xffff_ffff, -1),
+        (0xffff_ffff, 0x1_0000_0000, 0),
+        (-0x1_0000_0000, -0xffff_ffff, 0),
+        (-0xffff_ffff, -0x1_0000_0000, -1),
+    ] {
+        assert_eq!(
+            call(&mut store, instance, "gt", &[Value::I64(lhs), Value::I64(rhs)]),
+            Ok(MarkedValues::without_references(&[Value::I64(expected)]))
+        );
+    }
+}
+
 #[test]
 fn executes_population_counts() {
     let module = libwasm_engine::compile(&popcount_module()).unwrap();
