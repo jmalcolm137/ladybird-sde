@@ -27,6 +27,21 @@
 
 namespace Core {
 
+// musl does not provide glibc's TEMP_FAILURE_RETRY macro. Retry interrupted
+// system calls in a helper that keeps the call's return type.
+#ifndef TEMP_FAILURE_RETRY
+template<typename Callback>
+static auto retry_interrupted_syscall(Callback&& callback)
+{
+    for (;;) {
+        auto result = callback();
+        if (result != -1 || errno != EINTR)
+            return result;
+    }
+}
+#    define TEMP_FAILURE_RETRY(expression) retry_interrupted_syscall([&] { return (expression); })
+#endif
+
 static constexpr auto zygote_socket_name = "zygote"sv;
 static constexpr size_t max_descriptors = 16;
 static constexpr size_t max_request_size = 1 * KiB;
