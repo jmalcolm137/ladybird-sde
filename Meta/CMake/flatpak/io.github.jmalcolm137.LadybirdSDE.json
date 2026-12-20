@@ -778,6 +778,48 @@
             ]
         },
         {
+            "name": "ladybird-sde-integration",
+            "buildsystem": "simple",
+            "sources": [
+                {
+                    "type": "file",
+                    "path": "sde/io.github.jmalcolm137.LadybirdSDE.desktop"
+                },
+                {
+                    "type": "file",
+                    "path": "sde/io.github.jmalcolm137.LadybirdSDE.metainfo.xml"
+                },
+                {
+                    "type": "file",
+                    "path": "../../../Base/res/icons/48x48/app-browser.png",
+                    "dest-filename": "io.github.jmalcolm137.LadybirdSDE.png"
+                },
+                {
+                    "type": "file",
+                    "path": "sde/brand-banner.png"
+                },
+                {
+                    "type": "file",
+                    "path": "sde/brand-banner-2x.png"
+                },
+                {
+                    "type": "file",
+                    "path": "../../../LICENSE",
+                    "dest-filename": "LICENSE"
+                }
+            ],
+            "build-commands": [
+                "install -Dm644 io.github.jmalcolm137.LadybirdSDE.desktop /app/share/applications/io.github.jmalcolm137.LadybirdSDE.desktop",
+                "install -Dm644 io.github.jmalcolm137.LadybirdSDE.metainfo.xml /app/share/metainfo/io.github.jmalcolm137.LadybirdSDE.metainfo.xml",
+                "install -Dm644 io.github.jmalcolm137.LadybirdSDE.png /app/share/icons/hicolor/48x48/apps/io.github.jmalcolm137.LadybirdSDE.png",
+                "install -Dm644 brand-banner.png /app/share/res/graphics/brand-banner.png",
+                "install -Dm644 brand-banner-2x.png /app/share/res/graphics/brand-banner-2x.png"
+            ],
+            "license-files": [
+                "LICENSE"
+            ]
+        },
+        {
             "name": "Ladybird",
             "buildsystem": "cmake-ninja",
             "sources": [
@@ -846,40 +888,6 @@
                 "-DLADYBIRD_ENABLE_LTO=OFF",
                 "-DENABLE_INSTALL_FREEDESKTOP_FILES=OFF",
                 "-DCMAKE_INSTALL_LIBDIR=lib/ladybird"
-            ]
-        },
-        {
-            "name": "ladybird-sde-integration",
-            "buildsystem": "simple",
-            "sources": [
-                {
-                    "type": "file",
-                    "path": "sde/io.github.jmalcolm137.LadybirdSDE.desktop"
-                },
-                {
-                    "type": "file",
-                    "path": "sde/io.github.jmalcolm137.LadybirdSDE.metainfo.xml"
-                },
-                {
-                    "type": "file",
-                    "path": "../../../Base/res/icons/48x48/app-browser.png",
-                    "dest-filename": "io.github.jmalcolm137.LadybirdSDE.png"
-                },
-                {
-                    "type": "file",
-                    "path": "sde/brand-banner.png"
-                },
-                {
-                    "type": "file",
-                    "path": "sde/brand-banner-2x.png"
-                }
-            ],
-            "build-commands": [
-                "install -Dm644 io.github.jmalcolm137.LadybirdSDE.desktop /app/share/applications/io.github.jmalcolm137.LadybirdSDE.desktop",
-                "install -Dm644 io.github.jmalcolm137.LadybirdSDE.metainfo.xml /app/share/metainfo/io.github.jmalcolm137.LadybirdSDE.metainfo.xml",
-                "install -Dm644 io.github.jmalcolm137.LadybirdSDE.png /app/share/icons/hicolor/48x48/apps/io.github.jmalcolm137.LadybirdSDE.png",
-                "install -Dm644 brand-banner.png /app/share/res/graphics/brand-banner.png",
-                "install -Dm644 brand-banner-2x.png /app/share/res/graphics/brand-banner-2x.png"
             ]
         }
     ]
