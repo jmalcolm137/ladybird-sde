@@ -998,13 +998,15 @@ void EngineServer::wire_tab(Tab& tab)
 
     // The engine withdraws unanswered prompts when the page goes away. Drop the matching callbacks; the engine
     // settles them itself with PromptOutcome::Ignored.
-    tab.view->on_cancel_permission_prompt = [this, tab_id](WebView::PermissionPromptRequest const& request) {
+    tab.view->on_cancel_permission_prompts = [this, tab_id](ReadonlySpan<WebView::PermissionPromptRequest> requests) {
         auto* tab = tab_for_id(tab_id);
         if (!tab)
             return;
-        tab->pending_permissions.remove_all_matching([&](auto&, auto& value) {
-            return value.request.is_same_request_as(request);
-        });
+        for (auto const& request : requests) {
+            tab->pending_permissions.remove_all_matching([&](auto&, auto& value) {
+                return value.request.is_same_request_as(request);
+            });
+        }
     };
 
     tab.view->on_request_file_picker = [this, tab_id](Web::HTML::FileFilter const& filters, Web::HTML::AllowMultipleFiles multiple) {
@@ -1012,9 +1014,19 @@ void EngineServer::wire_tab(Tab& tab)
             send_file_picker_request(*tab, filters, multiple);
     };
 
-    tab.view->on_request_select_dropdown = [this, tab_id](Gfx::IntPoint position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) {
+    tab.view->on_request_select_dropdown = [this, tab_id](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
         if (auto* tab = tab_for_id(tab_id))
-            send_select_dropdown(*tab, position, minimum_width, items);
+            send_select_dropdown(*tab, request_id, select_rect, item_font_size, items);
+    };
+
+    tab.view->on_close_select_dropdown = [this, tab_id] {
+        auto* tab = tab_for_id(tab_id);
+        if (!tab)
+            return;
+        JsonObject event;
+        event.set("type"sv, "select_dropdown_close"sv);
+        event.set("tab"sv, tab->id);
+        send_event(move(event));
     };
 }
 
@@ -2755,7 +2767,7 @@ void EngineServer::handle_file_picker_response(u64 tab_id, JsonObject const& com
     tab->view->file_picker_closed(move(selected_files));
 }
 
-void EngineServer::send_select_dropdown(Tab& tab, Gfx::IntPoint position, i32 minimum_width, Vector<Web::HTML::SelectItem> const& items)
+void EngineServer::send_select_dropdown(Tab& tab, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> const& items)
 {
     auto option_to_json = [](Web::HTML::SelectItemOption const& option) {
         JsonObject object;
@@ -2780,6 +2792,14 @@ void EngineServer::send_select_dropdown(Tab& tab, Gfx::IntPoint position, i32 mi
             object.set("group"sv, group.label.to_utf8());
             object.set("items"sv, move(group_items));
             serialized_items.must_append(move(object));
+        } else if (item.has<Web::HTML::DataListSuggestion>()) {
+            auto const& suggestion = item.get<Web::HTML::DataListSuggestion>();
+            JsonObject object;
+            object.set("id"sv, static_cast<u64>(suggestion.id));
+            object.set("label"sv, suggestion.value.to_utf8());
+            object.set("selected"sv, suggestion.highlighted);
+            object.set("disabled"sv, false);
+            serialized_items.must_append(move(object));
         } else {
             JsonObject object;
             object.set("separator"sv, true);
@@ -2788,12 +2808,20 @@ void EngineServer::send_select_dropdown(Tab& tab, Gfx::IntPoint position, i32 mi
     }
 
     auto scale = max(tab.device_pixel_ratio, 1);
+    auto x = select_rect.x() / scale;
+    auto y = select_rect.y() / scale;
+    auto width = select_rect.width() / scale;
+    auto height = select_rect.height() / scale;
     JsonObject event;
     event.set("type"sv, "select_dropdown"sv);
     event.set("tab"sv, tab.id);
-    event.set("x"sv, position.x() / scale);
-    event.set("y"sv, position.y() / scale);
-    event.set("min_width"sv, minimum_width / scale);
+    event.set("request"sv, request_id);
+    event.set("x"sv, x);
+    event.set("y"sv, y);
+    event.set("width"sv, width);
+    event.set("height"sv, height);
+    event.set("min_width"sv, width);
+    event.set("item_font_size"sv, static_cast<double>(item_font_size));
     event.set("items"sv, move(serialized_items));
     send_event(move(event));
 }
@@ -2804,11 +2832,14 @@ void EngineServer::handle_select_dropdown_closed(u64 tab_id, JsonObject const& c
     if (!tab)
         return;
 
+    auto request_id = command.get_u64("request"sv);
+    if (!request_id.has_value())
+        return;
     auto selected = command.get_u64("selected"sv);
     if (selected.has_value())
-        tab->view->select_dropdown_closed(static_cast<u32>(*selected));
+        tab->view->select_dropdown_closed(*request_id, static_cast<u32>(*selected));
     else
-        tab->view->select_dropdown_closed({});
+        tab->view->select_dropdown_closed(*request_id, {});
 }
 
 JsonObject EngineServer::download_to_json(WebView::FileDownloader::Download const& download)

@@ -1718,13 +1718,21 @@ void BrowserTab::add_select_dropdown_items(GUI::Menu& menu, JsonArray const& ite
     }
 }
 
-void BrowserTab::show_select_dropdown(Gfx::IntPoint position, i32 minimum_width, JsonArray const& items)
+void BrowserTab::show_select_dropdown(u64 request_id, Gfx::IntPoint position, i32 minimum_width, JsonArray const& items)
 {
     ensure_chrome_built();
+    if (m_select_dropdown_request_id.has_value()) {
+        m_select_dropdown_request_id.clear();
+        m_selected_select_item.clear();
+        if (m_select_dropdown)
+            m_select_dropdown->dismiss();
+    }
+
     auto menu = GUI::Menu::construct("Select Dropdown"_string);
     menu->set_minimum_width(minimum_width);
     add_select_dropdown_items(*menu, items);
 
+    m_select_dropdown_request_id = request_id;
     m_selected_select_item.clear();
     m_select_dropdown_visible = false;
     menu->on_visibility_change = [this](bool visible) {
@@ -1737,15 +1745,28 @@ void BrowserTab::show_select_dropdown(Gfx::IntPoint position, i32 minimum_width,
 
         m_select_dropdown_visible = false;
         auto selected = m_selected_select_item;
+        auto request_id = m_select_dropdown_request_id;
         m_selected_select_item.clear();
-        if (is_attached())
-            m_engine.select_dropdown_closed(m_tab_id, selected);
+        m_select_dropdown_request_id.clear();
+        if (request_id.has_value() && is_attached())
+            m_engine.select_dropdown_closed(m_tab_id, *request_id, selected);
     };
 
     m_select_dropdown = menu;
     // Screen coordinates, like every other Menu::popup() caller.
     auto popup_position = m_web_view->screen_relative_rect().location().translated(position.x(), position.y());
     m_select_dropdown->popup(popup_position);
+}
+
+void BrowserTab::close_select_dropdown()
+{
+    if (!m_select_dropdown_request_id.has_value())
+        return;
+    m_select_dropdown_request_id.clear();
+    m_selected_select_item.clear();
+    m_select_dropdown_visible = false;
+    if (m_select_dropdown)
+        m_select_dropdown->dismiss();
 }
 
 }

@@ -110,7 +110,7 @@ public:
     void paste_confirmation_response(u64 tab_id, u64 request_id, bool accepted);
     void file_picker_response(u64 tab_id, String const& path);
     void file_picker_response(u64 tab_id, Vector<String> const& paths);
-    void select_dropdown_closed(u64 tab_id, Optional<u32> selected);
+    void select_dropdown_closed(u64 tab_id, u64 request_id, Optional<u32> selected);
     void download_action(StringView action, u64 id, bool private_session = false);
     void window_geometry(u64 session_window_id, Gfx::IntPoint position, Gfx::IntSize size, bool maximized);
     void close_window(u64 session_window_id, u64 active_tab_index);

@@ -1229,11 +1229,12 @@ void EngineClient::file_picker_response(u64 tab_id, String const& path)
     send(event);
 }
 
-void EngineClient::select_dropdown_closed(u64 tab_id, Optional<u32> selected)
+void EngineClient::select_dropdown_closed(u64 tab_id, u64 request_id, Optional<u32> selected)
 {
     JsonObject event;
     event.set("type"sv, "select_dropdown_closed"sv);
     event.set("tab"sv, tab_id);
+    event.set("request"sv, request_id);
     if (selected.has_value())
         event.set("selected"sv, static_cast<u64>(*selected));
     send(event);

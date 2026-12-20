@@ -293,7 +293,7 @@ private:
     void send_processes();
     void send_view_preferences();
     void send_file_picker_request(Tab&, Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles);
-    void send_select_dropdown(Tab&, Gfx::IntPoint, i32 minimum_width, Vector<Web::HTML::SelectItem> const&);
+    void send_select_dropdown(Tab&, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> const&);
     void send_downloads();
     void send_download_event(StringView type, WebView::FileDownloader::Download const&);
     void send_session_plan();

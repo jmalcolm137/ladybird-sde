@@ -140,7 +140,8 @@ public:
     void show_file_picker(bool multiple, JsonArray const& filters);
     void set_permission_summary_provider(Function<String(String const&)> provider) { m_permission_summary_provider = move(provider); }
     void set_forget_permissions_handler(Function<void(String const&)> handler) { m_forget_permissions_handler = move(handler); }
-    void show_select_dropdown(Gfx::IntPoint position, i32 minimum_width, JsonArray const& items);
+    void show_select_dropdown(u64 request_id, Gfx::IntPoint position, i32 minimum_width, JsonArray const& items);
+    void close_select_dropdown();
     void start_drag(JsonArray items);
 
     String const& display_title() const { return m_title; }
@@ -264,6 +265,7 @@ private:
     u64 m_autocomplete_request_id { 0 };
     bool m_autocomplete_visible { false };
     Optional<u32> m_selected_select_item;
+    Optional<u64> m_select_dropdown_request_id;
     double m_zoom_level { 1.0 };
     bool m_select_dropdown_visible { false };
     bool m_location_edited { false };

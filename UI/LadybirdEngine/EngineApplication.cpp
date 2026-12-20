@@ -309,7 +309,7 @@ static void open_with_system(ByteString const& path)
         warnln("LadybirdEngine: could not open '{}': {}", path, result.error());
 }
 
-Optional<WebView::ViewImplementation&> EngineApplication::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const*) const
+Optional<WebView::ViewImplementation&> EngineApplication::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const*, WebView::Application::MayBePrivate) const
 {
     if (!m_open_blank_new_tab_handler)
         return {};

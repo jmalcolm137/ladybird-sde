@@ -1545,11 +1545,16 @@ void BrowserWindow::handle_engine_tab_event(JsonObject const& event, u64 tab_id)
         auto filters = event.get_array("filters"sv);
         tab->show_file_picker(multiple, filters.has_value() ? *filters : JsonArray {});
     } else if (type == "select_dropdown"sv) {
+        auto request_id = event.get_u64("request"sv);
         auto x = event.get_i64("x"sv).value_or(0);
         auto y = event.get_i64("y"sv).value_or(0);
         auto minimum_width = static_cast<i32>(event.get_i64("min_width"sv).value_or(0));
-        if (auto items = event.get_array("items"sv); items.has_value())
-            tab->show_select_dropdown({ static_cast<int>(x), static_cast<int>(y) }, minimum_width, *items);
+        if (request_id.has_value()) {
+            if (auto items = event.get_array("items"sv); items.has_value())
+                tab->show_select_dropdown(*request_id, { static_cast<int>(x), static_cast<int>(y) }, minimum_width, *items);
+        }
+    } else if (type == "select_dropdown_close"sv) {
+        tab->close_select_dropdown();
     } else if (type == "history"sv) {
         tab->set_history(event.get_bool("can_go_back"sv).value_or(false), event.get_bool("can_go_forward"sv).value_or(false));
         if (active_tab() == tab)
