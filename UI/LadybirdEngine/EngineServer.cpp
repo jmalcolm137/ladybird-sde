@@ -1862,18 +1862,10 @@ void EngineServer::handle_clipboard_copy(u64 tab_id, bool cut)
     if (!tab)
         return;
 
-    auto promise = cut ? tab->view->cut_selected_text() : tab->view->selected_text();
-    promise->when_resolved([weak_this = make_weak_ptr(), tab_id](ByteString& text) {
-        auto* self = weak_this.ptr();
-        if (!self || text.is_empty())
-            return;
-
-        JsonObject event;
-        event.set("type"sv, "clipboard"sv);
-        event.set("tab"sv, tab_id);
-        event.set("text"sv, text.view());
-        self->send_event(move(event));
-    });
+    if (cut)
+        tab->view->cut_selection();
+    else
+        tab->view->copy_selection();
 }
 
 void EngineServer::handle_paste(u64 tab_id, JsonObject const& command)
