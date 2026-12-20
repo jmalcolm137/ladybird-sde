@@ -17,6 +17,7 @@ fn compile(program: &str) -> Result<String, String> {
         has_bmi1: false,
         has_popcnt: false,
         has_sse4_2: false,
+        has_lse: false,
         enable_assertions: true,
         profiling: false,
         profile: flapc::Profile::JavaScript,

@@ -17,8 +17,9 @@ use libjs_rust::api::{DeferGc, Gc, GcRefCell, MarkedVec, Realm, Trace, Value, Vm
 use crate::bindings::conversions::FromJs;
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::file_system::file_system_writable_file_stream::FileSystemWritableFileStream;
 use crate::streams::abstract_operations::is_non_negative_number;
 use crate::streams::algorithms::{AbortAlgorithm, CloseAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm};
@@ -146,9 +147,9 @@ impl WritableStream {
         self.this.get().expect("a stream knows its cell once it is allocated")
     }
 
-    /// The context of the realm of the stream.
-    pub(crate) fn context<'vm>(&self, vm: &'vm Vm) -> CallContext<'vm> {
-        CallContext::new(vm, self.realm())
+    /// Runs the steps with a context of the realm of the stream.
+    pub(crate) fn with_context<R>(&self, vm: &Vm, steps: impl for<'w> FnOnce(&BrandedCallContext<'w>) -> R) -> R {
+        with_call_context(vm, self.realm(), steps)
     }
 
     pub(crate) fn state(&self) -> WritableStreamState {
@@ -231,7 +232,7 @@ impl WritableStream {
     // https://streams.spec.whatwg.org/#writablestream-set-up
     pub(crate) fn set_up(
         this: Ref<Self>,
-        cx: &CallContext,
+        cx: &BrandedCallContext<'_>,
         write_algorithm: WriteAlgorithm,
         close_algorithm_wrapper: CloseAlgorithm,
         abort_algorithm_wrapper: AbortAlgorithm,
@@ -328,9 +329,12 @@ impl Transferable for WritableStream {
     }
 
     // https://streams.spec.whatwg.org/#ref-for-transfer-steps①
-    fn transfer_steps(this: &Ref<Self>, cx: &CallContext, data_holder: &mut TransferDataWriter) -> WebIdlResult<()> {
+    fn transfer_steps(
+        this: &Ref<Self>,
+        cx: &BrandedCallContext<'_>,
+        data_holder: &mut TransferDataWriter,
+    ) -> WebIdlResult<()> {
         let this = *this;
-        let cx: &CallContext = cx;
         with_temporary_execution_context_and_callbacks(cx.realm(), || {
             // 1. If ! IsWritableStreamLocked(value) is true, throw a "DataCloneError" DOMException.
             if is_writable_stream_locked(this) {
@@ -364,8 +368,10 @@ impl Transferable for WritableStream {
     }
 
     // https://streams.spec.whatwg.org/#ref-for-transfer-receiving-steps①
-    fn transfer_receiving_steps(cx: &CallContext, data_holder: &mut TransferDataReader) -> WebIdlResult<Ref<Self>> {
-        let cx: &CallContext = cx;
+    fn transfer_receiving_steps(
+        cx: &BrandedCallContext<'_>,
+        data_holder: &mut TransferDataReader,
+    ) -> WebIdlResult<Ref<Self>> {
         with_temporary_execution_context_and_callbacks(cx.realm(), || {
             let value = Self::allocate(cx.vm(), cx.realm());
 
@@ -383,7 +389,7 @@ impl Transferable for WritableStream {
 
 // https://streams.spec.whatwg.org/#acquire-writable-stream-default-writer
 pub(crate) fn acquire_writable_stream_default_writer(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<WritableStream>,
 ) -> WebIdlResult<Ref<WritableStreamDefaultWriter>> {
     // 1. Let writer be a new WritableStreamDefaultWriter.
@@ -399,7 +405,7 @@ pub(crate) fn acquire_writable_stream_default_writer(
 // https://streams.spec.whatwg.org/#create-writable-stream
 #[allow(clippy::too_many_arguments, reason = "the abstract operation takes these arguments")]
 pub(crate) fn create_writable_stream(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     start_algorithm: StartAlgorithm,
     write_algorithm: WriteAlgorithm,
     close_algorithm: CloseAlgorithm,
@@ -468,7 +474,7 @@ pub(crate) fn is_writable_stream_locked(stream: Ref<WritableStream>) -> bool {
 
 // https://streams.spec.whatwg.org/#set-up-writable-stream-default-writer
 pub(crate) fn set_up_writable_stream_default_writer(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     writer: Ref<WritableStreamDefaultWriter>,
     stream: Ref<WritableStream>,
 ) -> WebIdlResult<()> {
@@ -551,7 +557,11 @@ pub(crate) fn set_up_writable_stream_default_writer(
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-abort
-pub(crate) fn writable_stream_abort(cx: &CallContext, stream: Ref<WritableStream>, reason: Value) -> StoredPromise {
+pub(crate) fn writable_stream_abort(
+    cx: &BrandedCallContext<'_>,
+    stream: Ref<WritableStream>,
+    reason: Value,
+) -> StoredPromise {
     let vm = cx.vm();
     let realm = cx.realm();
     let mut reason = reason;
@@ -617,7 +627,7 @@ pub(crate) fn writable_stream_abort(cx: &CallContext, stream: Ref<WritableStream
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-close
-pub(crate) fn writable_stream_close(cx: &CallContext, stream: Ref<WritableStream>) -> StoredPromise {
+pub(crate) fn writable_stream_close(cx: &BrandedCallContext<'_>, stream: Ref<WritableStream>) -> StoredPromise {
     let vm = cx.vm();
     let realm = cx.realm();
 
@@ -672,7 +682,10 @@ pub(crate) fn writable_stream_close(cx: &CallContext, stream: Ref<WritableStream
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-add-write-request
-pub(crate) fn writable_stream_add_write_request(cx: &CallContext, stream: Ref<WritableStream>) -> StoredPromise {
+pub(crate) fn writable_stream_add_write_request(
+    cx: &BrandedCallContext<'_>,
+    stream: Ref<WritableStream>,
+) -> StoredPromise {
     // 1. Assert: ! IsWritableStreamLocked(stream) is true.
     assert!(is_writable_stream_locked(stream));
 
@@ -697,7 +710,11 @@ pub(crate) fn writable_stream_close_queued_or_in_flight(stream: Ref<WritableStre
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-deal-with-rejection
-pub(crate) fn writable_stream_deal_with_rejection(cx: &CallContext, stream: Ref<WritableStream>, error: Value) {
+pub(crate) fn writable_stream_deal_with_rejection(
+    cx: &BrandedCallContext<'_>,
+    stream: Ref<WritableStream>,
+    error: Value,
+) {
     // 1. Let state be stream.[[state]].
     let state = stream.state();
 
@@ -718,7 +735,7 @@ pub(crate) fn writable_stream_deal_with_rejection(cx: &CallContext, stream: Ref<
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-finish-erroring
-pub(crate) fn writable_stream_finish_erroring(cx: &CallContext, stream: Ref<WritableStream>) {
+pub(crate) fn writable_stream_finish_erroring(cx: &BrandedCallContext<'_>, stream: Ref<WritableStream>) {
     let vm = cx.vm();
 
     // 1. Assert: stream.[[state]] is "erroring".
@@ -969,7 +986,10 @@ pub(crate) fn writable_stream_mark_first_write_request_in_flight(vm: &Vm, stream
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-reject-close-and-closed-promise-if-needed
-pub(crate) fn writable_stream_reject_close_and_closed_promise_if_needed(cx: &CallContext, stream: Ref<WritableStream>) {
+pub(crate) fn writable_stream_reject_close_and_closed_promise_if_needed(
+    cx: &BrandedCallContext<'_>,
+    stream: Ref<WritableStream>,
+) {
     let vm = cx.vm();
 
     // 1. Assert: stream.[[state]] is "errored".
@@ -1003,7 +1023,7 @@ pub(crate) fn writable_stream_reject_close_and_closed_promise_if_needed(cx: &Cal
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-start-erroring
-pub(crate) fn writable_stream_start_erroring(cx: &CallContext, stream: Ref<WritableStream>, reason: Value) {
+pub(crate) fn writable_stream_start_erroring(cx: &BrandedCallContext<'_>, stream: Ref<WritableStream>, reason: Value) {
     // 1. Assert: stream.[[storedError]] is undefined.
     assert!(stream.stored_error().is_undefined());
 
@@ -1036,7 +1056,11 @@ pub(crate) fn writable_stream_start_erroring(cx: &CallContext, stream: Ref<Writa
 }
 
 // https://streams.spec.whatwg.org/#writable-stream-update-backpressure
-pub(crate) fn writable_stream_update_backpressure(cx: &CallContext, stream: Ref<WritableStream>, backpressure: bool) {
+pub(crate) fn writable_stream_update_backpressure(
+    cx: &BrandedCallContext<'_>,
+    stream: Ref<WritableStream>,
+    backpressure: bool,
+) {
     let vm = cx.vm();
 
     // 1. Assert: stream.[[state]] is "writable".

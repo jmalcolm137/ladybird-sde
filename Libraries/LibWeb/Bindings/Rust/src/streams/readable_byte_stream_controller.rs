@@ -21,7 +21,7 @@ use crate::bindings::conversions::{ArrayBufferView, BufferSource};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::streams::abstract_operations::{
     can_copy_data_block_bytes_buffer, can_transfer_array_buffer, transfer_array_buffer,
 };
@@ -255,7 +255,7 @@ impl ReadableByteStreamController {
     }
 
     // https://streams.spec.whatwg.org/#rbs-controller-private-cancel
-    pub(crate) fn cancel_steps(this: Ref<Self>, cx: &CallContext, reason: Value) -> StoredPromise {
+    pub(crate) fn cancel_steps(this: Ref<Self>, cx: &BrandedCallContext<'_>, reason: Value) -> StoredPromise {
         // 1. Perform ! ReadableByteStreamControllerClearPendingPullIntos(this).
         readable_byte_stream_controller_clear_pending_pull_intos(cx.vm(), this);
 
@@ -268,7 +268,9 @@ impl ReadableByteStreamController {
             .borrow()
             .clone()
             .expect("a controller that is canceled has a cancel algorithm");
-        let result = cancel_algorithm.run(&this.stream().context(cx.vm()), reason);
+        let result = this
+            .stream()
+            .with_context(cx.vm(), |cx| cancel_algorithm.run(cx, reason));
 
         // 4. Perform ! ReadableByteStreamControllerClearAlgorithms(this).
         readable_byte_stream_controller_clear_algorithms(this);
@@ -278,7 +280,7 @@ impl ReadableByteStreamController {
     }
 
     // https://streams.spec.whatwg.org/#rbs-controller-private-pull
-    pub(crate) fn pull_steps(this: Ref<Self>, cx: &CallContext, read_request: ReadRequest) {
+    pub(crate) fn pull_steps(this: Ref<Self>, cx: &BrandedCallContext<'_>, read_request: ReadRequest) {
         let vm = cx.vm();
 
         // 1. Let stream be this.[[stream]].
@@ -372,7 +374,7 @@ impl ReadableByteStreamController {
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-call-pull-if-needed
 pub(crate) fn readable_byte_stream_controller_call_pull_if_needed(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
 ) {
     // 1. Let shouldPull be ! ReadableByteStreamControllerShouldCallPull(controller).
@@ -404,7 +406,7 @@ pub(crate) fn readable_byte_stream_controller_call_pull_if_needed(
         .borrow()
         .clone()
         .expect("a controller that should pull has a pull algorithm");
-    let pull_promise = pull_algorithm.run(&controller.stream().context(cx.vm()));
+    let pull_promise = controller.stream().with_context(cx.vm(), |cx| pull_algorithm.run(cx));
 
     pull_promise.react(
         cx.vm(),
@@ -458,7 +460,7 @@ pub(crate) fn readable_byte_stream_controller_clear_pending_pull_intos(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-close
 pub(crate) fn readable_byte_stream_controller_close(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
 ) -> WebIdlResult<()> {
     // 1. Let stream be controller.[[stream]].
@@ -512,7 +514,7 @@ pub(crate) fn readable_byte_stream_controller_close(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-commit-pull-into-descriptor
 pub(crate) fn readable_byte_stream_controller_commit_pull_into_descriptor(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<ReadableStream>,
     pull_into_descriptor: PullIntoDescriptorRef,
 ) {
@@ -560,7 +562,7 @@ pub(crate) fn readable_byte_stream_controller_commit_pull_into_descriptor(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-convert-pull-into-descriptor
 pub(crate) fn readable_byte_stream_controller_convert_pull_into_descriptor(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     pull_into_descriptor: PullIntoDescriptorRef,
 ) -> Value {
     let vm = cx.vm();
@@ -597,7 +599,7 @@ pub(crate) fn readable_byte_stream_controller_convert_pull_into_descriptor(
 }
 
 fn readable_byte_stream_controller_enqueue_transferred_buffer(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     transferred_buffer: Gc<ArrayBuffer>,
     byte_offset: u64,
@@ -732,7 +734,7 @@ fn readable_byte_stream_controller_enqueue_transferred_buffer(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue
 pub(crate) fn readable_byte_stream_controller_enqueue(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     chunk: ArrayBufferView,
 ) -> WebIdlResult<()> {
@@ -782,7 +784,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue(
 /// ReadableByteStreamControllerEnqueue with a chunk of the bytes, for C++ that enqueues bytes it received,
 /// https://streams.spec.whatwg.org/#readable-byte-stream-controller-enqueue
 pub(crate) fn readable_byte_stream_controller_enqueue_native_bytes(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     bytes: &[u8],
 ) -> WebIdlResult<()> {
@@ -823,7 +825,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue_chunk_to_queue(
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerenqueueclonedchunktoqueue
 pub(crate) fn readable_byte_stream_controller_enqueue_cloned_chunk_to_queue(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     buffer: Gc<ArrayBuffer>,
     byte_offset: u64,
@@ -851,7 +853,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue_cloned_chunk_to_queue(
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerenqueuedetachedpullintotoqueue
 pub(crate) fn readable_byte_stream_controller_enqueue_detached_pull_into_to_queue(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     pull_into_descriptor: PullIntoDescriptorRef,
 ) -> WebIdlResult<()> {
@@ -878,7 +880,7 @@ pub(crate) fn readable_byte_stream_controller_enqueue_detached_pull_into_to_queu
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-error
 pub(crate) fn readable_byte_stream_controller_error(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     error: Value,
 ) {
@@ -1067,7 +1069,7 @@ pub(crate) fn readable_byte_stream_controller_fill_pull_into_descriptor_from_que
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerfillreadrequestfromqueue
 pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     read_request: ReadRequest,
 ) {
@@ -1111,7 +1113,7 @@ pub(crate) fn readable_byte_stream_controller_fill_read_request_from_queue(
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollergetbyobrequest
 pub(crate) fn readable_byte_stream_controller_get_byob_request(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
 ) -> Option<Ref<ReadableStreamBYOBRequest>> {
     let vm = cx.vm();
@@ -1179,7 +1181,7 @@ pub(crate) fn readable_byte_stream_controller_get_desired_size(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-handle-queue-drain
 pub(crate) fn readable_byte_stream_controller_handle_queue_drain(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
 ) {
     let stream = controller.stream();
@@ -1255,7 +1257,7 @@ pub(crate) fn readable_byte_stream_controller_process_pull_into_descriptors_usin
 
 // https://streams.spec.whatwg.org/#abstract-opdef-readablebytestreamcontrollerprocessreadrequestsusingqueue
 pub(crate) fn readable_byte_stream_controller_process_read_requests_using_queue(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
 ) {
     // 1. Let reader be controller.[[stream]].[[reader]].
@@ -1284,7 +1286,7 @@ pub(crate) fn readable_byte_stream_controller_process_read_requests_using_queue(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-pull-into
 pub(crate) fn readable_byte_stream_controller_pull_into(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     view: ArrayBufferView,
     min: u64,
@@ -1452,7 +1454,7 @@ pub(crate) fn readable_byte_stream_controller_pull_into(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-respond
 pub(crate) fn readable_byte_stream_controller_respond(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     bytes_written: u64,
 ) -> WebIdlResult<()> {
@@ -1504,7 +1506,7 @@ pub(crate) fn readable_byte_stream_controller_respond(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-respond-in-closed-state
 pub(crate) fn readable_byte_stream_controller_respond_in_closed_state(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     first_descriptor: PullIntoDescriptorRef,
 ) {
@@ -1550,7 +1552,7 @@ pub(crate) fn readable_byte_stream_controller_respond_in_closed_state(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-respond-in-readable-state
 pub(crate) fn readable_byte_stream_controller_respond_in_readable_state(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     bytes_written: u64,
     pull_into_descriptor: PullIntoDescriptorRef,
@@ -1638,7 +1640,7 @@ pub(crate) fn readable_byte_stream_controller_respond_in_readable_state(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-respond-internal
 pub(crate) fn readable_byte_stream_controller_respond_internal(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     bytes_written: u64,
 ) -> WebIdlResult<()> {
@@ -1683,7 +1685,7 @@ pub(crate) fn readable_byte_stream_controller_respond_internal(
 
 // https://streams.spec.whatwg.org/#readable-byte-stream-controller-respond-with-new-view
 pub(crate) fn readable_byte_stream_controller_respond_with_new_view(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<ReadableByteStreamController>,
     view: ArrayBufferView,
 ) -> WebIdlResult<()> {
@@ -1826,7 +1828,7 @@ pub(crate) fn readable_byte_stream_controller_should_call_pull(controller: Ref<R
 // https://streams.spec.whatwg.org/#set-up-readable-byte-stream-controller
 #[allow(clippy::too_many_arguments, reason = "the abstract operation takes these arguments")]
 pub(crate) fn set_up_readable_byte_stream_controller(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<ReadableStream>,
     controller: Ref<ReadableByteStreamController>,
     start_algorithm: StartAlgorithm,

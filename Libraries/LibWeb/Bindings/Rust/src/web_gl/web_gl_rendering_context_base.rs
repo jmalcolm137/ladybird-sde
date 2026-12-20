@@ -40,10 +40,10 @@ use super::web_gl_shader::WebGLShader;
 use super::web_gl_shader_precision_format::WebGLShaderPrecisionFormat;
 use super::web_gl_texture::WebGLTexture;
 use super::web_gl_uniform_location::WebGLUniformLocation;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::interface::Ref;
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
-use crate::bindings::{CallContext, WebIdlResult};
 use crate::html::offscreen_canvas::OffscreenCanvas;
 
 /// The union (HTMLCanvasElement or OffscreenCanvas) of the canvas attributes of the contexts of a canvas.
@@ -482,6 +482,7 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         };
         self.proxy.compile_shader(shader_handle);
+        shader.note_compile(self.proxy.flush_publishing_recorded_commands());
         Ok(())
     }
 
@@ -950,7 +951,7 @@ impl<V: Version> RenderingContext<V> {
 
     pub(crate) fn get_attached_shaders<'vm>(
         &self,
-        cx: &CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
         program: Ref<WebGLProgram>,
     ) -> WebIdlResult<Option<MarkedVec<'vm, Ref<WebGLShader>>>> {
         if self.handle_of_program_or_shader(program).is_none() {
@@ -1194,7 +1195,7 @@ impl<V: Version> RenderingContext<V> {
             return Ok(());
         };
         self.proxy.link_program(program_handle);
-        program.note_link();
+        program.note_link(self.proxy.flush_publishing_recorded_commands());
         Ok(())
     }
 

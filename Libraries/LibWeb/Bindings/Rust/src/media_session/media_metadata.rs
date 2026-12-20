@@ -22,7 +22,7 @@ use crate::bindings::environment_settings_object::current_settings_object;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, wrap};
 use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::domurl::url_input;
 use crate::media_session::chapter_information::{ChapterInformation, ChapterInformationInit};
 use crate::media_session::media_session::MediaSession;
@@ -36,7 +36,7 @@ pub(crate) struct MediaImage {
 }
 
 impl MediaImage {
-    fn into_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn into_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         // NB: The generated bindings convert the dictionary, which a build of the crate on its own leaves out.
         #[cfg(web_idl_bindings)]
         return ToJs::to_js(self, cx);
@@ -106,7 +106,11 @@ pub(crate) fn convert_artwork(vm: &Vm, input: &[MediaImage]) -> WebIdlResult<Vec
 }
 
 /// A frozen array of the images, converted to JavaScript objects, which are frozen too if `freeze_images`.
-pub(crate) fn frozen_array_of_images(cx: &CallContext, images: &[MediaImage], freeze_images: bool) -> Gc<Object> {
+pub(crate) fn frozen_array_of_images(
+    cx: &BrandedCallContext<'_>,
+    images: &[MediaImage],
+    freeze_images: bool,
+) -> Gc<Object> {
     let vm = cx.vm();
     let values = MarkedVec::with_capacity(vm, images.len());
     for image in images {
@@ -140,7 +144,7 @@ impl WorldArrays {
     pub(crate) fn get_or_create(
         &self,
         cx: &BrandedCallContext<'_>,
-        create: impl FnOnce(&CallContext) -> Gc<Object>,
+        create: impl FnOnce(&BrandedCallContext<'_>) -> Gc<Object>,
     ) -> Gc<Object> {
         let world = wrapper_world_of(cx.vm(), cx.realm());
         let existing = self

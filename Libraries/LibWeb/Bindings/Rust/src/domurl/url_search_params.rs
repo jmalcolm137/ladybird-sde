@@ -20,7 +20,7 @@ use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Ref, Wrappable, implementation_of};
 use crate::bindings::iterable::{IterationKind, PairIterable};
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 
 /// The union (sequence<sequence<USVString>> or record<USVString, USVString> or USVString) of
 /// DOMURL/URLSearchParams.idl, whose members the bindings convert.
@@ -56,10 +56,16 @@ fn code_units(string: &UsvString) -> impl Iterator<Item = u16> + '_ {
 
 // https://url.spec.whatwg.org/#concept-urlencoded-string-parser
 pub(crate) fn parse_query(input: &str) -> Vec<Tuple> {
-    form_urlencoded::parse(input.as_bytes())
-        .into_iter()
-        .map(|(name, value)| (UsvString::from_utf8(&name), UsvString::from_utf8(&value)))
-        .collect()
+    // NB: Collecting the parsed tuples in place would keep their allocation, which is grown by doubling and sized for
+    //     tuples of two Strings, three times the size of ours. The list lives as long as its URLSearchParams.
+    let parsed = form_urlencoded::parse(input.as_bytes());
+    let mut list = Vec::with_capacity(parsed.len());
+    list.extend(
+        parsed
+            .into_iter()
+            .map(|(name, value)| (UsvString::from_utf8(&name), UsvString::from_utf8(&value))),
+    );
+    list
 }
 
 impl URLSearchParams {
@@ -286,7 +292,7 @@ impl PairIterable for URLSearchParams {
     type Value = UsvString;
     type Target = Ref<URLSearchParams>;
 
-    fn iteration_target(_: &CallContext, wrapper: Gc<Object>, _: IterationKind) -> Self::Target {
+    fn iteration_target(_: &BrandedCallContext<'_>, wrapper: Gc<Object>, _: IterationKind) -> Self::Target {
         implementation_of(wrapper)
     }
 

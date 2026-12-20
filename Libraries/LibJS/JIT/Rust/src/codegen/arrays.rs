@@ -223,8 +223,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
         self.masm.move32(scratch, index);
-        self.masm
-            .store64(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+        self.store_value_in_cell(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
     }
 
     /// Puts the prototype of `object` in `dst`, or branches to `fail`
@@ -262,10 +261,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(in crate::codegen) fn emit_call_array_push(&mut self, node: NodeId) {
         let scratch = self.pinned.scratch;
         let (receiver, value, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
-        let saved = slow_path_saved_registers::<M>()
-            .without(output)
-            .iter()
-            .collect::<RegisterList<_>>();
+        let saved = self.registers_live_across_call(node);
         self.emit_save_registers(&saved);
         // NB: Either may be in the other's argument register.
         let arguments: [Gpr; 2] = [M::ARGUMENT_GPRS[0], M::ARGUMENT_GPRS[1]];

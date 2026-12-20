@@ -19,8 +19,9 @@ use crate::bindings::interface::{Ref, with_temporary_execution_context_and_callb
 use crate::bindings::promise::{
     exception_value, get_promise_for_wait_for_all, is_promise_fulfilled, queue_a_microtask,
 };
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, ReactionSteps, StoredPromise, StoredValue};
-use crate::bindings::{CallContext, Exception, MustNotThrow, WebIdlResult};
+use crate::bindings::{Exception, MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::streams::read_request::ReadRequest;
 use crate::streams::readable_stream::{
@@ -98,9 +99,9 @@ impl EmbedderValue for PipeTo {
 pub(crate) type PipeToRef = Gc<EmbedderCell<PipeTo>>;
 
 impl PipeTo {
-    /// The context of the realm of promise.
-    fn context<'vm>(&self, vm: &'vm Vm) -> CallContext<'vm> {
-        CallContext::new(vm, self.promise.realm())
+    /// Runs the steps with a context of the realm of promise.
+    fn with_context<R>(&self, vm: &Vm, steps: impl for<'w> FnOnce(&BrandedCallContext<'w>) -> R) -> R {
+        with_call_context(vm, self.promise.realm(), steps)
     }
 
     /// The reaction to the reader's and the writer's closed promises and to the rejection of the writer's ready
@@ -154,7 +155,7 @@ impl PipeTo {
     }
 
     /// Performs the action that the pipe shuts down with.
-    fn perform_action(this: PipeToRef, cx: &CallContext, action: ShutdownAction) -> StoredPromise {
+    fn perform_action(this: PipeToRef, cx: &BrandedCallContext<'_>, action: ShutdownAction) -> StoredPromise {
         let vm = cx.vm();
         match action {
             ShutdownAction::AbortDestination => writable_stream_abort(cx, this.destination, this.source.stored_error()),
@@ -266,7 +267,7 @@ impl PipeTo {
         with_temporary_execution_context_and_callbacks(this.promise.realm(), || match steps {
             ShutdownSteps::WithAction { action, original_error } => {
                 // 4. Let p be the result of performing action.
-                let promise = Self::perform_action(this, &this.context(vm), action);
+                let promise = this.with_context(vm, |cx| Self::perform_action(this, cx, action));
 
                 promise.react(
                     vm,
@@ -508,7 +509,7 @@ impl PipeTo {
 
 // https://streams.spec.whatwg.org/#readable-stream-pipe-to
 pub(crate) fn readable_stream_pipe_to(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     source: Ref<ReadableStream>,
     destination: Ref<WritableStream>,
     prevent_close: bool,
@@ -593,7 +594,7 @@ pub(crate) fn readable_stream_pipe_to(
                 Ok(Value::UNDEFINED)
             },
             0,
-            &PropertyKey::from_utf8(""),
+            const { &PropertyKey::from_constant_string("") },
             Some(cx.realm()),
             None,
             None,

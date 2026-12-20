@@ -58,6 +58,7 @@ fn compiler() -> Compiler {
         has_bmi1: false,
         has_popcnt: false,
         has_sse4_2: false,
+        has_lse: false,
         enable_assertions: false,
         profiling: false,
         profile: flapc::Profile::JavaScript,

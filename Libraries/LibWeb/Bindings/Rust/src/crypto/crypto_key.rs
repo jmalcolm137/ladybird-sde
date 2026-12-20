@@ -11,16 +11,18 @@ use core::cell::{Cell, RefCell};
 use ak::Utf16String;
 use libcrypto_rust::{HandleTag, KeyHandle, OkpCurve};
 use libjs_rust::api::{
-    Array, CellRoot, ErrorKind, ErrorType, Gc, GcRefCell, GcWeak, IntegrityLevel, MarkedVec, Must, Object,
-    PrimitiveString, PropertyKey, Trace, Value, Vm,
+    Array, CellRoot, ErrorKind, ErrorType, Gc, GcRefCell, IntegrityLevel, MarkedVec, Must, Object, PrimitiveString,
+    PropertyKey, Trace, Value, Vm,
 };
 
 use crate::bindings::conversions::create_uint8_array;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, create_dictionary_object};
+use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
-use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::{Exception, WebIdlResult};
+use crate::crypto::crypto_algorithms::hybrid_kem_kind_from_name;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -113,10 +115,13 @@ impl InternalAlgorithmData {
     }
 }
 
+/// The algorithm object that the wrapper of the key in a wrapper world returns, which is an object of that world. It
+/// keeps the realm of the object alive, and with it the world.
 #[derive(Trace)]
 struct CachedAlgorithmObject {
-    wrapper: GcWeak<Object>,
-    object: Gc<Object>,
+    #[gc(untraced)]
+    world: WrapperWorld,
+    object: StoredValue,
 }
 
 #[derive(Trace)]
@@ -141,7 +146,7 @@ fn create_key_algorithm_object(cx: &BrandedCallContext<'_>, name: &Utf16String) 
     let object = create_dictionary_object(cx);
     object.create_data_property_or_throw(
         cx.vm(),
-        &PropertyKey::from_utf8("name"),
+        const { &PropertyKey::from_constant_string("name") },
         Value::from_string(PrimitiveString::create(cx.vm(), name.clone())),
     )?;
     Ok(object)
@@ -188,7 +193,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             )?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("hash"),
+                const { &PropertyKey::from_constant_string("hash") },
                 Value::from_object(create_key_algorithm_object(cx, hash)?),
             )?;
             Ok(object)
@@ -206,7 +211,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             let object = create_key_algorithm_object(cx, name)?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("length"),
+                const { &PropertyKey::from_constant_string("length") },
                 Value::from_i32(i32::from(*length)),
             )?;
             Ok(object)
@@ -215,12 +220,12 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             let object = create_key_algorithm_object(cx, name)?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("hash"),
+                const { &PropertyKey::from_constant_string("hash") },
                 Value::from_object(create_key_algorithm_object(cx, hash)?),
             )?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("length"),
+                const { &PropertyKey::from_constant_string("length") },
                 Value::from_f64(f64::from(*length)),
             )?;
             Ok(object)
@@ -229,7 +234,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             let object = create_key_algorithm_object(cx, name)?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("length"),
+                const { &PropertyKey::from_constant_string("length") },
                 Value::from_f64(f64::from(*length)),
             )?;
             Ok(object)
@@ -312,28 +317,25 @@ impl CryptoKey {
     }
 
     pub(crate) fn algorithm<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
-        let wrapper = cx.vm().this_value().as_object();
-        self.cached_algorithm_objects
-            .borrow_mut(cx.vm())
-            .retain(|entry| entry.wrapper.get().is_some());
-
+        // NB: The key has one wrapper in each wrapper world, so the cache of each world is that of its wrapper.
+        let world = wrapper_world_of(cx.vm(), cx.realm());
         let cached_object = self
             .cached_algorithm_objects
             .borrow()
             .iter()
-            .find_map(|entry| (entry.wrapper.get() == Some(wrapper)).then_some(entry.object));
+            .find_map(|entry| (entry.world == world).then_some(entry.object));
         if let Some(object) = cached_object {
-            return Ok(Value::from_object(object).to_world_value(cx));
+            return Ok(object.load(cx));
         }
 
-        let object = create_algorithm_object(cx, &self.algorithm.borrow())?;
+        let object = StoredValue::from(Value::from_object(create_algorithm_object(
+            cx,
+            &self.algorithm.borrow(),
+        )?));
         self.cached_algorithm_objects
             .borrow_mut(cx.vm())
-            .push(CachedAlgorithmObject {
-                wrapper: GcWeak::new(cx.vm().heap(), wrapper),
-                object,
-            });
-        Ok(Value::from_object(object).to_world_value(cx))
+            .push(CachedAlgorithmObject { world, object });
+        Ok(object.load(cx))
     }
 
     pub(crate) fn usages<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
@@ -411,7 +413,7 @@ fn decode_identifier(
 impl Serializable for CryptoKey {
     fn serialization_steps(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -485,7 +487,10 @@ impl Serializable for CryptoKey {
         Ok(())
     }
 
-    fn deserialization_steps(cx: &CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Ref<Self>> {
+    fn deserialization_steps(
+        cx: &BrandedCallContext<'_>,
+        serialized: &mut SerializationReader,
+    ) -> WebIdlResult<Ref<Self>> {
         let for_storage = serialized.is_for_storage();
 
         // 1. Initialize the [[type]] internal slot of value to serialized.[[Type]].
@@ -576,12 +581,22 @@ impl Serializable for CryptoKey {
         ]
         .into_iter()
         .find_map(|(curve_name, curve)| (name == curve_name).then_some(curve));
+        let key_type = KEY_TYPE_VALUES[usize::from(r#type)];
+        let has_handle_of_another_type = match handle_tag {
+            HandleTag::HybridKemPublic => key_type != KeyType::Public,
+            HandleTag::HybridKemPrivate => key_type != KeyType::Private,
+            _ => false,
+        };
+        if has_handle_of_another_type {
+            return Err(data_clone_error(b"Invalid CryptoKey handle components"));
+        }
         let Ok(handle) = KeyHandle::from_stored(
             handle_tag,
             &buffers,
             has_ec_parameters.then_some(ec_parameters.as_slice()),
             has_ec_public_key,
             okp_curve,
+            hybrid_kem_kind_from_name(&name),
         ) else {
             return Err(data_clone_error(b"Invalid CryptoKey handle components"));
         };
@@ -595,7 +610,7 @@ impl Serializable for CryptoKey {
                 .map_err(Into::into);
         }
         public_exponent_bytes.extend_from_slice(public_exponent);
-        key.r#type.set(Some(KEY_TYPE_VALUES[usize::from(r#type)]));
+        key.r#type.set(Some(key_type));
         key.extractable.set(extractable);
         key.set_algorithm(match algorithm_type {
             ALGORITHM_KEY => InternalAlgorithmData::Key { name },

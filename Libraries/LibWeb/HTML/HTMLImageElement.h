@@ -22,7 +22,6 @@
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LazyLoadingElement.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/Layout/ImageProvider.h>
 
 namespace Web::HTML {
 
@@ -39,6 +38,8 @@ extern "C" void web_html_image_element_decode_facts(HTMLImageElement const&, Ima
 extern "C" void web_html_image_element_wait_for_lazy_load(HTMLImageElement&, GC::Cell*);
 // Defined in Bindings/Rust/src/html/html_image_element.rs.
 extern "C" u64 web_rust_html_image_queue_continuation(DOM::Node*, DOM::RustFFI::ImageCore const*, DOM::RustFFI::ImageContinuation, DOM::RustFFI::ImageContinuationState const*);
+// Defined in Bindings/Rust/src/html/decoded_image_data.rs.
+extern "C" void web_rust_decoded_image_data_vector_natural_size(void* image_data, DOM::RustFFI::VectorNaturalSize*);
 extern "C" void web_html_image_element_when_fully_active(HTMLImageElement&, GC::Cell*, void (*steps)(void*));
 extern "C" void web_html_image_element_fetch(HTMLImageElement&, SharedResourceRequest&, FlatPtr selected_source, u8 flags, bool for_environment);
 extern "C" void web_html_image_element_defer_fetch(HTMLImageElement&, DOM::Document&, SharedResourceRequest&, FlatPtr selected_source, u8 flags, GC::Cell*, bool (*resume)(void*));
@@ -46,7 +47,6 @@ extern "C" void web_html_image_element_defer_fetch(HTMLImageElement&, DOM::Docum
 class HTMLImageElement final
     : public HTMLElement
     , public LazyLoadingElement<HTMLImageElement>
-    , public Layout::ImageProvider
     , public DOM::ViewportClient {
     WEB_WRAPPABLE(HTMLImageElement, HTMLElement);
     LAZY_LOADING_ELEMENT(HTMLImageElement);
@@ -65,7 +65,6 @@ public:
     }
 
     Utf16String alt() const { return get_attribute_value(HTML::AttributeNames::alt); }
-    void set_alt(Utf16View alt) { set_attribute_value(HTML::AttributeNames::alt, alt); }
 
     WebIDL::UnsignedLong width() const;
     void set_width(WebIDL::UnsignedLong);
@@ -76,20 +75,11 @@ public:
     unsigned natural_width() const;
     unsigned natural_height() const;
 
-    int x() const;
-    int y() const;
-
-    // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
-    bool complete() const;
-
     // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
     Utf16String current_src() const;
 
-    GC::Ptr<HTMLMapElement> associated_map_element();
-
     // The first img element in tree order that uses the image map the area element `area` belongs to, and matches the
     // predicate.
-    static GC::Ptr<HTMLImageElement> first_associated_with_area(HTMLElement const& area, Function<bool(HTMLImageElement&)> const& predicate);
     static void repaint_images_associated_with_area(HTMLElement const& area);
 
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -116,13 +106,13 @@ public:
     Optional<CSSPixels> last_auto_sizes_width() const { return m_last_auto_sizes_width; }
     void set_last_auto_sizes_width(CSSPixels width) const { m_last_auto_sizes_width = width; }
 
-    // ^Layout::ImageProvider
-    virtual bool is_image_pending() const override;
+    bool is_image_pending() const;
+    // https://html.spec.whatwg.org/multipage/rendering.html#images-3
+    // The alt text fallback is only for images that are known not to render (they failed, or there is nothing to load);
+    // while an image is still expected to arrive, the element renders as blank space, matching other engines.
+    bool renders_as_alt_text() const { return !decoded_image_data() && !is_image_pending(); }
 
-    virtual GC::Ptr<DecodedImageData> decoded_image_data() const override;
-    virtual Optional<CSSPixels> intrinsic_width() const override;
-    virtual Optional<CSSPixels> intrinsic_height() const override;
-    virtual Optional<CSSPixelFraction> intrinsic_aspect_ratio() const override;
+    GC::Ptr<DecodedImageData> decoded_image_data() const;
 
     virtual void visit_edges(Cell::Visitor&) override;
 
@@ -173,15 +163,14 @@ private:
     NonnullRefPtr<Fetch::Infrastructure::Request> create_image_fetch_request(Utf16String const& selected_source, u8 flags, bool for_environment);
     CORSSettingAttribute cors_setting() const { return static_cast<CORSSettingAttribute>(m_image_core.cors_setting); }
     void update_image_document_zoom();
+    double image_document_zoom_factor() const;
+    void toggle_image_document_zoom(double offset_x, double offset_y);
 
     void create_alt_text_shadow_tree();
     void remove_alt_text_shadow_tree();
     void update_alt_text_shadow_tree();
     void set_needs_layout_update_or_repaint_after_image_data_change();
     void record_box_kind();
-
-    // ^Layout::ImageProvider
-    virtual DOM::Element const* element_showing_image() const override { return this; }
 
     DOM::RustFFI::ImageCore m_image_core {};
 
@@ -202,6 +191,7 @@ private:
     CSSPixelSize m_last_seen_viewport_size;
     Optional<double> m_image_document_zoom_level;
 
+    bool m_show_image_at_natural_size { false };
     bool m_is_child_of_picture { false };
 
     // https://html.spec.whatwg.org/multipage/embedded-content.html#the-img-element:dimension-attribute-source
@@ -211,9 +201,6 @@ private:
     // NB: decode() calls on a deferred lazy image, which wait until its lazy load resumption steps run. Each is a cell
     //     of the Rust bindings, see Bindings/Rust/src/html/html_image_element.rs.
     Vector<GC::Ref<GC::Cell>> m_decodes_waiting_for_lazy_load;
-
-    GC::Ptr<HTMLMapElement> m_cached_associated_map_element;
-    Optional<u64> m_cached_associated_map_element_dom_tree_version;
 };
 
 }

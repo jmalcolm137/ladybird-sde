@@ -26,6 +26,7 @@ fn compile_interpreter_for(target: Target) -> String {
         has_bmi1: false,
         has_popcnt: false,
         has_sse4_2: false,
+        has_lse: false,
         enable_assertions: true,
         profiling: false,
         profile: flapc::Profile::JavaScript,

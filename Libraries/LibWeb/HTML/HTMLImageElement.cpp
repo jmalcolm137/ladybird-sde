@@ -17,7 +17,6 @@
 #include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/ElementFactory.h>
@@ -32,35 +31,38 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
-#include <LibWeb/HTML/HTMLMapElement.h>
 #include <LibWeb/HTML/HTMLPictureElement.h>
 #include <LibWeb/HTML/HTMLSourceElement.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/HTML/SupportedImageTypes.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/UIEvents/EventNames.h>
+#include <LibWeb/UIEvents/MouseEvent.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLImageElement) == 416);
+static_assert(sizeof(HTMLImageElement) == 400);
 #endif
 
 extern "C" {
+void web_html_window_scroll(DOM::EventTarget*, double x, double y, CSSPixelPoint const* relative_displacement, void* promise);
 void web_rust_html_image_element_settle_decode(GC::Cell* waiter, bool resumed);
 void web_html_image_element_when_fully_active(HTMLImageElement&, GC::Cell*, void (*steps)(void*));
 void web_html_image_element_queue_microtask(HTMLImageElement&, GC::Cell*, void (*steps)(void*));
@@ -87,7 +89,9 @@ void HTMLImageElement::set_needs_layout_update_or_repaint_after_image_data_chang
 {
     CSS::record_element_replaced_content_input(*this);
     update_alt_text_shadow_tree();
-    Painting::push_replaced_image_paint_facts(*this, *this);
+    if (m_image_document_zoom_level.has_value())
+        update_image_document_zoom();
+    Painting::push_replaced_image_paint_facts(*this);
     // What the new data changes of the image's box, the render state finds as it applies the mark: the data may arrive
     // in a task beside a frame in flight, which holds the boxes.
     Layout::RustFFI::FfiBoxMarks marks {};
@@ -98,22 +102,17 @@ void HTMLImageElement::set_needs_layout_update_or_repaint_after_image_data_chang
 // Publishes which box the image asks for. A box of the kind it asked for before is built again.
 void HTMLImageElement::record_box_kind()
 {
-    CSS::record_element_box_kind(*this);
+    CSS::StyleEngineFFI::style_engine_record_element_facts(this, CSS::StyleEngineFFI::ELEMENT_FACTS_BOX_KIND);
     auto box_kind = this->box_kind();
     if (exchange(m_recorded_box_kind, box_kind) != box_kind)
         set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLImageElementUpdateTheImageData);
-}
-
-static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
-{
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 HTMLImageElement::HTMLImageElement(DOM::RustMadePrefix prefix)
     : HTMLElement(prefix)
 {
     // NB: libweb_rust reads the core of an img element at this offset, see IMAGE_CORE_OFFSET in Rust/src/html/image.rs.
-    static_assert(offsetof(HTMLImageElement, m_image_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + 5 * sizeof(void*));
+    static_assert(offsetof(HTMLImageElement, m_image_core) == sizeof(DOM::RustFFI::HTMLElementPrefix) + 3 * sizeof(void*));
     document().register_viewport_client(*this);
 }
 
@@ -126,7 +125,7 @@ void HTMLImageElement::finalize()
 {
     Base::finalize();
     DOM::RustFFI::rust_html_image_finalize(&m_image_core);
-    unregister_with_decoded_image_data_if_needed();
+    web_rust_image_client_unregister(this, &m_image_core.registered_image_data);
     document().unregister_viewport_client(*this);
 }
 
@@ -161,8 +160,7 @@ void HTMLImageElement::adopted_from(DOM::Document& old_document)
     if (m_load_event_delayer.has_value())
         m_load_event_delayer.emplace(document());
 
-    m_cached_associated_map_element = nullptr;
-    m_cached_associated_map_element_dom_tree_version.clear();
+    DOM::RustFFI::rust_html_image_forget_associated_map_element(this);
 
     // NB: decode() rejects once the node document is not fully active. A decode() waiting for the lazy load
     //     resumption steps would otherwise not notice, so reject it now.
@@ -207,6 +205,44 @@ void HTMLImageElement::set_resource_from_navigation_response(GC::Ref<SharedResou
 {
     m_resource_from_navigation_response = resource;
     update_image_document_zoom();
+
+    auto callback = WebIDL::create_native_callback(relevant_settings_object(*this), GC::create_function(GC::Heap::the(), GC::captures(*this), [](HTMLImageElement& image, DOM::Event* event) {
+        if (!event)
+            return;
+        if (auto mouse = UIEvents::mouse_event_attributes(*event); mouse.has_value())
+            image.toggle_image_document_zoom(mouse->offset_x, mouse->offset_y);
+    }));
+    add_event_listener(UIEvents::EventNames::click, callback, {});
+}
+
+double HTMLImageElement::image_document_zoom_factor() const
+{
+    auto navigable = document().navigable();
+    if (!m_image_document_zoom_level.has_value() || !navigable || !navigable->is_top_level_traversable() || !current_request_is_available())
+        return 1;
+
+    auto viewport = document().viewport_rect().size().to_type<double>();
+    if (viewport.is_empty())
+        return 1;
+
+    auto natural = density_corrected_natural_width_and_height().to_type<double>();
+    return max(natural.width() / viewport.width(), natural.height() / viewport.height()) / m_image_document_zoom_level.value();
+}
+
+void HTMLImageElement::toggle_image_document_zoom(double offset_x, double offset_y)
+{
+    auto factor = image_document_zoom_factor();
+    if (factor <= 1 || !document().is_fully_active())
+        return;
+
+    m_show_image_at_natural_size = !m_show_image_at_natural_size;
+    update_image_document_zoom();
+
+    auto viewport = document().viewport_rect().size().to_type<double>();
+    if (m_show_image_at_natural_size)
+        web_html_window_scroll(document().window().ptr(), offset_x * factor - viewport.width() / 2, offset_y * factor - viewport.height() / 2, nullptr, nullptr);
+    else
+        web_html_window_scroll(document().window().ptr(), 0, 0, nullptr, nullptr);
 }
 
 void HTMLImageElement::update_image_document_zoom()
@@ -216,6 +252,14 @@ void HTMLImageElement::update_image_document_zoom()
 
     // Fit against the viewport at 100% page zoom. Viewport units keep the fit responsive to window resizing.
     auto style = this->style();
+    auto cursor = m_show_image_at_natural_size ? u"zoom-out"sv : u"zoom-in"sv;
+    MUST(style->set_property(CSS::PropertyID::Cursor, image_document_zoom_factor() > 1 ? cursor : u"auto"sv));
+    if (m_show_image_at_natural_size) {
+        MUST(style->set_property(CSS::PropertyID::MaxWidth, u"none"sv));
+        MUST(style->set_property(CSS::PropertyID::MaxHeight, u"none"sv));
+        return;
+    }
+
     auto max_width = Utf16String::formatted("{}vw", 100 * zoom_level);
     auto max_height = Utf16String::formatted("{}vh", 100 * zoom_level);
     MUST(style->set_property(CSS::PropertyID::MaxWidth, max_width.utf16_view()));
@@ -236,7 +280,8 @@ void HTMLImageElement::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_alt_text_node);
     visitor.visit(m_document_observer);
     visitor.visit(m_dimension_attribute_source);
-    visitor.visit(m_cached_associated_map_element);
+    // NB: libweb_rust keeps the map element the img element was found to be associated with, which it keeps alive.
+    visitor.visit(m_image_core.associated_map);
     visitor.visit(m_decodes_waiting_for_lazy_load);
     visit_lazy_loading_element(visitor);
 }
@@ -274,7 +319,7 @@ void HTMLImageElement::inserted()
     //         while it was not is recorded once it is inserted into one. Other engines note an image's load once it
     //         is first painted, so its load time is no earlier than its insertion.
     if (is<DOM::Document>(root()) && current_request_state() == DOM::RustFFI::IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE)
-        PaintTiming::process_an_image_that_finished_loading(*this, PaintTiming::image_request_info(current_src(), decoded_image_data()));
+        web_rust_paint_timing_process_an_image_that_finished_loading(*this, current_src().into_raw(), decoded_image_data().ptr(), false, 0, 0);
 }
 
 CSS::ElementBoxKind HTMLImageElement::box_kind() const
@@ -449,48 +494,19 @@ GC::Ptr<SharedResourceRequest> HTMLImageElement::current_shared_resource_request
     return static_cast<SharedResourceRequest*>(current_request().shared_resource_request);
 }
 
-static float current_pixel_density_or_default(DOM::RustFFI::ImageRequestFacts const& image_request)
-{
-    auto density = image_request.current_pixel_density;
-    if (density <= 0)
-        return 1.0f;
-    return density;
-}
-
-static Optional<CSSPixels> density_correct_dimension(Optional<CSSPixels> dimension, float density)
-{
-    if (!dimension.has_value())
-        return {};
-    return CSSPixels::nearest_value_for(dimension->to_double() / density);
-}
-
 // https://html.spec.whatwg.org/multipage/images.html#density-corrected-intrinsic-width-and-height
 CSSPixelSize HTMLImageElement::density_corrected_natural_width_and_height() const
 {
     // 1. Let density be img's current request's current pixel density.
-    auto density = current_pixel_density_or_default(current_request());
-
     // 2. Let dimensions be img's current request's preferred density-corrected dimensions.
     // 3. If dimensions is not null, then return a struct with its width set to dimensions's width divided by density
     //    and its height set to dimensions's height divided by density.
-    // NB: Nothing sets the preferred density-corrected dimensions, which stay null.
-
     // 4. Let intrinsicWidth, intrinsicHeight, and intrinsicRatio be img's intrinsic width, intrinsic height, and
     //    intrinsic aspect ratio, if any, respectively.
-    Optional<CSSPixels> intrinsic_width;
-    Optional<CSSPixels> intrinsic_height;
-    Optional<CSSPixelFraction> intrinsic_ratio;
-    if (auto const& data = decoded_image_data()) {
-        intrinsic_width = data->intrinsic_width();
-        intrinsic_height = data->intrinsic_height();
-        intrinsic_ratio = data->intrinsic_aspect_ratio();
-    }
-
     // 5. If intrinsicWidth is not absent, then set intrinsicWidth to intrinsicWidth divided by density.
-    intrinsic_width = density_correct_dimension(intrinsic_width, density);
-
     // 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
-    intrinsic_height = density_correct_dimension(intrinsic_height, density);
+    // NB: The image an img element shows is corrected for the current pixel density, see shown_image_of().
+    auto [intrinsic_width, intrinsic_height, intrinsic_ratio] = shown_image_of(*this)->natural_size;
 
     // 7. Return the result of applying the default sizing algorithm with intrinsicWidth, intrinsicHeight, and
     //    intrinsicRatio, using a default object size of 300 by 150.
@@ -519,52 +535,6 @@ unsigned HTMLImageElement::natural_height() const
     return density_corrected_natural_width_and_height().height().to_int();
 }
 
-// INTEROP: Scrolling the document moves the result like scrolling any other scroll container does, rather than leaving
-//          it relative to the initial containing block origin.
-static CSSPixelPoint first_border_box_origin_ignoring_transforms(Layout::Node const& layout_node)
-{
-    auto offset = Painting::offset_to_viewport_ignoring_transforms(layout_node);
-    return Painting::absolute_border_box_rect(layout_node).location().translated(offset);
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x
-int HTMLImageElement::x() const
-{
-    // The x attribute, on getting, must return the scaled x-coordinate of the left border edge of the first box
-    // associated with the element, relative to the initial containing block origin, ignoring any transforms that apply
-    // to the element and its ancestors, or zero if there is no box.
-    Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLImageElementX);
-
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    return first_border_box_origin_ignoring_transforms(*layout_node).x().to_int();
-}
-
-// https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y
-int HTMLImageElement::y() const
-{
-    // The y attribute, on getting, must return the scaled y-coordinate of the top border edge of the first box
-    // associated with the element, relative to the initial containing block origin, ignoring any transforms that apply
-    // to the element and its ancestors, or zero if there is no box.
-    Layout::ForcedReadScope read { document() };
-    const_cast<DOM::Document&>(document()).update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::HTMLImageElementY);
-
-    auto const* layout_node = this->layout_node(read);
-    if (!layout_node || !Painting::has_committed_box(*layout_node))
-        return 0;
-
-    return first_border_box_origin_ignoring_transforms(*layout_node).y().to_int();
-}
-
-// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
-bool HTMLImageElement::complete() const
-{
-    return DOM::RustFFI::rust_html_image_complete(this, &m_image_core);
-}
-
 // https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-currentsrc
 Utf16String HTMLImageElement::current_src() const
 {
@@ -572,51 +542,24 @@ Utf16String HTMLImageElement::current_src() const
     return Utf16String::adopt_raw(DOM::RustFFI::rust_html_image_current_src(&m_image_core));
 }
 
-// https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
-GC::Ptr<HTMLImageElement> HTMLImageElement::first_associated_with_area(HTMLElement const& area, Function<bool(HTMLImageElement&)> const& predicate)
-{
-    VERIFY(area.is_html_area_element());
-    auto const* map_element = area.first_ancestor_of_type<HTMLMapElement>();
-    if (!map_element)
-        return {};
-
-    GC::Ptr<HTMLImageElement> first_image;
-    const_cast<DOM::Node&>(map_element->root()).for_each_in_inclusive_subtree_of_type<HTMLImageElement>([&](HTMLImageElement& image_element) {
-        if (image_element.associated_map_element().ptr() != map_element || !predicate(image_element))
-            return TraversalDecision::Continue;
-        first_image = image_element;
-        return TraversalDecision::Break;
-    });
-    return first_image;
-}
-
 void HTMLImageElement::repaint_images_associated_with_area(HTMLElement const& area)
 {
-    first_associated_with_area(area, [](HTMLImageElement& image_element) {
-        image_element.set_needs_repaint();
-        return false;
-    });
-}
-
-GC::Ptr<HTMLMapElement> HTMLImageElement::associated_map_element()
-{
-    // If an img element has a usemap attribute specified, user agents must process it as follows:
-    auto usemap = attribute(HTML::AttributeNames::usemap);
-    if (!usemap.has_value())
-        return {};
-
-    // OPTIMIZATION: Resolving the map element walks the entire tree, so the result is cached until the DOM changes.
-    if (m_cached_associated_map_element_dom_tree_version == dom_tree_version())
-        return m_cached_associated_map_element;
-
-    // 1. Parse the attribute's value using the rules for parsing a hash-name reference to a map element, with the
-    //    element as the context node. This will return either an element (the map) or null.
-    // 2. If that returned null, then return. The image is not associated with an image map after all.
-    // NB: Step 3 is performed when the image's areas are published for hit testing, and the Rust
-    //     ImageMapAreaColumn::area_for_point() answers which of them a pointing device interacts with.
-    m_cached_associated_map_element = static_cast<HTMLMapElement*>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_image_map_element_for_usemap(this, usemap->raw_identity())));
-    m_cached_associated_map_element_dom_tree_version = dom_tree_version();
-    return m_cached_associated_map_element;
+    // NB: A document with no layout node arena has no boxes to mark.
+    auto& document = area.document();
+    auto* arena = document.layout_node_arena_if_created();
+    if (!arena)
+        return;
+    switch (DOM::RustFFI::rust_html_mark_boxes_of_images_associated_with_area(&area, arena->host())) {
+    case DOM::RustFFI::AREA_IMAGES_NONE:
+        return;
+    case DOM::RustFFI::AREA_IMAGES_REPAINT_DOCUMENT:
+        Painting::request_document_repaint(document, InvalidateDisplayList::No);
+        return;
+    case DOM::RustFFI::AREA_IMAGES_RECORD_DISPLAY_LIST:
+        Painting::request_document_repaint(document, InvalidateDisplayList::PaintCommandsAndHitTestList);
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
@@ -725,9 +668,17 @@ NonnullRefPtr<Fetch::Infrastructure::Request> HTMLImageElement::create_image_fet
 size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::ImageRequestStep step, void* cell, size_t string, double number, DOM::Node* document)
 {
     using enum DOM::RustFFI::ImageRequestStep;
+    auto url = [&] { return Utf16String::from_raw(string); };
+    // NB: The element of an image the style of a box asks for may be any element.
+    if (step == ProcessAnImageThatFinishedLoading) {
+        // https://w3c.github.io/paint-timing/#sec-modifications-dom
+        // When an Element element's associated image request has become completely available, run the algorithm to
+        // process an image that finished loading passing in element and its associated image request as inputs.
+        web_rust_paint_timing_process_an_image_that_finished_loading(as<DOM::Element>(*node), url().into_raw(), static_cast<DecodedImageData*>(cell), false, 0, 0);
+        return 0;
+    }
     auto& image = as<HTMLImageElement>(*node);
     auto* shared_resource_request = static_cast<SharedResourceRequest*>(cell);
-    auto url = [&] { return Utf16String::from_raw(string); };
     switch (step) {
     case IsFullyActive:
         return image.document().is_fully_active();
@@ -738,10 +689,6 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
     case RemoveCallbacks:
         shared_resource_request->remove_callbacks(static_cast<u64>(number));
         return 0;
-    case SharedResourceRequestIsFetching:
-        return shared_resource_request->is_fetching();
-    case SharedResourceRequestImageData:
-        return bit_cast<FlatPtr>(shared_resource_request->image_data().ptr());
     case TakeResourceFromNavigationResponse:
         return bit_cast<FlatPtr>(exchange(image.m_resource_from_navigation_response, nullptr).ptr());
     case EncodingParseAndSerializeUrl:
@@ -770,10 +717,10 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
         as<DOM::Document>(*document).prune_image_resource_caches();
         return 0;
     case UnregisterWithDecodedImageData:
-        image.unregister_with_decoded_image_data_if_needed();
+        web_rust_image_client_unregister(&image, &image.m_image_core.registered_image_data);
         return 0;
     case RegisterWithDecodedImageData:
-        image.register_with_decoded_image_data_if_needed();
+        web_rust_image_client_register(&image, &image.m_image_core.registered_image_data, image.decoded_image_data().ptr());
         return 0;
     case RecordReplacedContentInput:
         CSS::record_element_replaced_content_input(image);
@@ -803,26 +750,19 @@ size_t HTMLImageElement::rust_image_request_step(DOM::Node* node, DOM::RustFFI::
         auto request_for_key = as<DOM::Document>(*document).shared_resource_requests().get(shared_resource_request->key());
         return shared_resource_request->can_be_shared() && request_for_key.has_value() && request_for_key.value().ptr() == shared_resource_request;
     }
-    case FireLoadEvent:
-        // https://w3c.github.io/paint-timing/#sec-modifications-dom
-        // When an Element element's associated image request has become completely available, run the algorithm to
-        // process an image that finished loading passing in element and its associated image request as inputs.
-        PaintTiming::process_an_image_that_finished_loading(image, PaintTiming::image_request_info(url(), static_cast<DecodedImageData*>(cell)));
-        image.dispatch_event(create_event_for_element(image, HTML::EventNames::load));
-        return 0;
-    case FireErrorEvent:
-        image.dispatch_event(create_event_for_element(image, HTML::EventNames::error));
-        return 0;
+    case ProcessAnImageThatFinishedLoading:
+        break;
     }
     VERIFY_NOT_REACHED();
 }
 
 void HTMLImageElement::did_set_viewport_rect(CSSPixelRect const& viewport_rect)
 {
-    if (m_image_document_zoom_level.has_value() && m_image_document_zoom_level.value() != document().page().client().zoom_level())
+    bool size_changed = viewport_rect.size() != m_last_seen_viewport_size;
+    if (m_image_document_zoom_level.has_value() && (size_changed || m_image_document_zoom_level.value() != document().page().client().zoom_level()))
         update_image_document_zoom();
 
-    if (viewport_rect.size() == m_last_seen_viewport_size)
+    if (!size_changed)
         return;
     m_last_seen_viewport_size = viewport_rect.size();
     update_dimension_attribute_source(*this);
@@ -860,8 +800,6 @@ double HTMLImageElement::rust_image_step(DOM::Node* node, DOM::RustFFI::ImageSte
     }
     case DOM::RustFFI::ImageStep::MediaMatchesTheEnvironment:
         return CSS::RustMediaList::parse(Utf16String::from_raw(string)).evaluate(node->document());
-    case DOM::RustFFI::ImageStep::IsSupportedImageType:
-        return is_supported_image_type(Utf16String::from_raw(string));
     case DOM::RustFFI::ImageStep::SetDimensionAttributeSource:
         as<HTMLImageElement>(*node).set_dimension_attribute_source(as_if<DOM::Element>(other));
         return 0;
@@ -883,13 +821,9 @@ double HTMLImageElement::rust_image_step(DOM::Node* node, DOM::RustFFI::ImageSte
     case DOM::RustFFI::ImageStep::UpdateAltTextShadowTree:
         as<HTMLImageElement>(*node).update_alt_text_shadow_tree();
         return 0;
-    case DOM::RustFFI::ImageStep::UsemapChanged: {
-        auto& image = as<HTMLImageElement>(*node);
-        image.m_cached_associated_map_element = nullptr;
-        image.m_cached_associated_map_element_dom_tree_version.clear();
-        image.document().set_image_map_areas_need_publication();
+    case DOM::RustFFI::ImageStep::RequestDocumentRepaint:
+        Painting::request_document_repaint(as<DOM::Document>(*node), InvalidateDisplayList::PaintCommands);
         return 0;
-    }
     }
     VERIFY_NOT_REACHED();
 }
@@ -942,28 +876,6 @@ bool HTMLImageElement::is_image_pending() const
             return true;
     }
     return false;
-}
-
-// NB: Nothing sets the preferred density-corrected dimensions of the current request, which stay null.
-Optional<CSSPixels> HTMLImageElement::intrinsic_width() const
-{
-    if (auto const& data = decoded_image_data())
-        return density_correct_dimension(data->intrinsic_width(), current_pixel_density_or_default(current_request()));
-    return {};
-}
-
-Optional<CSSPixels> HTMLImageElement::intrinsic_height() const
-{
-    if (auto const& data = decoded_image_data())
-        return density_correct_dimension(data->intrinsic_height(), current_pixel_density_or_default(current_request()));
-    return {};
-}
-
-Optional<CSSPixelFraction> HTMLImageElement::intrinsic_aspect_ratio() const
-{
-    if (auto const& data = decoded_image_data())
-        return data->intrinsic_aspect_ratio();
-    return {};
 }
 
 }

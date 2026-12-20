@@ -12,10 +12,10 @@ use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::node::node_of;
 
 /// https://html.spec.whatwg.org/multipage/scripting.html#assignednodesoptions
@@ -26,15 +26,14 @@ pub(crate) struct AssignedNodesOptions {
 /// The nodes that assignedNodes() or assignedElements() returns, where `elements_only` says which.
 fn assigned_nodes_of<'vm>(
     this: &DomNode,
-    cx: &CallContext<'vm>,
+    cx: &BrandedCallContext<'vm>,
     options: AssignedNodesOptions,
     elements_only: bool,
 ) -> MarkedVec<'vm, DomNode> {
     let nodes = MarkedVec::new(cx.vm());
-    // SAFETY: The node is a live slot, the bindings run on the main thread, and pushing to the list does not call into
-    //         C++.
+    // SAFETY: The callback only wraps each node and keeps it in a marked list, which calls into no C++.
     unsafe {
-        dom_bindings::slot_element_assigned_nodes(this.cell(), options.flatten, elements_only, |node| {
+        dom_bindings::slot_element_assigned_nodes(cx, this.cell(), options.flatten, elements_only, |node| {
             nodes.push(node_of(node));
         });
     }
@@ -44,7 +43,7 @@ fn assigned_nodes_of<'vm>(
 /// https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assignednodes
 pub(crate) fn assigned_nodes<'vm>(
     this: &DomNode,
-    cx: &CallContext<'vm>,
+    cx: &BrandedCallContext<'vm>,
     options: AssignedNodesOptions,
 ) -> WebIdlResult<MarkedVec<'vm, DomNode>> {
     Ok(assigned_nodes_of(this, cx, options, false))
@@ -53,7 +52,7 @@ pub(crate) fn assigned_nodes<'vm>(
 /// https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assignedelements
 pub(crate) fn assigned_elements<'vm>(
     this: &DomNode,
-    cx: &CallContext<'vm>,
+    cx: &BrandedCallContext<'vm>,
     options: AssignedNodesOptions,
 ) -> WebIdlResult<MarkedVec<'vm, DomNode>> {
     Ok(assigned_nodes_of(this, cx, options, true))
@@ -62,7 +61,7 @@ pub(crate) fn assigned_elements<'vm>(
 /// https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign
 pub(crate) fn assign(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
     nodes: MarkedVec<'_, CppInterface>,
 ) -> WebIdlResult<()> {
     #[cfg_attr(
@@ -77,7 +76,6 @@ pub(crate) fn assign(
         })
         .collect();
     let cells: Vec<&NodeCell> = nodes.iter().map(DomNode::cell).collect();
-    // SAFETY: The node is a live slot, the nodes stay alive for the call, and the bindings run on the main thread.
-    unsafe { dom_bindings::slot_element_assign(this.cell(), &cells) };
+    dom_bindings::slot_element_assign(cx, this.cell(), &cells);
     Ok(())
 }

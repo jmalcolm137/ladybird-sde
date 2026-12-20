@@ -11,6 +11,7 @@ use core::ffi::c_void;
 use ak::Utf16String;
 use libjs_rust::api::{Must, PrimitiveString, PropertyKey, Trace, Value, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ToJs;
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, cell_into_abi, create_dictionary_object, set_dictionary_member,
@@ -19,7 +20,6 @@ use crate::bindings::promise::promise_from_abi;
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredPromise;
 use crate::bindings::world::with_call_context;
-use crate::bindings::{CallContext, WebIdlResult};
 
 // https://w3c.github.io/webrtc-pc/#dom-rtcsdptype
 #[repr(u8)]
@@ -71,7 +71,7 @@ impl RTCSessionDescription {
     }
 
     // https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-type
-    pub(crate) fn r#type(&self, _: &CallContext) -> WebIdlResult<RTCSdpType> {
+    pub(crate) fn r#type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RTCSdpType> {
         Ok(self.r#type)
     }
 
@@ -122,9 +122,15 @@ pub unsafe extern "C" fn web_rust_rtc_resolve_promise_with_session_description_i
             RTCSdpType::Rollback => "rollback",
         };
         let type_value = Value::from_string(PrimitiveString::create_from_ascii(vm, type_name.as_bytes()));
-        set_dictionary_member(cx, init, &PropertyKey::from_utf8("type"), type_value).must();
+        set_dictionary_member(
+            cx,
+            init,
+            const { &PropertyKey::from_constant_string("type") },
+            type_value,
+        )
+        .must();
         let sdp_value = sdp.to_js(cx).must();
-        set_dictionary_member(cx, init, &PropertyKey::from_utf8("sdp"), sdp_value).must();
+        set_dictionary_member(cx, init, const { &PropertyKey::from_constant_string("sdp") }, sdp_value).must();
         promise.resolve(vm, Value::from_object(init));
     });
 }

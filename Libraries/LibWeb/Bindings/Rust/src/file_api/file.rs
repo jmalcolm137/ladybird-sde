@@ -12,11 +12,11 @@ use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace};
 
 use super::blob::{Blob, BlobPart, BlobPropertyBag, process_blob_parts, type_from_options};
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
 use crate::bindings::interface::{Inherits, Wrappable};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::{CallContext, WebIdlResult};
 
 /// The dictionary FilePropertyBag of FileAPI/File.idl, whose members the bindings convert.
 pub(crate) struct FilePropertyBag {
@@ -82,10 +82,7 @@ impl File {
         //    Epoch (which is the equivalent of Date.now() [ECMA-262]).
         //    Note: Since ECMA-262 Date objects convert to long long values representing the number of milliseconds
         //          since the Unix Epoch, the lastModified member could be a Date object [ECMA-262].
-        let last_modified = options.last_modified.unwrap_or_else(|| {
-            let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-            i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
-        });
+        let last_modified = options.last_modified.unwrap_or_else(Self::default_last_modified);
 
         // 4. Return a new File object F such that:
         //    2. F refers to the bytes byte sequence.
@@ -99,6 +96,11 @@ impl File {
             name,
             last_modified,
         }
+    }
+
+    pub(crate) fn default_last_modified() -> i64 {
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
     }
 
     pub(crate) fn name_string(&self) -> &Utf16String {
@@ -123,7 +125,7 @@ impl File {
 impl Serializable for File {
     fn serialization_steps(
         &self,
-        _: &CallContext,
+        _: &BrandedCallContext<'_>,
         serialized: &mut SerializationWriter,
         _for_storage: bool,
     ) -> WebIdlResult<()> {
@@ -140,7 +142,7 @@ impl Serializable for File {
         Ok(())
     }
 
-    fn deserialization_steps(_: &CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+    fn deserialization_steps(_: &BrandedCallContext<'_>, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
         // 1. Set value’s snapshot state to serialized.[[SnapshotState]].
         // 2. Set value’s underlying byte sequence to serialized.[[ByteSequence]].
         let blob = Blob::deserialize(serialized)?;

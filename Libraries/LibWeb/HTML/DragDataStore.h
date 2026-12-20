@@ -13,19 +13,13 @@
 #include <AK/Utf16String.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibWeb/Forward.h>
 #include <LibWebCommon/Page/DragData.h>
 #include <LibWebCommon/PixelUnits.h>
 
 namespace Web::HTML {
 
 struct RustDragDataStore;
-
-struct DragImage {
-    AK_ALLOC_WITH_KMALLOC;
-
-    Optional<Gfx::DecodedImageFrame> frame;
-    CSSPixelSize size;
-};
 
 class DragDataStore final : public RefCounted<DragDataStore> {
 public:

@@ -14,7 +14,7 @@ use libjs_rust::api::{DeferGc, GcRefCell, Trace, Value, Vm};
 use crate::bindings::interface::{Ref, Wrappable, allocate, wrap};
 use crate::bindings::promise::exception_value;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
-use crate::bindings::{CallContext, MustNotThrow, WebIdlResult};
+use crate::bindings::{MustNotThrow, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::streams::algorithms::{AbortAlgorithm, CloseAlgorithm, SizeAlgorithm, StartAlgorithm, WriteAlgorithm};
 use crate::streams::queue_with_sizes::QueueWithSizes;
@@ -142,12 +142,14 @@ impl WritableStreamDefaultController {
     }
 
     // https://streams.spec.whatwg.org/#ws-default-controller-private-abort
-    pub(crate) fn abort_steps(this: Ref<Self>, cx: &CallContext, reason: Value) -> StoredPromise {
+    pub(crate) fn abort_steps(this: Ref<Self>, cx: &BrandedCallContext<'_>, reason: Value) -> StoredPromise {
         // 1. Let result be the result of performing this.[[abortAlgorithm]], passing reason.
         let abort_algorithm = this
             .abort_algorithm()
             .expect("a controller that aborts has an abort algorithm");
-        let result = abort_algorithm.run(&this.stream().context(cx.vm()), reason);
+        let result = this
+            .stream()
+            .with_context(cx.vm(), |cx| abort_algorithm.run(cx, reason));
 
         // 2. Perform ! WritableStreamDefaultControllerClearAlgorithms(this).
         writable_stream_default_controller_clear_algorithms(this);
@@ -166,7 +168,7 @@ impl WritableStreamDefaultController {
 // https://streams.spec.whatwg.org/#set-up-writable-stream-default-controller
 #[allow(clippy::too_many_arguments, reason = "the abstract operation takes these arguments")]
 pub(crate) fn set_up_writable_stream_default_controller(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     stream: Ref<WritableStream>,
     controller: Ref<WritableStreamDefaultController>,
     start_algorithm: StartAlgorithm,
@@ -231,39 +233,39 @@ pub(crate) fn set_up_writable_stream_default_controller(
         (controller, stream),
         // 17. Upon fulfillment of startPromise,
         Some(|cx, (controller, stream), _| {
-            let cx = &stream.context(cx.vm());
+            stream.with_context(cx.vm(), |cx| {
+                // 1. Assert: stream.[[state]] is "writable" or "erroring".
+                assert!(matches!(
+                    stream.state(),
+                    WritableStreamState::Writable | WritableStreamState::Erroring
+                ));
 
-            // 1. Assert: stream.[[state]] is "writable" or "erroring".
-            assert!(matches!(
-                stream.state(),
-                WritableStreamState::Writable | WritableStreamState::Erroring
-            ));
+                // 2. Set controller.[[started]] to true.
+                controller.started.set(true);
 
-            // 2. Set controller.[[started]] to true.
-            controller.started.set(true);
+                // 3. Perform ! WritableStreamDefaultControllerAdvanceQueueIfNeeded(controller).
+                writable_stream_default_controller_advance_queue_if_needed(cx, controller);
 
-            // 3. Perform ! WritableStreamDefaultControllerAdvanceQueueIfNeeded(controller).
-            writable_stream_default_controller_advance_queue_if_needed(cx, controller);
-
-            Ok(world::Value::UNDEFINED)
+                Ok(world::Value::UNDEFINED)
+            })
         }),
         // 18. Upon rejection of startPromise with reason r,
         Some(|cx, (controller, stream), reason| {
-            let cx = &stream.context(cx.vm());
+            stream.with_context(cx.vm(), |cx| {
+                // 1. Assert: stream.[[state]] is "writable" or "erroring".
+                assert!(matches!(
+                    stream.state(),
+                    WritableStreamState::Writable | WritableStreamState::Erroring
+                ));
 
-            // 1. Assert: stream.[[state]] is "writable" or "erroring".
-            assert!(matches!(
-                stream.state(),
-                WritableStreamState::Writable | WritableStreamState::Erroring
-            ));
+                // 2. Set controller.[[started]] to true.
+                controller.started.set(true);
 
-            // 2. Set controller.[[started]] to true.
-            controller.started.set(true);
+                // 3. Perform ! WritableStreamDealWithRejection(stream, r).
+                writable_stream_deal_with_rejection(cx, stream, reason.raw());
 
-            // 3. Perform ! WritableStreamDealWithRejection(stream, r).
-            writable_stream_deal_with_rejection(cx, stream, reason.raw());
-
-            Ok(world::Value::UNDEFINED)
+                Ok(world::Value::UNDEFINED)
+            })
         }),
     );
     Ok(())
@@ -351,7 +353,7 @@ pub(crate) fn set_up_writable_stream_default_controller_from_underlying_sink(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-advance-queue-if-needed
 pub(crate) fn writable_stream_default_controller_advance_queue_if_needed(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
 ) {
     // 1. Let stream be controller.[[stream]].
@@ -417,7 +419,7 @@ pub(crate) fn writable_stream_default_controller_clear_algorithms(controller: Re
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-close
 pub(crate) fn writable_stream_default_controller_close(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
 ) {
     // 1. Perform ! EnqueueValueWithSize(controller, close sentinel, 0).
@@ -432,7 +434,7 @@ pub(crate) fn writable_stream_default_controller_close(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-error
 pub(crate) fn writable_stream_default_controller_error(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
     error: Value,
 ) {
@@ -451,7 +453,7 @@ pub(crate) fn writable_stream_default_controller_error(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-error-if-needed
 pub(crate) fn writable_stream_default_controller_error_if_needed(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
     error: Value,
 ) {
@@ -475,7 +477,7 @@ pub(crate) fn writable_stream_default_controller_get_backpressure(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-get-chunk-size
 pub(crate) fn writable_stream_default_controller_get_chunk_size(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
     chunk: Value,
 ) -> Value {
@@ -491,7 +493,9 @@ pub(crate) fn writable_stream_default_controller_get_chunk_size(
 
     // 2. Let returnValue be the result of performing controller.[[strategySizeAlgorithm]], passing in chunk, and
     //    interpreting the result as a completion record.
-    let return_value = strategy_size_algorithm.run(&controller.stream().context(cx.vm()), chunk);
+    let return_value = controller
+        .stream()
+        .with_context(cx.vm(), |cx| strategy_size_algorithm.run(cx, chunk));
 
     match return_value {
         // 3. If returnValue is an abrupt completion,
@@ -517,7 +521,7 @@ pub(crate) fn writable_stream_default_controller_get_desired_size(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-process-close
 pub(crate) fn writable_stream_default_controller_process_close(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
 ) {
     // 1. Let stream be controller.[[stream]].
@@ -536,7 +540,7 @@ pub(crate) fn writable_stream_default_controller_process_close(
     let close_algorithm = controller
         .close_algorithm()
         .expect("a controller that closes has a close algorithm");
-    let sink_close_promise = close_algorithm.run(&stream.context(cx.vm()));
+    let sink_close_promise = stream.with_context(cx.vm(), |cx| close_algorithm.run(cx));
 
     // 6. Perform ! WritableStreamDefaultControllerClearAlgorithms(controller).
     writable_stream_default_controller_clear_algorithms(controller);
@@ -563,7 +567,7 @@ pub(crate) fn writable_stream_default_controller_process_close(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-process-write
 pub(crate) fn writable_stream_default_controller_process_write(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
     chunk: Value,
 ) {
@@ -577,7 +581,7 @@ pub(crate) fn writable_stream_default_controller_process_write(
     let write_algorithm = controller
         .write_algorithm()
         .expect("a controller that writes has a write algorithm");
-    let sink_write_promise = write_algorithm.run(&stream.context(cx.vm()), chunk);
+    let sink_write_promise = stream.with_context(cx.vm(), |cx| write_algorithm.run(cx, chunk));
 
     sink_write_promise.react(
         cx.vm(),
@@ -628,7 +632,7 @@ pub(crate) fn writable_stream_default_controller_process_write(
 
 // https://streams.spec.whatwg.org/#writable-stream-default-controller-write
 pub(crate) fn writable_stream_default_controller_write(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     controller: Ref<WritableStreamDefaultController>,
     chunk: Value,
     chunk_size: Value,

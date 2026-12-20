@@ -13,8 +13,10 @@ use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
 
 use crate::bindings::interface::{Ref, with_temporary_execution_context};
 use crate::bindings::promise::exception_value;
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, StoredPromise};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::streams::readable_byte_stream_controller::ReadableByteStreamController;
 use crate::streams::readable_stream::{
     ReadableStream, ReadableStreamReader, ReadableStreamState, readable_stream_cancel,
@@ -57,9 +59,9 @@ impl ReadableStreamGenericReader {
             .realm()
     }
 
-    /// The context of the realm of the reader's [[closedPromise]].
-    pub(crate) fn context<'vm>(&self, vm: &'vm Vm) -> CallContext<'vm> {
-        CallContext::new(vm, self.closed_promise_realm())
+    /// Runs the steps with a context of the realm of the reader's [[closedPromise]].
+    pub(crate) fn with_context<R>(&self, vm: &Vm, steps: impl for<'w> FnOnce(&BrandedCallContext<'w>) -> R) -> R {
+        with_call_context(vm, self.closed_promise_realm(), steps)
     }
 
     /// Runs the steps of a read() method of the reader with the realm of its [[closedPromise]] as the current realm.
@@ -108,12 +110,14 @@ pub(crate) fn readable_stream_reader_generic_cancel(
     let stream = reader.generic().stream().expect("a reader that cancels has a stream");
 
     // 3. Return ! ReadableStreamCancel(stream, reason).
-    readable_stream_cancel(&reader.generic().context(vm), stream, reason)
+    reader
+        .generic()
+        .with_context(vm, |cx| readable_stream_cancel(cx, stream, reason))
 }
 
 // https://streams.spec.whatwg.org/#readable-stream-reader-generic-initialize
 pub(crate) fn readable_stream_reader_generic_initialize(
-    cx: &CallContext,
+    cx: &BrandedCallContext<'_>,
     reader: ReadableStreamReader,
     stream: Ref<ReadableStream>,
 ) {
