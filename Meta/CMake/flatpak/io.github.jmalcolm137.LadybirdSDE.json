@@ -464,7 +464,7 @@
                 {
                     "type": "git",
                     "url": "https://github.com/facebook/zstd.git",
-                    "tag": "v1.5.7"
+                    "tag": "v1.6.0"
                 }
             ],
             "config-opts": [
@@ -514,7 +514,7 @@
             "name": "ffmpeg",
             "buildsystem": "simple",
             "build-commands": [
-                "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-vaapi --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan,vp9_vaapi,av1_vaapi --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
+                "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --disable-stripping --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-vaapi --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan,vp9_vaapi,av1_vaapi --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
                 "make -j$(nproc) V=1",
                 "make install"
             ],
@@ -522,8 +522,8 @@
                 {
                     "type": "git",
                     "url": "https://github.com/FFmpeg/FFmpeg.git",
-                    "commit": "946fcce07b6dcd0331c8cc609192aeff5e1924f8",
-                    "tag": "n9.0.2"
+                    "commit": "74e4393595cf2b5857f0da925c4e0dd74ea306e5",
+                    "tag": "n9.1"
                 },
                 {
                     "type": "patch",
@@ -543,6 +543,10 @@
                     "type": "git",
                     "url": "https://github.com/microsoft/mimalloc.git",
                     "tag": "v2.2.7"
+                },
+                {
+                    "type": "patch",
+                    "path": "../vcpkg/overlay-ports/mimalloc/reseed-heaps.diff"
                 }
             ],
             "config-opts": [
@@ -553,6 +557,7 @@
                 "-DMI_BUILD_STATIC=OFF",
                 "-DMI_BUILD_SHARED=ON",
                 "-DMI_INSTALL_TOPLEVEL=ON",
+                "-DMI_NO_OPT_ARCH=ON",
                 "-DMI_OVERRIDE=OFF",
                 "-DMI_SECURE=ON",
                 "-DMI_USE_CXX=ON"
@@ -686,8 +691,8 @@
             "sources": [
                 {
                     "type": "archive",
-                    "url": "https://curl.se/download/curl-8.23.0.tar.xz",
-                    "sha256": "8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5"
+                    "url": "https://curl.se/download/curl-8.24.0.tar.xz",
+                    "sha256": "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
                 },
                 {
                     "type": "patch",
@@ -695,11 +700,11 @@
                 },
                 {
                     "type": "patch",
-                    "path": "../vcpkg/overlay-ports/curl/poll-idle-connection-input.patch"
+                    "path": "../vcpkg/overlay-ports/curl/wait-for-http2-stream-limit.patch"
                 },
                 {
                     "type": "patch",
-                    "path": "../vcpkg/overlay-ports/curl/wait-for-http2-stream-limit.patch"
+                    "path": "../vcpkg/overlay-ports/curl/pass-through-unknown-content-codings.patch"
                 }
             ],
             "config-opts": [
@@ -780,6 +785,18 @@
                     "type": "file",
                     "dest": "Caches/HSTSPreload/",
                     "path": "vendor/transport_security_state_static.json"
+                },
+                {
+                    "type": "file",
+                    "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/Noto-COLRv1.ttf",
+                    "dest": "Caches/NotoEmoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/",
+                    "sha256": "0ae57fe58645638523ba35f388d93739d292539a9acb84df5700c81b1e1a28d2"
+                },
+                {
+                    "type": "file",
+                    "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/LICENSE",
+                    "dest": "Caches/NotoEmoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/",
+                    "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
                 },
                 {
                     "type": "shell",
