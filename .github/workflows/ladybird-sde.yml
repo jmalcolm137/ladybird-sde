@@ -93,7 +93,7 @@ jobs:
           toolchain: "1.98.0"
 
       - name: Cache vcpkg & ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             Build/caches/vcpkg-binary-cache
@@ -103,7 +103,7 @@ jobs:
             ladybird-sde-vcpkg-
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/registry
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Libraries/LibJS/Flap/Cargo.lock') }}
