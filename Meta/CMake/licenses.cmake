@@ -38,6 +38,10 @@ set(building_flatpak OFF)
 if (DEFINED ENV{FLATPAK_ID} AND DEFINED ENV{FLATPAK_DEST})
     set(building_flatpak ON)
     set(flatpak_manifest "${LADYBIRD_SOURCE_DIR}/Meta/CMake/flatpak/org.ladybird.Ladybird.json")
+    set(app_flatpak_manifest "${LADYBIRD_SOURCE_DIR}/Meta/CMake/flatpak/$ENV{FLATPAK_ID}.json")
+    if (EXISTS "${app_flatpak_manifest}")
+        set(flatpak_manifest "${app_flatpak_manifest}")
+    endif()
     list(APPEND licenses_arguments
         --flatpak-manifest "${flatpak_manifest}"
         --flatpak-licenses-dir "$ENV{FLATPAK_DEST}/share/licenses/$ENV{FLATPAK_ID}"
