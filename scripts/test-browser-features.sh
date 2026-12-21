@@ -20,3 +20,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 "$ROOT/scripts/test-permissions-manager.sh"
 "$ROOT/scripts/test-compositor-loss.sh"
 "$ROOT/scripts/test-quick-parity.sh"
+# Mandatory live web smoke test: every build must load these real pages and
+# follow a link on Wikipedia.
+"$ROOT/scripts/test-web-smoke.py"

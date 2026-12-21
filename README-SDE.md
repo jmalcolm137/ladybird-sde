@@ -187,7 +187,28 @@ It runs the engine-side User-Agent/navigator-mode/inline-completion/drag
 protocol tests, the native spoofing dialogs, the address-bar inline-completion
 behaviour, the native drag source, an end-to-end compatibility-report
 submission against a local report service, the crash-report notification and
-review flow, and the Process Manager.
+review flow, and the Process Manager, plus the mandatory live web smoke test.
+
+### Mandatory live web smoke test
+
+Every build of Ladybird SDE must pass the live web smoke test before publishing:
+
+```sh
+scripts/test-web-smoke.py
+```
+
+The test drives the real engine host and requires it to load the Wikipedia page
+for Ladybird, click a link on that page and load the resulting page, and load
+both `https://news.ycombinator.com/` and `https://lwn.net/` successfully. It is
+run by CI (`ladybird-sde.yml`) and must also be run against each Flatpak and
+Halcyon package build. For an installed or extracted engine:
+
+```sh
+LADYBIRD_ENGINE_HOST=/usr/lib/sde/bin/ladybird-engine-host scripts/test-web-smoke.py
+```
+
+Never publish a build that skips or fails this test; fix the page-loading
+problem first.
 
 `scripts/test-install.sh` installs into a disposable prefix with no `sudo` and
 asserts the frontend, engine, resources, app file, icon, and desktop entry.

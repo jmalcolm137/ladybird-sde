@@ -100,6 +100,27 @@ jobs:
           cache: false
           upload-artifact: false
 
+      - name: Load mandatory live web pages
+        timeout-minutes: 10
+        env:
+          SMOKE_TMP: ${{ runner.temp }}/web-smoke
+          TMPDIR: ${{ runner.temp }}/web-smoke
+        run: |
+          set -euo pipefail
+          mkdir -p "$SMOKE_TMP"
+          flatpak install --user --noninteractive --bundle "$BUNDLE"
+          flatpak override --user --filesystem="$SMOKE_TMP" "$APP_ID"
+          cat > "$SMOKE_TMP/ladybird-engine-host" <<'EOF'
+          #!/bin/sh
+          exec flatpak run --arch=x86_64 --branch=stable \
+              --command=/app/libexec/LadybirdEngine \
+              --env=LADYBIRD_SDE_DISABLE_SESSION_RESTORE=1 \
+              "$APP_ID" "$@"
+          EOF
+          chmod +x "$SMOKE_TMP/ladybird-engine-host"
+          LADYBIRD_ENGINE_HOST="$SMOKE_TMP/ladybird-engine-host" \
+              ./scripts/test-web-smoke.py
+
       - name: Checksum
         run: sha256sum "$BUNDLE" > "$BUNDLE.sha256"
 

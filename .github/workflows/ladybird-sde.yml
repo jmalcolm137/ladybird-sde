@@ -148,3 +148,10 @@ jobs:
           ./scripts/test-stage4-structure.py
           ./scripts/test-memfd-frames.py
           ./scripts/test-engine-features.py
+
+      - name: Load mandatory live web pages
+        timeout-minutes: 10
+        env:
+          SERENITY_RES_ROOT: ${{ github.workspace }}/Base/res
+        run: |
+          ./scripts/test-web-smoke.py
