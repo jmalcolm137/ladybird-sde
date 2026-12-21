@@ -167,14 +167,14 @@ struct PartitionHeapCleanup {
 
     ~PartitionHeapCleanup()
     {
-        // C++ thread-local destructors run before mimalloc's pthread key
-        // destructor. Free the cached heaps before mimalloc tears them down.
-        for (auto*& heap : s_partition_heaps) {
-            if (heap) {
-                mi_heap_delete(heap);
-                heap = nullptr;
-            }
-        }
+        // mimalloc deletes thread-owned heaps from a pthread key destructor.
+        // On glibc, C++ thread-local destructors run before pthread key
+        // destructors. On musl, libc++abi implements them with a pthread key
+        // too, so mimalloc may already have deleted the heaps by the time this
+        // runs. Forget the cached pointers without deleting the heaps; mimalloc
+        // owns their teardown in either order.
+        for (auto*& heap : s_partition_heaps)
+            heap = nullptr;
         s_partition_heap_cleanup_has_run = true;
     }
 };
