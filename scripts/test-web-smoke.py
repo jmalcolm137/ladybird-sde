@@ -383,9 +383,11 @@ def main():
         client.send({"type": "quit"})
         client = None
         try:
-            engine_proc.wait(timeout=15)
+            return_code = engine_proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             raise TimeoutError("engine did not exit after quit command")
+        if return_code != 0:
+            raise AssertionError(f"engine exited with status {return_code}")
 
         crash_reports = []
         for root, _dirs, files in os.walk(os.path.join(tmp, "data")):
