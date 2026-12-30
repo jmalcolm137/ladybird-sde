@@ -6,7 +6,7 @@
 
 //! The console namespace of https://console.spec.whatwg.org, and the client a host gives it to print with.
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use liballocator::Vector;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
@@ -32,7 +33,7 @@ use crate::runtime::print::{PrintContext, print};
 use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
 use crate::source_code::SourceCode;
 use crate::source_range::{Position, SourceRange};
-use crate::utf16::{Utf16View, concatenate, to_utf16_fly_string, utf16_from_wtf8};
+use crate::utf16::{Utf16View, concatenate, to_utf16_fly_string};
 
 pub type LogLevel = ConsoleLogLevel;
 
@@ -67,7 +68,7 @@ pub enum PrinterArguments<'vm> {
 pub struct Console {
     header: CellHeader,
     realm: Gc<Realm>,
-    client: Cell<Option<Gc<ConsoleClient>>>,
+    client: RecordedCell<Option<Gc<ConsoleClient>>>,
 
     #[gc(untraced)]
     counters: RefCell<HashMap<Utf16FlyString, u32>>,
@@ -85,14 +86,14 @@ const DEFAULT_LABEL: &str = "default";
 /// What Utf16String::formatted() makes of a message with a label in it: the label between `before` and `after`.
 fn message_with_label(vm: &Vm, before: &str, label: &Utf16String, after: &str) -> Value {
     let (before, after) = (Utf16String::from_utf8(before), Utf16String::from_utf8(after));
-    Value::from_string(PrimitiveString::create(
+    Value::from_utf16_string(
         vm,
         concatenate(&[
             Utf16View::of_string(&before),
             Utf16View::of_string(label),
             Utf16View::of_string(&after),
         ]),
-    ))
+    )
 }
 
 impl Console {
@@ -100,7 +101,7 @@ impl Console {
         vm.heap().allocate(|_| Console {
             header: CellHeader::for_class(Self::CLASS),
             realm,
-            client: Cell::new(None),
+            client: RecordedCell::new(None),
             counters: RefCell::default(),
             timer_table: RefCell::default(),
             group_stack: RefCell::default(),
@@ -165,7 +166,7 @@ impl Console {
                     first.as_string().utf16_string_view(),
                 ]);
                 // 2. Set data[0] to concat.
-                data.set(0, Value::from_string(PrimitiveString::create(vm, concat)));
+                data.set(0, Value::from_utf16_string(vm, concat));
             }
         }
 
@@ -718,19 +719,6 @@ impl Console {
         arguments
     }
 
-    /// Writes what a host's debug output shows of a message to the standard error, as dbgln() does.
-    pub fn output_debug_message(&self, log_level: LogLevel, output: Utf16View<'_>) {
-        let prefix = match log_level {
-            LogLevel::Debug => "\x1b[32;1m(js debug)\x1b[0m",
-            LogLevel::Error => "\x1b[32;1m(js error)\x1b[0m",
-            LogLevel::Info => "\x1b[32;1m(js info)\x1b[0m",
-            LogLevel::Log => "\x1b[32;1m(js log)\x1b[0m",
-            LogLevel::Warn => "\x1b[32;1m(js warn)\x1b[0m",
-            _ => "\x1b[32;1m(js)\x1b[0m",
-        };
-        ak::warnln!("{prefix} {}", crate::terminal::escape_for_terminal(&output.to_utf8()));
-    }
-
     pub fn report_exception(
         &self,
         name: Utf16View<'_>,
@@ -1254,7 +1242,7 @@ impl ConsoleClient {
                 let css_style = current.to_utf16_string(vm)?;
                 self.add_css_style_to_current_message(Utf16View::of_string(&css_style));
             }
-            converted = Some(Value::from_string(PrimitiveString::create(vm, Utf16String::default())));
+            converted = Some(Value::from_utf16_string(vm, Utf16String::default()));
         }
 
         // 7. If any of the previous steps set converted, replace specifier in target with converted.
@@ -1274,7 +1262,7 @@ impl ConsoleClient {
 
         // 7. Let result be a list containing target together with the elements of args starting from the third onward.
         let result = MarkedVec::with_capacity(vm, args.len() - 1);
-        result.push(Value::from_string(PrimitiveString::create(vm, target)));
+        result.push(Value::from_utf16_string(vm, target));
         for i in 2..args.len() {
             result.push(args.get(i).expect("the index is in bounds"));
         }
@@ -1287,7 +1275,7 @@ impl ConsoleClient {
         let values = MarkedVec::new(vm);
         values.push(value);
         let formatted = self.generically_format_values(vm, &values)?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     pub fn generically_format_values(&self, vm: &Vm, values: &MarkedVec<'_, Value>) -> ThrowCompletionOr<Utf16String> {
@@ -1324,10 +1312,8 @@ impl ConsoleClient {
             }
             first = false;
         }
-        Ok(utf16_from_wtf8(&builder).map_or_else(
-            || Utf16String::from_utf8(&String::from_utf8_lossy(&builder)),
-            |code_units| Utf16String::from_utf16(&code_units),
-        ))
+        Ok(Utf16String::from_wtf8(&builder)
+            .unwrap_or_else(|| Utf16String::from_utf8(&String::from_utf8_lossy(&builder))))
     }
 }
 

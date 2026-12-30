@@ -17,7 +17,8 @@ use crate::css::style_value::{
     GridTrackSizeListPayload, PositionPayload, RatioPayload, RectPayload, ScrollbarColorPayload, ShadowPayload,
     TransformationPayload,
 };
-use ak::math;
+use libgfx_rust::trigonometry;
+pub(crate) use libweb_css_parser::css::table_group_builder::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -50,34 +51,6 @@ use crate::css::property_metadata::property_id;
 use crate::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};
 use crate::css::style_value::{GridTrackEntryKind, RetainedGridTrackEntry, RetainedStyleValueData, StyleValueData};
 
-/// The style groups' indices, which `computed_value_types` exports to the host: the C++
-/// StyleGroupIndex numbering, which the host static-asserts these against.
-pub(crate) mod group_index {
-    pub const INHERITED_LIST_TABLE: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_INHERITED_LIST_TABLE;
-    pub const INHERITED_UI: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_INHERITED_UI;
-    pub const INHERITED_SVG: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_INHERITED_SVG;
-    pub const INHERITED_TEXT: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_INHERITED_TEXT;
-    pub const FONT: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_FONT;
-    pub const ANIMATION: usize = 5;
-    pub const SVG_RESET: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_SVG_RESET;
-    pub const GRID: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_GRID;
-    pub const ANCHOR: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_ANCHOR;
-    pub const EFFECTS: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_EFFECTS;
-    pub const MASK: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_MASK;
-    pub const TEXT_RESET: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_TEXT_RESET;
-    pub const CONTENT: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_CONTENT;
-    pub const TRANSFORM: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_TRANSFORM;
-    pub const BACKGROUND: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_BACKGROUND;
-    pub const BORDER: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_BORDER;
-    pub const ALIGNMENT: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_ALIGNMENT;
-    pub const MISC_LAYOUT: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_MISC_LAYOUT;
-    pub const MISC_INTERACTION: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_MISC_INTERACTION;
-    pub const SIZING: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_SIZING;
-    pub const SURROUND: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_SURROUND;
-    pub const BOX: usize = crate::css::computed_value_types::STYLE_GROUP_INDEX_BOX;
-    pub const COUNT: usize = 22;
-}
-
 /// What one table-driven group build reads beside the table: the color resolution input (whose current color is the
 /// element's own resolved color), the used color-scheme, the animated overlay over the table, and platform font data.
 pub(crate) struct GroupBuildInputs<'a> {
@@ -106,6 +79,9 @@ pub struct FfiFontGroupBuildInputs {
     pub font_x_height: f32,
     pub font_cap_height: f32,
     pub font_zero_advance: f32,
+    /// The advance of the CJK water ideograph, where `font_has_ideographic_advance` says a font has a glyph for it.
+    pub font_ideographic_advance: f32,
+    pub font_has_ideographic_advance: bool,
     pub first_available_font: *const c_void,
     pub font_cascade_list: *const c_void,
     pub font_weight: f64,
@@ -899,76 +875,6 @@ fn build_grid_group(values: &LonghandSource, parent: GroupShares<'_>) -> *const 
 // travel as retained handles in an assembly struct that a registered C++
 // assembler transcribes into the payload.
 
-/// The C++ TransformFunctionParameterType codes the generated parameter
-/// table uses.
-pub(crate) const TRANSFORM_PARAMETER_ANGLE: u8 = 0;
-pub(crate) const TRANSFORM_PARAMETER_LENGTH: u8 = 1;
-pub(crate) const TRANSFORM_PARAMETER_LENGTH_NONE: u8 = 2;
-pub(crate) const TRANSFORM_PARAMETER_LENGTH_PERCENTAGE: u8 = 3;
-pub(crate) const TRANSFORM_PARAMETER_NUMBER: u8 = 4;
-pub(crate) const TRANSFORM_PARAMETER_NUMBER_PERCENTAGE: u8 = 5;
-
-pub(crate) fn angle_unit_index(name: &str) -> usize {
-    crate::css::calc::ANGLE_UNIT_NAMES
-        .iter()
-        .position(|unit| *unit == name)
-        .expect("the angle unit table names every unit")
-}
-
-/// Convert to radians using the ratio between the two units.
-pub(crate) fn angle_value_to_radians(value: f64, unit: u8) -> f64 {
-    let rad = angle_unit_index("rad");
-    if unit as usize == rad {
-        return value;
-    }
-    (crate::css::calc::ANGLE_UNIT_CANONICAL_RATIOS[unit as usize] / crate::css::calc::ANGLE_UNIT_CANONICAL_RATIOS[rad])
-        * value
-}
-
-/// An angle in radians, with the C++ conversion order: calc resolves to canonical degrees first.
-/// None for a value that is not an angle or a calculation that resolves without context.
-pub(crate) fn angle_radians(data: &StyleValueData) -> Option<f64> {
-    match data {
-        StyleValueData::Angle { value, unit } => Some(angle_value_to_radians(*value, *unit)),
-        StyleValueData::Calculated { .. } => {
-            let degrees = crate::css::calc::resolve_calculated_angle_without_context(data)?;
-            Some(angle_value_to_radians(degrees, angle_unit_index("deg") as u8))
-        }
-        _ => None,
-    }
-}
-
-/// An angle-typed transform argument in radians.
-pub(crate) fn transform_angle_radians(data: &StyleValueData) -> f64 {
-    if let StyleValueData::Angle { value, unit } = data {
-        let period = match crate::css::calc::ANGLE_UNIT_NAMES[*unit as usize] {
-            "deg" => 360.0,
-            "grad" => 400.0,
-            "rad" => std::f64::consts::TAU,
-            "turn" => 1.0,
-            _ => unreachable!("the angle unit table names every unit"),
-        };
-        // NB: Reduce literal angles before unit conversion, which can round away their periodic equivalence.
-        return angle_value_to_radians(value % period, *unit);
-    }
-    let degrees = angle_degrees(data)
-        .expect("a computed transform angle is an angle or a calculation that resolves without context");
-    // NB: Calculated angles resolve in canonical degrees.
-    (degrees % 360.0).to_radians()
-}
-
-/// An angle in degrees. None for a value that is not an angle or a calculation that resolves
-/// without context.
-pub(crate) fn angle_degrees(data: &StyleValueData) -> Option<f64> {
-    match data {
-        StyleValueData::Angle { value, unit } => {
-            Some(crate::css::calc::ANGLE_UNIT_CANONICAL_RATIOS[*unit as usize] * value)
-        }
-        StyleValueData::Calculated { .. } => crate::css::calc::resolve_calculated_angle_without_context(data),
-        _ => None,
-    }
-}
-
 /// The C++ Length::from_style_value followed by absolute_length_to_px_without_rounding: a
 /// percentage resolves against the basis when there is one, and calc against it or zero. None for
 /// a value that is not an absolute length, a percentage or a calculation that resolves.
@@ -1236,32 +1142,40 @@ pub(crate) fn transformation_to_matrix(
         functions::SKEW => {
             if count == 1 {
                 let mut matrix = matrix_identity();
-                matrix[1] = math::tan(get_value(0));
+                matrix[1] = trigonometry::tan(get_value(0));
                 return matrix;
             }
             if count == 2 {
                 let mut matrix = matrix_identity();
-                matrix[1] = math::tan(get_value(0));
-                matrix[4] = math::tan(get_value(1));
+                matrix[1] = trigonometry::tan(get_value(0));
+                matrix[4] = trigonometry::tan(get_value(1));
                 return matrix;
             }
         }
         functions::SKEW_X => {
             if count == 1 {
                 let mut matrix = matrix_identity();
-                matrix[1] = math::tan(get_value(0));
+                matrix[1] = trigonometry::tan(get_value(0));
                 return matrix;
             }
         }
         functions::SKEW_Y if count == 1 => {
             let mut matrix = matrix_identity();
-            matrix[4] = math::tan(get_value(0));
+            matrix[4] = trigonometry::tan(get_value(0));
             return matrix;
         }
         _ => {}
     }
     // An unhandled function and argument-count combination is the identity.
     matrix_identity()
+}
+
+/// The matrix of a <transform-function> value, row by row, if it has one without a layout.
+pub fn transform_matrix(value: &crate::css::typed_om::RetainedStyleValue) -> Option<[f32; 16]> {
+    let mut matrix = [0.0_f32; 16];
+    let mut is_2d = true;
+    rust_transform_list_to_abstract_matrix(value.data(), ak::SpanMut::new(matrix.as_mut_slice()), &mut is_2d)
+        .then_some(matrix)
 }
 
 /// The abstract matrix of a parsed `transform` value or of one transform function, as DOMMatrix
@@ -1444,6 +1358,36 @@ fn lower_transformation(data: &StyleValueData) -> ComputedResolvedTransform {
     baked_matrix_entry(transformation_to_matrix(function, values))
 }
 
+/// Updates the individual transforms, the transform list and their resolved sequence.
+pub(super) fn fill_transform_functions(values: &LonghandSource, payload: &mut TransformValues) {
+    let mut resolved: Vec<ComputedResolvedTransform> = Vec::new();
+    // Pre-lower in the order the transformation matrix accumulates them:
+    // translate, rotate, scale, then the transform property's functions.
+    let mut individual = |property: u16| -> ComputedStyleValueHandle {
+        match values.value(property) {
+            Some(data @ StyleValueData::Transformation { .. }) => {
+                resolved.push(lower_transformation(data));
+                ComputedStyleValueHandle::from_retained(values.handle(property))
+            }
+            _ => ComputedStyleValueHandle::empty(),
+        }
+    };
+    payload.translate = individual(property_id::TRANSLATE);
+    payload.rotate = individual(property_id::ROTATE);
+    payload.scale = individual(property_id::SCALE);
+
+    payload.transformations = match values.value(property_id::TRANSFORM) {
+        Some(StyleValueData::ValueList { values: list, .. }) => {
+            for value in list.as_slice() {
+                resolved.push(lower_transformation(value.data()));
+            }
+            ComputedStyleValueHandle::from_retained(values.handle(property_id::TRANSFORM))
+        }
+        _ => ComputedStyleValueHandle::empty(),
+    };
+    payload.resolved_transforms = RetainedComputedResolvedTransformList::from_vec(resolved);
+}
+
 /// Builds the complete transform payload in Rust, including paint-ready
 /// matrices and retained computed-value handles.
 fn build_transform_group(
@@ -1461,32 +1405,6 @@ fn build_transform_group(
             Some(_) => ComputedStyleValueHandle::from_retained(values.handle(property)),
             None => ComputedStyleValueHandle::empty(),
         }
-    };
-
-    let mut resolved: Vec<ComputedResolvedTransform> = Vec::new();
-    // Pre-lower in the order the transformation matrix accumulates them:
-    // translate, rotate, scale, then the transform property's functions.
-    let mut individual = |property: u16| -> ComputedStyleValueHandle {
-        match values.value(property) {
-            Some(data @ StyleValueData::Transformation { .. }) => {
-                resolved.push(lower_transformation(data));
-                retained(property)
-            }
-            _ => ComputedStyleValueHandle::empty(),
-        }
-    };
-    let translate = individual(property_id::TRANSLATE);
-    let rotate = individual(property_id::ROTATE);
-    let scale = individual(property_id::SCALE);
-
-    let transform_list = match values.value(property_id::TRANSFORM) {
-        Some(StyleValueData::ValueList { values: list, .. }) => {
-            for value in list.as_slice() {
-                resolved.push(lower_transformation(value.data()));
-            }
-            retained(property_id::TRANSFORM)
-        }
-        _ => ComputedStyleValueHandle::empty(),
     };
 
     let (transform_origin_x, transform_origin_y, transform_origin_z) = match values.value(property_id::TRANSFORM_ORIGIN)
@@ -1527,14 +1445,10 @@ fn build_transform_group(
 
     builder.finish_with(
         |payload: &mut TransformValues| {
-            payload.transformations = transform_list;
-            payload.resolved_transforms = RetainedComputedResolvedTransformList::from_vec(resolved);
+            fill_transform_functions(values, payload);
             payload.transform_origin_x = transform_origin_x;
             payload.transform_origin_y = transform_origin_y;
             payload.transform_origin_z = transform_origin_z;
-            payload.rotate = rotate;
-            payload.translate = translate;
-            payload.scale = scale;
             payload.has_perspective = has_perspective;
             payload.perspective_px = perspective_px;
             payload.perspective_origin_x = perspective_origin_x;
@@ -2446,6 +2360,26 @@ fn text_box_edge_codes(data: &StyleValueData) -> ComputedTextBoxEdge {
     }
 }
 
+/// Updates the element's color and every other color an inherited text group holds, which may read it.
+pub(super) fn fill_inherited_text_colors(
+    values: &LonghandSource,
+    input: &ColorResolutionInput,
+    payload: &mut InheritedTextValues,
+) {
+    let data = |property| values.value(property).expect("the table holds every color");
+    let color = |property| resolved_color(input, property, data(property)).expect("a computed color resolves");
+    let held_color = |property| style_color(data(property), input).expect("a computed color resolves");
+    payload.color = color(property_id::COLOR);
+    payload.color_style_value = ComputedStyleValueHandle::from_retained(values.handle(property_id::COLOR));
+    payload.webkit_text_fill_color = color(property_id::_WEBKIT_TEXT_FILL_COLOR);
+    payload.webkit_text_stroke_color = held_color(property_id::_WEBKIT_TEXT_STROKE_COLOR);
+    payload.text_emphasis_color = held_color(property_id::TEXT_EMPHASIS_COLOR);
+    if !payload.text_shadow.as_slice().is_empty() {
+        payload.text_shadow =
+            RetainedComputedShadowList::from_vec(lower_shadow_layers(values, property_id::TEXT_SHADOW, input));
+    }
+}
+
 /// Builds the complete inherited text payload in Rust.
 fn build_inherited_text_group(
     values: &LonghandSource,
@@ -2510,6 +2444,29 @@ fn build_inherited_text_group(
     };
     let word_spacing = spacing(property_id::WORD_SPACING);
     let letter_spacing = spacing(property_id::LETTER_SPACING);
+
+    // https://drafts.csswg.org/css-text-4/#text-autospace-property
+    // normal behaves as ideograph-alpha ideograph-numeric, and auto as the user agent chooses, which is the same here.
+    let text_autospace = {
+        use crate::css::computed_value_types::text_autospace as flags;
+        let flag_of = |keyword| match keyword {
+            keyword::NORMAL | keyword::AUTO => flags::IDEOGRAPH_ALPHA | flags::IDEOGRAPH_NUMERIC,
+            keyword::IDEOGRAPH_ALPHA => flags::IDEOGRAPH_ALPHA,
+            keyword::IDEOGRAPH_NUMERIC => flags::IDEOGRAPH_NUMERIC,
+            keyword::PUNCTUATION => flags::PUNCTUATION,
+            keyword::REPLACE => flags::REPLACE,
+            _ => 0,
+        };
+        match values.value(property_id::TEXT_AUTOSPACE) {
+            Some(StyleValueData::Keyword { keyword: code }) => flag_of(*code),
+            Some(StyleValueData::ValueList { values: list, .. }) => list
+                .as_slice()
+                .iter()
+                .filter_map(|item| keyword_of(item.data()))
+                .fold(0, |flags, code| flags | flag_of(code)),
+            _ => unreachable!("a computed text-autospace is a keyword or a keyword list"),
+        }
+    };
     let underline_offset_used = if underline_offset_is_auto {
         CssPixels::from_integer(2)
     } else {
@@ -2519,6 +2476,7 @@ fn build_inherited_text_group(
     builder.finish_with(
         |payload: &mut InheritedTextValues| {
             payload.text_shadow = RetainedComputedShadowList::from_vec(text_shadows);
+            payload.text_autospace = text_autospace;
             payload.text_underline_position = ComputedTextUnderlinePosition {
                 horizontal: *horizontal,
                 vertical: *vertical,
@@ -2803,9 +2761,13 @@ fn build_text_reset_group(
     // The builder reads the thickness value only for the length kind.
     let thickness_value = values.handle(property_id::TEXT_DECORATION_THICKNESS);
     let thickness_kind = match thickness_value.optional_data() {
-        Some(StyleValueData::Keyword { keyword: code }) if *code == keyword::AUTO => 0u8,
-        Some(StyleValueData::Keyword { keyword: code }) if *code == keyword::FROM_FONT => 1u8,
-        Some(_) => 2u8,
+        Some(StyleValueData::Keyword { keyword: code }) if *code == keyword::AUTO => {
+            crate::css::computed_value_types::text_decoration_thickness_kind::AUTO
+        }
+        Some(StyleValueData::Keyword { keyword: code }) if *code == keyword::FROM_FONT => {
+            crate::css::computed_value_types::text_decoration_thickness_kind::FROM_FONT
+        }
+        Some(_) => crate::css::computed_value_types::text_decoration_thickness_kind::LENGTH_PERCENTAGE,
         None => unreachable!("the table holds text-decoration-thickness"),
     };
 
@@ -3186,8 +3148,16 @@ fn build_box_group(
             None => none,
         }
     };
-    let contain_intrinsic_width = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_WIDTH);
-    let contain_intrinsic_height = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_HEIGHT);
+    let mut contain_intrinsic_width = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_WIDTH);
+    let mut contain_intrinsic_height = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_HEIGHT);
+    // INTEROP: content-visibility: auto makes contain-intrinsic-size gain auto, so that an element that starts skipping
+    //          its contents keeps the size it was last rendered with, as in other engines.
+    //          https://github.com/w3c/csswg-drafts/issues/8407
+    if matches!(values.value(property_id::CONTENT_VISIBILITY), Some(StyleValueData::Keyword { keyword: code }) if *code == keyword::AUTO)
+    {
+        contain_intrinsic_width.has_auto = true;
+        contain_intrinsic_height.has_auto = true;
+    }
 
     let aspect_ratio = match values.value(property_id::ASPECT_RATIO) {
         Some(StyleValueData::ValueList { values: list, .. }) => {

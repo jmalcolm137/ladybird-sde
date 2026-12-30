@@ -8,6 +8,7 @@
 //! update decides it, and the wakeups that keep the main thread's view of them current. The host answers what the
 //! layout, paint and observer state of the document says of their targets.
 
+use super::animated_style_updates;
 use super::animation::{AnimationCell, AnimationHandle};
 use super::composite_order::composite_order;
 use super::document_animations::{DocumentAnimationSetKind, DocumentAnimations};
@@ -15,14 +16,17 @@ use super::effect::{AnimationEffectCell, AnimationEffectId, CompositorAnimationS
 use super::ffi::{FfiKeepAlive, element_tree_order};
 use super::host_timing::{FfiAnimationKind, FfiAnimationTimingState, FfiCompositorAnchorKind};
 use super::keyframes::{KeyframeSet, KeyframeValue};
-use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
+use super::throttling::{
+    can_skip_per_frame_animation_tick, can_skip_per_frame_style_update, is_held_in_skipped_contents,
+};
 use super::timing::{AnimationEffectPhase, AnimationPlayState, TimeValueType};
+use crate::css::absolutize::{Absolutized, ElementFacts, absolutize_with_element_facts};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{keyword, overflow, positioning, transform_box, vector_effect};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels, FfiCssPixelSize};
 use crate::css::property_metadata::property_id;
 use crate::css::selector::{PseudoElementType, pseudo_element_from_ffi};
-use crate::css::style_value::StyleValueData;
+use crate::css::style_value::{RetainedStyleValueData, StyleValueData, retain_style_value};
 use crate::css::transform_functions::multiply_transform_functions;
 use crate::dom::attributes::{HTML_NAMESPACE, SVG_NAMESPACE};
 use crate::dom::box_description::dom_node_of_row;
@@ -35,7 +39,7 @@ use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::strings::units_equal_ascii;
 use crate::fast_hash::{FastMap, FastSet};
-use crate::html::title::body_element;
+use crate::html::body::body_element;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts;
 use crate::layout::row_reads::RowSnapshot;
@@ -159,10 +163,7 @@ pub struct FfiCompositorUpdateHost {
     pub viewport_size: FfiCssPixelSize,
     pub viewport_mapping: *const FfiViewportMapping<'static>,
     pub force_dark_applies: bool,
-    pub has_throttled_animation_style_update: bool,
     pub time_origin: f64,
-    pub has_last_animation_frame_timestamp: bool,
-    pub last_animation_frame_timestamp: f64,
     pub keep_alive: FfiKeepAlive,
     pub layout_node: unsafe extern "C" fn(context: *mut c_void, target: FfiCompositorTarget) -> NodeSlotId,
     /// Has the box retain content that its compositor animations may show, or stop retaining it.
@@ -184,7 +185,6 @@ pub struct FfiCompositorUpdateHost {
         unsafe extern "C" fn(context: *mut c_void, layout_node: NodeSlotId, kind: FfiCompositorFrameKind),
     /// Maps the viewport again, through the visual contexts forcing a node changed.
     pub refresh_viewport_mapping: unsafe extern "C" fn(context: *mut c_void),
-    pub note_throttled_animation_style_update: unsafe extern "C" fn(context: *mut c_void),
 }
 
 /// What an update of a document's compositor animations leaves the host to do.
@@ -197,18 +197,88 @@ pub struct FfiCompositorUpdateOutcome {
     pub wakeup_delay: f64,
 }
 
-/// What a wakeup of the compositor animations of a document leaves the host to do.
-#[repr(C)]
+/// What a wakeup of the compositor animations of a document found.
 #[derive(Default)]
-pub struct FfiCompositorWakeupOutcome {
-    pub has_next_wakeup_delay: bool,
-    pub next_wakeup_delay: f64,
-    pub reached_wakeup: bool,
-    pub reached_compositor_active_start: bool,
+pub(super) struct CompositorWakeupOutcome {
+    pub(super) next_wakeup_delay: Option<f64>,
+    pub(super) reached_wakeup: bool,
+    pub(super) reached_compositor_active_start: bool,
 }
 
-unsafe extern "C" {
-    fn web_animation_set_needs_animated_style_update(effect: *const c_void, target: NonNull<c_void>);
+/// What a keyframe value of `target` computes to for the compositor, which offloads an animation only where the value is
+/// what a sample on the main thread would compute: a value written as a token stream is substituted against the
+/// custom-property store the target holds now and the one it inherits from. Returns a retained style value, or null where
+/// the value does not compute.
+///
+/// # Safety
+///
+/// The call must be made on the document's thread. The target must name a live element that holds a style, each store must
+/// be null or live, and `declared_value` must be a live style value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn animations_resolve_compositor_keyframe_value(
+    host: &DocumentHost,
+    read: &BegunRead,
+    target: &FfiCompositorTarget,
+    custom_property_store: *const c_void,
+    inheritance_custom_property_store: *const c_void,
+    document_base_url: *const u8,
+    document_base_url_length: usize,
+    property_id: u16,
+    declared_value: *const c_void,
+) -> *const c_void {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, declared_value, document_base_url) = unsafe {
+        (
+            main_thread(host),
+            &*declared_value.cast::<StyleValueData>(),
+            ak::slice_from_raw_parts(document_base_url, document_base_url_length),
+        )
+    };
+    // SAFETY: Guaranteed by the caller.
+    let element = unsafe { NodeRef::from_cell(target.element.cast().as_ref(), &main_thread) };
+    let pseudo_kind = target.has_pseudo_element.then_some(target.pseudo_element);
+    let mut facts = ElementFacts::new(main_thread, host, read, element, pseudo_kind);
+
+    // SAFETY: The value is live, and the handle takes the reference.
+    let mut value = unsafe { RetainedStyleValueData::from_retained_pointer(retain_style_value(declared_value)) };
+    if matches!(value.data(), StyleValueData::Unresolved(_)) {
+        // Whether a `style()` query reads the sibling position is noted when the main thread samples the same value.
+        let style_query_references = std::cell::RefCell::new(None);
+        value = facts.with_engine(|engine, node| {
+            engine.substitute_keyframe_value(
+                node.expect("an element that holds a style has a style node"),
+                pseudo_kind,
+                custom_property_store,
+                inheritance_custom_property_store,
+                property_id,
+                &[],
+                &value,
+                &style_query_references,
+                // NB: The main thread drew the keys when it sampled the same value.
+                None,
+            )
+        });
+    }
+    if matches!(
+        value.data(),
+        StyleValueData::GuaranteedInvalid | StyleValueData::Unresolved(_) | StyleValueData::PendingSubstitution { .. }
+    ) {
+        return std::ptr::null();
+    }
+    // Absolutizing against the target's used color-scheme collapses light-dark() as computing the value would, so
+    // the color the builder resolves needs no length context.
+    let (length, color_scheme) = facts.length_resolution_context_and_color_scheme();
+    let absolutized = absolutize_with_element_facts(
+        value.data(),
+        &length,
+        Some(color_scheme),
+        document_base_url,
+        Some(&facts),
+    );
+    match absolutized {
+        Some(Absolutized::Changed(value)) => value.into_raw().cast(),
+        Some(Absolutized::Unchanged) | None => value.into_raw().cast(),
+    }
 }
 
 /// Asks the next style update for an observation sample of `effect`.
@@ -222,8 +292,14 @@ pub(crate) fn request_observation_sample(effect: &AnimationEffectCell) {
 pub(crate) fn set_needs_animated_style_update(effect: &AnimationEffectCell) {
     let target = effect.borrow().target_element();
     if let Some(target) = target {
-        // SAFETY: The effect keeps its target alive.
-        unsafe { web_animation_set_needs_animated_style_update(std::ptr::from_ref(effect).cast(), target) };
+        // SAFETY: The effect keeps its target alive, and what lends the effect holds a reference to it.
+        let (target, effect) = unsafe {
+            (
+                NodeRef::from_cell_unchecked(target.cast()),
+                EffectHandle::retained_from_host(effect),
+            )
+        };
+        animated_style_updates::set_needs_animated_style_update(target.document(), &effect);
     }
 }
 
@@ -408,6 +484,7 @@ impl ForcedCompositorFrames {
 /// What a pass knows as it goes, which the host's queries read back through its callbacks.
 struct Pass<'a> {
     host: &'a FfiCompositorUpdateHost,
+    last_frame_timestamp: Option<f64>,
     document_host: &'a DocumentHost,
     main_thread: RefCell<MainThread<'a>>,
     read: &'a BegunRead,
@@ -477,10 +554,48 @@ impl Pass<'_> {
         )
     }
 
+    /// The box of `target`, where it is rendered: a box in the contents of an element that skips them is not.
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
     fn layout_node(&self, target: FfiCompositorTarget) -> Option<NodeSlotId> {
         // SAFETY: The host answers synchronously.
         let slot = unsafe { (self.host.layout_node)(self.host.context, target) };
-        (slot != NodeSlotId::INVALID).then_some(slot)
+        if slot == NodeSlotId::INVALID {
+            return None;
+        }
+        let rows = self.document_host.fresh_rows(self.read);
+        let mut ancestor = rows.node(slot).map(|row| row.parent);
+        while let Some(row) = ancestor.and_then(|ancestor| rows.node(ancestor)) {
+            if row.skips_contents {
+                return None;
+            }
+            ancestor = Some(row.parent);
+        }
+        Some(slot)
+    }
+
+    /// Whether an element with content-visibility: auto is in the box of `target`, or is its element. Where it is decides
+    /// whether it skips its contents, so rendering updates have to follow a transform that moves it.
+    fn moves_auto_content_visibility(&self, target: FfiCompositorTarget) -> bool {
+        let boxes = self
+            .document_host
+            .host_tables()
+            .boxes_with_auto_content_visibility
+            .borrow();
+        if boxes.is_empty() {
+            return false;
+        }
+        let Some(moved) = self.layout_node(target) else {
+            return false;
+        };
+        let rows = self.document_host.fresh_rows(self.read);
+        boxes.iter().any(|&slot| {
+            core::iter::successors(Some(slot), |&slot| {
+                rows.node(slot)
+                    .map(|row| row.parent)
+                    .filter(|parent| !parent.is_invalid())
+            })
+            .any(|slot| slot == moved)
+        })
     }
 
     fn note_target_layout_node(&mut self, layout_node: NodeSlotId) {
@@ -640,8 +755,8 @@ impl Pass<'_> {
         };
         let monotonic_time_at_anchor = if state.compositor_anchor == FfiCompositorAnchorKind::OriginRelativeTime {
             state.compositor_anchor_origin_relative_time + self.host.time_origin
-        } else if self.host.has_last_animation_frame_timestamp {
-            self.host.last_animation_frame_timestamp + self.host.time_origin
+        } else if let Some(last_frame_timestamp) = self.last_frame_timestamp {
+            last_frame_timestamp + self.host.time_origin
         } else {
             return FfiCompositorAnimationBuildOutcome::default();
         };
@@ -885,7 +1000,7 @@ impl Pass<'_> {
         // NB: Asking whether the transform animations of a box keep its axes in place can call into the host, so the
         //     boxes up to the observation root are read first.
         let ancestors = {
-            let mut main_thread = self.main_thread.borrow_mut();
+            let main_thread = self.main_thread.borrow_mut();
             let document = animated_target.document();
             let snapshot = self.document_host.fresh_rows(self.read);
             self.document_host.read_rows(self.read, false, |rows| {
@@ -899,7 +1014,7 @@ impl Pass<'_> {
                     });
                     ancestors.push((slot, transform_can_map_axes));
                     if transform_can_map_axes
-                        || dom_node_of_row(&mut main_thread, document, &snapshot, slot) == Some(observation_root)
+                        || dom_node_of_row(&main_thread, document, &snapshot, slot) == Some(observation_root)
                     {
                         break;
                     }
@@ -951,7 +1066,7 @@ impl Pass<'_> {
         {
             return false;
         }
-        let mut main_thread = self.main_thread.borrow_mut();
+        let main_thread = self.main_thread.borrow_mut();
         // SAFETY: The target of an effect is a live element.
         let element = unsafe { NodeRef::from_cell(target.element.cast().as_ref(), &main_thread) };
         let document = element.document();
@@ -1020,7 +1135,7 @@ impl Pass<'_> {
                     continue;
                 };
                 if node_facts::kind_is_svg_box(kind) {
-                    let dom_node = dom_node_of_row(&mut main_thread, document, &snapshot, slot);
+                    let dom_node = dom_node_of_row(&main_thread, document, &snapshot, slot);
                     if !query.can_include_svg_descendants
                         || !dom_node.is_some_and(|node| {
                             is_svg_element(node) && !svg_element_can_be_painted_elsewhere(&main_thread, node)
@@ -1060,7 +1175,7 @@ impl Pass<'_> {
                         || style_queries::is_sticky_position(style)
                         || style_queries::handle_value(&style.effects().filter.filter_list).is_some()
                 }) || self
-                    .ancestor_animation_moves_paint(slot, dom_node_of_row(&mut main_thread, document, &snapshot, slot));
+                    .ancestor_animation_moves_paint(slot, dom_node_of_row(&main_thread, document, &snapshot, slot));
                 if can_move_or_expand_paint {
                     // NB: A transform or filter outside a clip can bring its paint into view. A later, outer clip
                     //     can still prove that the entire transformed or filtered subtree remains offscreen.
@@ -1122,7 +1237,7 @@ fn svg_box_uses_its_bounding_box(
     let Some(style) = rows.node_style_if_live(slot) else {
         return true;
     };
-    let mut resource_in_user_space = |kind| {
+    let resource_in_user_space = |kind| {
         let mut child = rows.node_first_child_if_live(slot);
         while let Some(resource) = child {
             if rows.node_kind_if_live(resource) == Some(kind) {
@@ -1302,6 +1417,8 @@ unsafe fn update_compositor_animations<'a>(
     let document_host = unsafe { &*host.document_host };
     let mut pass = Pass {
         host,
+        // SAFETY: Guaranteed by the caller.
+        last_frame_timestamp: unsafe { &*animations }.last_frame_timestamp,
         document_host,
         // SAFETY: Guaranteed by the caller.
         main_thread: RefCell::new(unsafe { main_thread(document_host) }),
@@ -1499,7 +1616,8 @@ unsafe fn update_compositor_animations<'a>(
 
     let mut outcome = FfiCompositorUpdateOutcome::default();
     let mut wakeup_delay = None;
-    let mut has_throttled_animation_style_update = host.has_throttled_animation_style_update;
+    // SAFETY: Guaranteed by the caller, and the borrow ends here.
+    let style_updates = unsafe { &*animations }.style_updates.clone();
     let mut only_translates_horizontally_cache: HashMap<AnimationEffectId, bool> = HashMap::new();
     for candidate in &mut candidates {
         let effect = &candidate.effect;
@@ -1546,9 +1664,8 @@ unsafe fn update_compositor_animations<'a>(
             request_observation_sample(effect);
             outcome.requested_withdrawn_effect_sample = true;
         }
-        if !has_throttled_animation_style_update && can_skip_per_frame_style_update(effect) {
-            call(host.note_throttled_animation_style_update);
-            has_throttled_animation_style_update = true;
+        if !style_updates.has_throttled.get() && can_skip_per_frame_style_update(effect) {
+            style_updates.has_throttled.set(true);
         }
     }
     if let Some(delay) = wakeup_delay {
@@ -1751,7 +1868,7 @@ fn update_candidate(
     }
     set_flag(
         EffectFlag::ObservationRelevantCompositorAnimation,
-        transform_affects_observation,
+        transform_affects_observation || (selected_for_transform && pass.moves_auto_content_visibility(target)),
     );
     schedule_next_phase_wakeup(state);
     // OPTIMIZATION: Ordinary rendering updates advance the WebContent timeline without changing compositor
@@ -1784,16 +1901,18 @@ pub(crate) fn next_throttled_animation_iteration_event_time(
 ///
 /// # Safety
 /// `animations` must be what a live document knows of animations, which asking for a sample reaches.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn animations_document_service_compositor_animation_wakeup(
+pub(super) unsafe fn service_compositor_animation_wakeup(
     animations: *mut DocumentAnimations,
     timestamp: f64,
-) -> FfiCompositorWakeupOutcome {
+) -> CompositorWakeupOutcome {
     let mut next_wakeup_delay = None;
-    let mut outcome = FfiCompositorWakeupOutcome::default();
+    let mut outcome = CompositorWakeupOutcome::default();
     // SAFETY: Guaranteed by the caller, and the borrow ends before any sample is asked for.
     let candidates = candidates_of(unsafe { &mut *animations }, None);
     for (animation, effect) in candidates {
+        if is_held_in_skipped_contents(&animation) {
+            continue;
+        }
         let state = animation.borrow().timing_state(Some(timestamp));
         let Some(current_time) = state.current_time_at_timestamp.get() else {
             continue;
@@ -1855,20 +1974,6 @@ pub unsafe extern "C" fn animations_document_service_compositor_animation_wakeup
         request_observation_sample(&effect);
         outcome.reached_wakeup = true;
     }
-    if let Some(delay) = next_wakeup_delay {
-        outcome.has_next_wakeup_delay = true;
-        outcome.next_wakeup_delay = delay;
-    }
+    outcome.next_wakeup_delay = next_wakeup_delay;
     outcome
-}
-
-#[cfg(test)]
-mod ffi_test_stubs {
-    #[unsafe(no_mangle)]
-    extern "C" fn web_animation_set_needs_animated_style_update(
-        _effect: *const std::ffi::c_void,
-        _target: std::ptr::NonNull<std::ffi::c_void>,
-    ) {
-        unreachable!("the tests update no compositor animations")
-    }
 }

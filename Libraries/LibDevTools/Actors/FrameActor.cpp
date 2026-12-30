@@ -171,10 +171,8 @@ void FrameActor::handle_message(Message const& message)
 
     if (message.type == "detach"sv) {
         if (auto tab = m_tab.strong_ref()) {
-            devtools().delegate().stop_listening_for_dom_properties(tab->description());
             devtools().delegate().stop_listening_for_dom_mutations(tab->description());
             devtools().delegate().stop_listening_for_console_messages(tab->description());
-            devtools().delegate().stop_listening_for_style_sheet_sources(tab->description());
             tab->reset_selected_node();
         }
 
@@ -408,6 +406,9 @@ void FrameActor::send_thread_state_resource_available_message(JsonObject resourc
     JsonObject message;
     set_resources_available_message(message, "thread-state"sv, move(resources));
     send_message(move(message));
+
+    if (auto thread = m_thread.strong_ref(); thread && !thread->is_paused())
+        schedule_target_switch();
 }
 
 static JsonArray serialize_console_stacktrace(Vector<WebView::StackFrame> const& stack)
@@ -793,6 +794,7 @@ void FrameActor::send_document_event(StringView name, String const& url, Optiona
 
 void FrameActor::on_navigation_started(String url)
 {
+    m_finished_navigation.clear();
     if (auto thread = m_thread.strong_ref())
         thread->resume(WebView::DebuggerResumeMode::Continue);
 
@@ -814,14 +816,27 @@ void FrameActor::on_navigation_finished(String url, String title)
     if (auto inspector = m_inspector.strong_ref())
         inspector->on_navigation_finished();
 
-    auto finished_url = url;
-    auto finished_title = title;
+    m_finished_navigation = PendingNavigationDocumentEvents { move(url), move(title) };
+    schedule_target_switch();
+}
 
-    Core::deferred_invoke([watcher = m_watcher, target = make_weak_ptr<FrameActor>(), url = move(finished_url), title = move(finished_title)] {
-        auto strong_watcher = watcher.strong_ref();
-        auto strong_target = target.strong_ref();
-        if (strong_watcher && strong_target)
-            strong_watcher->switch_frame_target(*strong_target, url, title);
+void FrameActor::schedule_target_switch()
+{
+    if (!m_finished_navigation.has_value())
+        return;
+
+    Core::deferred_invoke([weak_self = make_weak_ptr<FrameActor>()] {
+        auto self = weak_self.strong_ref();
+        if (!self || !self->m_finished_navigation.has_value())
+            return;
+
+        auto thread = self->m_thread.strong_ref();
+        if (thread && thread->is_paused())
+            return;
+
+        auto navigation = self->m_finished_navigation.release_value();
+        if (auto watcher = self->m_watcher.strong_ref())
+            watcher->switch_frame_target(*self, navigation.url, navigation.title);
     });
 }
 

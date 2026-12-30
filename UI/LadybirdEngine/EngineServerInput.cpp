@@ -20,6 +20,16 @@
 
 namespace LadybirdSDE {
 
+static Web::UIEvents::KeyCode key_code_from_string(StringView name)
+{
+#define __ENUMERATE_KEY_CODE(key, ui_name, code) \
+    if (name == ui_name##sv)                     \
+        return Web::UIEvents::KeyCode::Key_##key;
+    ENUMERATE_KEY_CODES
+#undef __ENUMERATE_KEY_CODE
+    return Web::UIEvents::KeyCode::Key_Invalid;
+}
+
 static Web::UIEvents::KeyModifier modifiers_from_command(JsonObject const& command)
 {
     auto modifiers = Web::UIEvents::KeyModifier::Mod_None;
@@ -129,8 +139,8 @@ void EngineServer::handle_key(u64 tab_id, JsonObject const& command)
         return;
 
     auto name = command.get_string("key"sv);
-    auto key_string = Utf16String::from_utf8_with_replacement_character(name.has_value() ? name->bytes_as_string_view() : ""sv);
-    event.key = Web::UIEvents::key_code_from_string(key_string.utf16_view());
+    auto key_name = name.has_value() ? name->bytes_as_string_view() : ""sv;
+    event.key = key_code_from_string(key_name);
     event.modifiers = modifiers_from_command(command);
     event.code_point = static_cast<u32>(command.get_u64("codepoint"sv).value_or(0));
     event.repeat = command.get_bool("repeat"sv).value_or(false);

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use ak::Utf16String;
 use libhttp_rust::cache::CacheMode;
 use libhttp_rust::header::Header;
-use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, PrimitiveString, Realm, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, MarkedVec, Realm, Trace, Value, Vm};
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
 use liburl_rust::url::ExcludeFragment;
@@ -23,7 +23,7 @@ use libwebcommon_rust::fetch::mime::extract_mime_type;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, queue_a_task};
 use crate::bindings::world::BrandedCallContext;
@@ -141,12 +141,6 @@ impl Wrappable for EventSource {
     }
 }
 
-impl GetTheParent for EventSource {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// The event sources of the thread's agent: references that do not keep them alive, which a collected event source
 /// leaves empty. The empty ones are pruned once the list has grown to twice what was live after the last pruning.
 struct EventSources {
@@ -247,12 +241,12 @@ impl EventSource {
 
         // 4. If urlRecord is failure, then throw a "SyntaxError" DOMException.
         let Some(url_record) = url_record else {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "SyntaxError",
-                Utf16String::from_utf8(&format!(
+                &format!(
                     "Invalid URL '{}'",
                     String::from_utf16_lossy(url.as_utf16_string().to_utf16().as_ref())
-                )),
+                ),
             ));
         };
 
@@ -523,7 +517,7 @@ impl EventSource {
         // 2. Wait a delay equal to the reconnection time of the event source.
         let timer = CppTimer::create_single_shot(
             vm,
-            u64::try_from(remaining_delay.as_millis()).unwrap_or(u64::MAX),
+            u64::try_from(remaining_delay.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX),
             this,
             |vm, this| {
                 // 3. Optionally, wait some more. In particular, if the previous attempt failed, then user agents might introduce
@@ -702,15 +696,9 @@ impl EventSource {
             .as_ref()
             .expect("Interpreting the event stream follows its response");
         let mut event_init = MessageEventInit::new(vm);
-        event_init.data = Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(data_buffer))).into();
+        event_init.data = Value::from_utf8(vm, data_buffer).into();
         event_init.last_event_id = Utf16String::from_utf8(&last_event_id);
-        let event = MessageEvent::create(
-            vm,
-            this.realm,
-            &Utf16String::from_utf8(r#type),
-            event_init,
-            Some(origin.clone()),
-        );
+        let event = MessageEvent::create(vm, &Utf16String::from_utf8(r#type), event_init, Some(origin.clone()));
 
         // 7. Set the data buffer and the event type buffer to the empty string.
         event_type.clear();
@@ -726,6 +714,6 @@ impl EventSource {
     }
 
     fn create_associated_event(&self, event_name: &str) -> Ref<Event> {
-        Event::create(self.realm, event_name, false, false, false)
+        Event::create(event_name, false, false, false)
     }
 }

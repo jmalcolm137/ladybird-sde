@@ -7,7 +7,7 @@
 
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -23,10 +23,7 @@ struct ViewTransitionSize {
     double height;
 };
 
-GC::ForeignCell* web_dom_document_view_transitions(DOM::Document*);
-void web_dom_document_set_view_transitions(DOM::Document*, GC::ForeignCell*);
 void web_dom_document_ensure_dynamic_view_transition_style_sheet(DOM::Document*);
-void web_dom_document_set_dynamic_view_transition_style_sheet_rules(DOM::Document*, FlatPtr rules);
 void web_dom_document_set_rendering_suppression_for_view_transitions(DOM::Document*, bool);
 void web_view_transition_document_set_captured_classes(DOM::Document*, FlatPtr const* names, FlatPtr const* classes, size_t count);
 void web_view_transition_update_layout_for_capture(DOM::Document*);
@@ -37,30 +34,12 @@ bool web_view_transition_element_has_more_than_one_box_fragment(DOM::Element*);
 void web_view_transition_element_border_box_size(DOM::Element*, ViewTransitionSize*);
 bool web_view_transition_element_document_scoped_view_transition_name(DOM::Element*, FlatPtr* name);
 void web_view_transition_element_view_transition_classes(DOM::Element*, void* classes, void (*append)(void*, FlatPtr));
-bool web_view_transition_element_skips_its_contents(DOM::Element*);
 DOM::Element* web_view_transition_element_flat_tree_parent_element(DOM::Element*);
-void web_view_transition_element_set_captured_in_a_view_transition(DOM::Element*, bool);
-}
-
-GC::ForeignCell* web_dom_document_view_transitions(DOM::Document* document)
-{
-    return document->view_transitions().ptr();
-}
-
-void web_dom_document_set_view_transitions(DOM::Document* document, GC::ForeignCell* view_transitions)
-{
-    document->set_view_transitions(*view_transitions);
 }
 
 void web_dom_document_ensure_dynamic_view_transition_style_sheet(DOM::Document* document)
 {
     document->ensure_dynamic_view_transition_style_sheet();
-}
-
-// Takes over the text of the rules.
-void web_dom_document_set_dynamic_view_transition_style_sheet_rules(DOM::Document* document, FlatPtr rules)
-{
-    document->dynamic_view_transition_style_sheet()->replace_rules(Utf16String::adopt_raw(rules));
 }
 
 void web_dom_document_set_rendering_suppression_for_view_transitions(DOM::Document* document, bool value)
@@ -142,31 +121,23 @@ void web_view_transition_element_view_transition_classes(DOM::Element* element, 
     auto value = style->computed_style_value(CSS::PropertyID::ViewTransitionClass);
     if (!value)
         return;
-    auto append_class = [&](NonnullRefPtr<CSS::StyleValue const> const& class_name) {
-        if (class_name->is_custom_ident())
-            append(classes, CSS::string_from_style_value(class_name).into_raw());
+    using StyleValueData = CSS::StyleValueFFI::StyleValueData;
+    auto append_class = [&](StyleValueData const& class_name) {
+        if (class_name.tag == StyleValueData::Tag::CustomIdent)
+            append(classes, CSS::css_string_from_rust(&class_name.custom_ident.custom_ident).into_raw());
     };
-    if (!value->is_value_list()) {
-        append_class(value.release_nonnull());
+    if (value->tag != StyleValueData::Tag::ValueList) {
+        append_class(*value);
         return;
     }
-    for (auto const& class_name : value->as_value_list().values())
-        append_class(class_name);
-}
-
-bool web_view_transition_element_skips_its_contents(DOM::Element* element)
-{
-    return element->skips_its_contents();
+    auto const& class_names = value->value_list.values;
+    for (size_t i = 0; i < class_names.length(); ++i)
+        append_class(*static_cast<StyleValueData const*>(class_names.pointer[i].pointer));
 }
 
 DOM::Element* web_view_transition_element_flat_tree_parent_element(DOM::Element* element)
 {
     return element->flat_tree_parent_element();
-}
-
-void web_view_transition_element_set_captured_in_a_view_transition(DOM::Element* element, bool value)
-{
-    element->set_captured_in_a_view_transition(value);
 }
 
 }

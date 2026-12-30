@@ -18,7 +18,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
-    OptionDefault, OptionType, RoundingMode, big_modulo, get_option, get_rounding_increment_option,
+    OptionDefault, OptionType, RoundingMode, big_modulo, get_option, get_options_object, get_rounding_increment_option,
     get_rounding_mode_option, modulo,
 };
 use crate::runtime::big_fraction::BigFraction;
@@ -30,8 +30,9 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::temporal::calendar::{
-    CalendarField, CalendarFieldListOrPartial, CalendarFields, ISO8601_CALENDAR, calendar_iso_to_date,
-    canonicalize_calendar, get_temporal_calendar_identifier_with_iso_default, prepare_calendar_fields,
+    CalendarFieldListOrPartial, CalendarFields, DATE_FIELDS, ISO8601_CALENDAR, TIME_AND_ZONE_FIELDS,
+    calendar_iso_to_date, canonicalize_calendar, get_temporal_calendar_identifier_with_iso_default,
+    prepare_calendar_fields,
 };
 use crate::runtime::temporal::duration::{Duration, DurationFields, create_temporal_duration};
 use crate::runtime::temporal::instant::{
@@ -413,6 +414,19 @@ fn string_option(
 
 fn string_value_is(value: Value, string: &str) -> bool {
     value.as_string().utf16_string_view() == string
+}
+
+/// The options object for an argument that is either one, or a string that becomes the value of `key` in a new one, as
+/// the steps of round(), total() and getTimeZoneTransition() have it.
+pub fn get_options_or_string_option(vm: &Vm, value: Value, key: &PropertyKey) -> ThrowCompletionOr<Gc<Object>> {
+    if !value.is_string() {
+        return get_options_object(vm, value);
+    }
+
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let options = Object::create(vm, realm, None);
+    options.create_data_property_or_throw(vm, key, value).must();
+    Ok(options)
 }
 
 // 13.6 GetTemporalOverflowOption ( options ), https://tc39.es/proposal-temporal/#sec-temporal-gettemporaloverflowoption
@@ -992,22 +1006,8 @@ pub fn get_temporal_relative_to_option(vm: &Vm, options: &Object) -> ThrowComple
             vm,
             Utf16View::of_string(&calendar),
             &object,
-            &[
-                CalendarField::Year,
-                CalendarField::Month,
-                CalendarField::MonthCode,
-                CalendarField::Day,
-            ],
-            &[
-                CalendarField::Hour,
-                CalendarField::Minute,
-                CalendarField::Second,
-                CalendarField::Millisecond,
-                CalendarField::Microsecond,
-                CalendarField::Nanosecond,
-                CalendarField::Offset,
-                CalendarField::TimeZone,
-            ],
+            &DATE_FIELDS,
+            &TIME_AND_ZONE_FIELDS,
             CalendarFieldListOrPartial::List(&[]),
         )?;
 
@@ -2454,12 +2454,6 @@ pub fn to_positive_integer_with_truncation(
 /// Whether a BigInt is negative, for the BigInt arithmetic of Temporal.
 pub fn is_negative(value: &SignedBigInteger) -> bool {
     value.is_negative()
-}
-
-/// The BigInt `value` divided by `divisor`, truncating, with the remainder, as Crypto's divided_by().
-pub fn divided_by(value: &SignedBigInteger, divisor: &SignedBigInteger) -> SignedDivisionResult {
-    let (quotient, remainder) = value.div_rem(divisor);
-    SignedDivisionResult { quotient, remainder }
 }
 
 impl fmt::Debug for RelativeTo {

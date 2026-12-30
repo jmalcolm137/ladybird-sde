@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include <LibWeb/Bindings/AbstractRange.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
@@ -44,8 +43,6 @@ public:
         // A range is collapsed if its start node is its end node and its start offset is its end offset.
         return start_container() == end_container() && start_offset() == end_offset();
     }
-
-    GC::Ref<Node> common_ancestor_container() const;
 
     bool operator==(AbstractRange const& other) const
     {

@@ -5,7 +5,6 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -13,6 +12,7 @@ use libgc_api::Trace;
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{OptionType, big_floor};
@@ -24,11 +24,11 @@ use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::date::{get_utc_epoch_nanoseconds, time_clip};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
+use crate::runtime::intl::abstract_operations::create_array_of_parts;
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionInherit, OptionRequired};
 use crate::runtime::intl::date_time_format_function::DateTimeFormatFunction;
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::instant::{Instant, NANOSECONDS_PER_MILLISECOND};
@@ -87,7 +87,7 @@ pub struct DateTimeFormat {
     temporal_plain_date_time_format: RefCell<Option<CalendarPattern>>, // [[TemporalPlainDateTimeFormat]]
     #[gc(untraced)]
     temporal_instant_format: RefCell<Option<CalendarPattern>>, // [[TemporalInstantFormat]]
-    bound_format: Cell<Option<Gc<DateTimeFormatFunction>>>, // [[BoundFormat]]
+    bound_format: RecordedCell<Option<Gc<DateTimeFormatFunction>>>, // [[BoundFormat]]
 
     // Non-standard. Stores the ICU date-time formatters for the Intl object's formatting options.
     #[gc(untraced)]
@@ -117,14 +117,6 @@ define_cell!(
     finalize: finalize,
     external_memory_size: external_memory_size
 );
-
-impl Deref for DateTimeFormat {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Finalize for DateTimeFormat {
     fn finalize(&self) {
@@ -166,7 +158,7 @@ impl DateTimeFormat {
             temporal_plain_time_format: RefCell::new(None),
             temporal_plain_date_time_format: RefCell::new(None),
             temporal_instant_format: RefCell::new(None),
-            bound_format: Cell::new(None),
+            bound_format: RecordedCell::new(None),
             icu_locale: RefCell::default(),
             formatter: RefCell::new(None),
             temporal_plain_date_formatter: RefCell::new(None),
@@ -269,6 +261,9 @@ impl DateTimeFormat {
 
     pub fn set_formatter(&self, vm: &Vm, formatter: unicode::DateTimeFormat) {
         vm.heap().did_allocate_external_memory(formatter.memory_size());
+        // NB: LibGC keeps the external memory sizes of old cells until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         self.formatter.replace(Some(formatter));
     }
 
@@ -368,6 +363,9 @@ impl DateTimeFormat {
             format,
         );
         vm.heap().did_allocate_external_memory(new_formatter.memory_size());
+        // NB: LibGC keeps the external memory sizes of old cells until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         formatter.replace(Some(new_formatter));
         true
     }
@@ -400,6 +398,9 @@ impl DateTimeFormat {
     ) -> R {
         let old_size = self.external_memory_size();
         let result = self.with_formatter(value_formatter, callback);
+        // NB: LibGC keeps the external memory sizes of old cells until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         vm.heap()
             .account_external_memory_change(old_size, self.external_memory_size());
         result
@@ -581,39 +582,19 @@ pub fn format_date_time_to_parts(
     let parts = partition_date_time_pattern(vm, date_time_format, time)?;
 
     // 2. Let result be ! ArrayCreate(0).
-    let result = Array::create(vm, realm, 0, None).must();
-
     // 3. Let n be 0.
     // 4. For each Record { [[Type]], [[Value]] } part in parts, do
-    for (n, part) in parts.into_iter().enumerate() {
+    let result = create_array_of_parts(vm, realm, parts, |part, create| {
         // a. Let O be OrdinaryObjectCreate(%Object.prototype%).
-        let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
         // b. Perform ! CreateDataPropertyOrThrow(O, "type", part.[[Type]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.type_,
-                Value::from_string(PrimitiveString::create(vm, part.type_)),
-            )
-            .must();
+        create(&NAMES.type_, part.type_);
 
         // c. Perform ! CreateDataPropertyOrThrow(O, "value", part.[[Value]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.value,
-                Value::from_string(PrimitiveString::create(vm, part.value)),
-            )
-            .must();
+        create(&NAMES.value, part.value);
 
         // d. Perform ! CreateDataProperty(result, ! ToString(n), O).
-        result
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
-            .must();
-
         // e. Increment n by 1.
-    }
+    });
 
     // 5. Return result.
     Ok(result)
@@ -710,48 +691,22 @@ pub fn format_date_time_range_to_parts(
     let parts = partition_date_time_range_pattern(vm, date_time_format, start, end)?;
 
     // 2. Let result be ! ArrayCreate(0).
-    let result = Array::create(vm, realm, 0, None).must();
-
     // 3. Let n be 0.
     // 4. For each Record { [[Type]], [[Value]], [[Source]] } part in parts, do
-    for (n, part) in parts.into_iter().enumerate() {
+    let result = create_array_of_parts(vm, realm, parts, |part, create| {
         // a. Let O be OrdinaryObjectCreate(%ObjectPrototype%).
-        let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
         // b. Perform ! CreateDataPropertyOrThrow(O, "type", part.[[Type]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.type_,
-                Value::from_string(PrimitiveString::create(vm, part.type_)),
-            )
-            .must();
+        create(&NAMES.type_, part.type_);
 
         // c. Perform ! CreateDataPropertyOrThrow(O, "value", part.[[Value]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.value,
-                Value::from_string(PrimitiveString::create(vm, part.value)),
-            )
-            .must();
+        create(&NAMES.value, part.value);
 
         // d. Perform ! CreateDataPropertyOrThrow(O, "source", part.[[Source]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.source,
-                Value::from_string(PrimitiveString::create(vm, part.source)),
-            )
-            .must();
+        create(&NAMES.source, part.source);
 
         // e. Perform ! CreateDataProperty(result, ! ToString(n), O).
-        result
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
-            .must();
-
         // f. Increment n by 1.
-    }
+    });
 
     // 5. Return result.
     Ok(result)

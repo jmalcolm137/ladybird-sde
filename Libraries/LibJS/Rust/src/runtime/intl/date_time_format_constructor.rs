@@ -7,9 +7,7 @@
 use core::cell::Cell;
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -32,8 +30,7 @@ use crate::runtime::intl::date_time_format::{
 };
 use crate::runtime::intl::intl::Intl;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -44,58 +41,25 @@ use crate::unicode::date_time_format::{
 };
 use crate::utf16::{Utf16View, concatenate};
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct DateTimeFormatConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    DateTimeFormatConstructor,
-    initialize: DateTimeFormatConstructor::initialize,
-    call: DateTimeFormatConstructor::call,
-    construct: DateTimeFormatConstructor::construct
-);
+define_constructor!(DateTimeFormatConstructor, DateTimeFormat);
 
 impl DateTimeFormatConstructor {
     // 11.1 The Intl.DateTimeFormat Constructor, https://tc39.es/ecma402/#sec-intl-datetimeformat-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DateTimeFormatConstructor> {
-        realm.create_object(vm, |_| DateTimeFormatConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.DateTimeFormat.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 11.2.1 Intl.DateTimeFormat.prototype, https://tc39.es/ecma402/#sec-intl.datetimeformat.prototype
-        object.define_direct_property(
-            vm,
-            &NAMES.prototype,
-            Value::from_object(realm.intrinsics().intl_date_time_format_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_date_time_format_prototype(vm));
 
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &NAMES.supportedLocalesOf,
-            raw_native!(DateTimeFormatConstructor::supported_locales_of),
-            1,
-            PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
-            None,
+            &[(
+                &NAMES.supportedLocalesOf,
+                raw_native!(DateTimeFormatConstructor::supported_locales_of),
+                1,
+            )],
         );
 
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 0);
     }
 
     // 11.1.1 Intl.DateTimeFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-intl.datetimeformat

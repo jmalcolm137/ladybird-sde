@@ -36,7 +36,6 @@ use super::attributes::synchronize_attribute;
 use super::hooks;
 use super::id_map::get_an_element_by_id;
 use super::node::NodeCell;
-use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::NodeType;
 use super::node_interface::text_content;
 use super::node_ref::NodeRef;
@@ -141,84 +140,7 @@ fn is_xml_whitespace(code_unit: u16) -> bool {
 /// The bytes of the code units as WTF-8, which is UTF-8 that encodes a lone surrogate as it would encode the code
 /// point of the same value, as the XPath compiler reads an expression.
 fn wtf8_from_units(units: Utf16StringUnits<'_>) -> Vec<u8> {
-    match units {
-        Utf16StringUnits::Ascii(bytes) => bytes.to_vec(),
-        Utf16StringUnits::Latin1(bytes) => {
-            let mut result = Vec::with_capacity(bytes.len() * 2);
-            for &byte in bytes {
-                let mut buffer = [0; 4];
-                result.extend_from_slice(char::from(byte).encode_utf8(&mut buffer).as_bytes());
-            }
-            result
-        }
-        Utf16StringUnits::Utf16(units) => {
-            let mut result = Vec::with_capacity(units.len() * 3);
-            for code_point in char::decode_utf16(units.iter().copied()) {
-                let code_point = code_point.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from);
-                push_wtf8(&mut result, code_point);
-            }
-            result
-        }
-    }
-}
-
-fn push_wtf8(result: &mut Vec<u8>, code_point: u32) {
-    match code_point {
-        0..=0x7F => result.push(code_point as u8),
-        0x80..=0x7FF => result.extend_from_slice(&[0xC0 | (code_point >> 6) as u8, 0x80 | (code_point & 0x3F) as u8]),
-        0x800..=0xFFFF => result.extend_from_slice(&[
-            0xE0 | (code_point >> 12) as u8,
-            0x80 | ((code_point >> 6) & 0x3F) as u8,
-            0x80 | (code_point & 0x3F) as u8,
-        ]),
-        _ => result.extend_from_slice(&[
-            0xF0 | (code_point >> 18) as u8,
-            0x80 | ((code_point >> 12) & 0x3F) as u8,
-            0x80 | ((code_point >> 6) & 0x3F) as u8,
-            0x80 | (code_point & 0x3F) as u8,
-        ]),
-    }
-}
-
-/// The code units of WTF-8 bytes, which are a part of an expression the compiler checked.
-fn utf16_from_wtf8(bytes: &[u8]) -> Vec<u16> {
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let lead = bytes[index];
-        let (length, initial) = match lead {
-            0x00..=0x7F => (1, u32::from(lead)),
-            0xC0..=0xDF => (2, u32::from(lead & 0x1F)),
-            0xE0..=0xEF => (3, u32::from(lead & 0x0F)),
-            _ => (4, u32::from(lead & 0x07)),
-        };
-        let code_point = bytes[index + 1..(index + length).min(bytes.len())]
-            .iter()
-            .fold(initial, |code_point, byte| (code_point << 6) | u32::from(byte & 0x3F));
-        index += length;
-        if code_point >= 0x10000 {
-            let offset = code_point - 0x10000;
-            result.push(0xD800 | (offset >> 10) as u16);
-            result.push(0xDC00 | (offset & 0x3FF) as u16);
-        } else {
-            result.push(code_point as u16);
-        }
-    }
-    result
-}
-
-fn utf16_string_from_wtf8(bytes: &[u8]) -> ak::Utf16String {
-    match core::str::from_utf8(bytes) {
-        Ok(string) => ak::Utf16String::from_utf8(string),
-        Err(_) => ak::Utf16String::from_utf16(&utf16_from_wtf8(bytes)),
-    }
-}
-
-fn utf16_fly_string_from_wtf8(bytes: &[u8]) -> ak::Utf16FlyString {
-    match core::str::from_utf8(bytes) {
-        Ok(string) => ak::Utf16FlyString::from_utf8(string),
-        Err(_) => ak::Utf16FlyString::from_utf16(&utf16_from_wtf8(bytes)),
-    }
+    ak::Utf16View::from(units).to_wtf8()
 }
 
 impl Expression {
@@ -236,9 +158,8 @@ impl Expression {
         bytes: &[u8],
         mut resolve: impl FnMut(ak::Utf16String) -> Result<ak::Utf16FlyString, E>,
     ) -> Result<Self, CompileError<E>> {
-        let Ok(program) = libxml_rust::xpath::compile(bytes) else {
-            return Err(CompileError::Syntax("Invalid XPath expression"));
-        };
+        let syntax_error = || CompileError::Syntax("Invalid XPath expression");
+        let program = libxml_rust::xpath::compile(bytes).map_err(|_| syntax_error())?;
         let text = |offset: u32, length: u32| &bytes[offset as usize..(offset + length) as usize];
 
         let mut strings = HashMap::new();
@@ -249,7 +170,7 @@ impl Expression {
             if node_kind == kind::STRING {
                 strings.insert(
                     index as u32,
-                    utf16_string_from_wtf8(text(program.a[index], program.b[index])),
+                    ak::Utf16String::from_wtf8(text(program.a[index], program.b[index])).ok_or_else(syntax_error)?,
                 );
             }
         }
@@ -259,7 +180,8 @@ impl Expression {
         let mut steps_with_prefix = Vec::new();
         for (index, step) in program.steps.iter().enumerate() {
             names.push(Name {
-                local_name: utf16_fly_string_from_wtf8(text(step.local_offset, step.local_length)),
+                local_name: ak::Utf16FlyString::from_wtf8(text(step.local_offset, step.local_length))
+                    .ok_or_else(syntax_error)?,
                 namespace: None,
             });
             if step.prefix_length != 0 {
@@ -269,7 +191,8 @@ impl Expression {
         steps_with_prefix.sort_by_key(|&index| program.steps[index].prefix_offset);
         for index in steps_with_prefix {
             let step = &program.steps[index];
-            let prefix = utf16_string_from_wtf8(text(step.prefix_offset, step.prefix_length));
+            let prefix =
+                ak::Utf16String::from_wtf8(text(step.prefix_offset, step.prefix_length)).ok_or_else(syntax_error)?;
             match resolve(prefix.clone()) {
                 Ok(namespace) => names[index].namespace = Some(namespace),
                 Err(error) => return Err(CompileError::Prefix(prefix, error)),
@@ -521,24 +444,7 @@ fn string_from_units(units: Utf16StringUnits<'_>) -> ak::Utf16String {
 
 /// The offset of the first occurrence of `needle` in `haystack`.
 fn find(haystack: Utf16StringUnits<'_>, needle: Utf16StringUnits<'_>) -> Option<usize> {
-    let haystack_length = haystack.len();
-    let needle_length = needle.len();
-    if needle_length > haystack_length {
-        return None;
-    }
-    if needle_length == 0 {
-        return Some(0);
-    }
-    // OPTIMIZATION: Only the offsets that hold the first code unit of the needle are compared in full.
-    let first_code_unit = needle.code_unit_at(0);
-    (0..=haystack_length - needle_length).find(|&offset| {
-        haystack.code_unit_at(offset) == first_code_unit
-            && units_equal(units_slice(haystack, offset, offset + needle_length), needle)
-    })
-}
-
-fn find_code_unit(haystack: Utf16StringUnits<'_>, needle: u16) -> Option<usize> {
-    (0..haystack.len()).find(|&offset| haystack.code_unit_at(offset) == needle)
+    ak::Utf16View::from(haystack).find(needle.into())
 }
 
 /// A string made of code units appended one at a time, kept one byte per code unit for as long as that holds them.
@@ -859,7 +765,7 @@ fn node_matches(step: &Step, name: &Name, node: NodeRef) -> bool {
         _ => unreachable!("the compiler makes only the node tests there are"),
     }
 
-    let is_html_document = || node.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0;
+    let is_html_document = || node.document_core().is_html_document();
 
     // A name test only matches nodes of its axis' principal type: attributes on the attribute axis and elements
     // on every other.
@@ -1330,7 +1236,7 @@ impl Evaluator<'_, '_> {
             function::CONTAINS => {
                 let haystack = self.string_argument(arguments, 0, context);
                 let needle = self.string_argument(arguments, 1, context);
-                Value::Boolean(needle.is_empty() || find(haystack.as_units(), needle.as_units()).is_some())
+                Value::Boolean(find(haystack.as_units(), needle.as_units()).is_some())
             }
             function::SUBSTRING_BEFORE => {
                 let haystack = self.string_argument(arguments, 0, context);
@@ -1396,7 +1302,7 @@ impl Evaluator<'_, '_> {
                 let mut builder = StringBuilder::new();
                 for index in 0..source.len() {
                     let code_unit = source.code_unit_at(index);
-                    match find_code_unit(from, code_unit) {
+                    match ak::Utf16View::from(from).find_code_unit(code_unit) {
                         None => builder.append_code_unit(code_unit),
                         Some(offset) if offset < to.len() => builder.append_code_unit(to.code_unit_at(offset)),
                         Some(_) => {}
@@ -1639,4 +1545,24 @@ fn function_lang(language: &ak::Utf16String, context: &Context) -> bool {
         return value.len() == length || value.code_unit_at(length) == u16::from(b'-');
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompileError, Expression};
+
+    #[test]
+    fn wtf8_in_string_literals() {
+        let Ok(expression) = Expression::compile_wtf8(b"'a\xed\xa0\x80b'", |_| Err(())) else {
+            panic!("a lone surrogate in an XPath string literal is valid");
+        };
+        let literal = expression.strings.values().next().unwrap();
+        assert_eq!(&*literal.to_utf16(), &[0x61, 0xd800, 0x62]);
+        for bytes in [&b"'\xed\xa0'"[..], b"'\xc0\x80'", b"'\xff'"] {
+            assert!(matches!(
+                Expression::compile_wtf8(bytes, |_| Err(())),
+                Err(CompileError::Syntax(_))
+            ));
+        }
+    }
 }

@@ -17,8 +17,7 @@ use libhttp_rust::header_list::HeaderList;
 use libhttp_rust::http::{is_header_name, is_http_tab_or_space};
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, EmbedderCell, EmbedderClass, EmbedderValue, Gc, JSONObject, MarkedVec, Object,
-    PrimitiveString, Realm, Trace, TypedArrayBase, TypedArrayKind, Utf16View, Value, Visitor, Vm,
-    create_typed_array_on_buffer,
+    Realm, Trace, TypedArrayBase, TypedArrayKind, Utf16View, Value, Visitor, Vm, create_typed_array_on_buffer,
 };
 use liburl_rust::url::form_urlencoded;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
@@ -220,7 +219,7 @@ impl ConsumeBodySteps {
             ConsumeBodyType::Text => {
                 // The text() method steps are to return the result of running consume body with this and UTF-8 decode.
                 let text = utf8::decode_for_js(&bytes)?;
-                Ok(Value::from_string(PrimitiveString::create(vm, text)))
+                Ok(Value::from_utf16_string(vm, text))
             }
         }
     }
@@ -455,6 +454,20 @@ impl IncrementalRead {
             this.steps.process_body_error(vm);
         });
     }
+}
+
+/// Reads the body to its end for nothing.
+pub(crate) fn read_and_discard(vm: &Vm, body: &CppBody, task_destination_realm: Gc<Realm>) {
+    #[derive(Trace)]
+    struct IgnoreBody;
+
+    impl ProcessBodyIncrementally for IgnoreBody {
+        fn process_body_chunk(&self, _: &Vm, _: &[u8]) {}
+        fn process_end_of_body(&self, _: &Vm) {}
+        fn process_body_error(&self, _: &Vm) {}
+    }
+
+    incrementally_read(vm, body, IgnoreBody, task_destination_realm);
 }
 
 /// https://fetch.spec.whatwg.org/#body-incrementally-read
@@ -868,18 +881,13 @@ fn form_data_from_bytes(vm: &Vm, mime_type: Option<MimeType>, bytes: &[u8]) -> R
         // -> "application/x-www-form-urlencoded"
         if essence.type_ == "application" && essence.subtype == "x-www-form-urlencoded" {
             // 1. Let entries be the result of parsing bytes.
-            let entries = form_urlencoded::parse(bytes);
+            let entries = form_urlencoded::parse_with(bytes, |text| UsvString::from_utf8(text.as_ref()));
 
             // 2. Return a new FormData object whose entry list is entries.
             return Ok(allocate(vm, |defer_gc| {
                 let entry_list = entries
                     .into_iter()
-                    .map(|(name, value)| {
-                        (
-                            UsvString::from_utf8(&name),
-                            FormDataEntryValue::USVString(UsvString::from_utf8(&value)),
-                        )
-                    })
+                    .map(|(name, value)| (name, FormDataEntryValue::USVString(value)))
                     .collect();
                 FormData::new(defer_gc, entry_list)
             }));

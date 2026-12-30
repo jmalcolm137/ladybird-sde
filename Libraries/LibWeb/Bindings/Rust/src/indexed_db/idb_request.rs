@@ -15,12 +15,11 @@ use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, Gc, GcRefCell, GcWeak, Realm, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, GcRefCell, GcWeak, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::conversions::ToJs;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::idb_cursor::AnyIDBCursor;
@@ -69,30 +68,27 @@ pub(crate) struct IDBRequest {
     done: Cell<bool>,
 
     // A request has a result and an error
-    result: Cell<StoredValue>,
+    result: RecordedCell<StoredValue>,
     error: GcRefCell<Option<AnyDOMException>>,
 
     // A request has a source object.
-    source: Cell<IDBRequestSource>,
-    realm: Gc<Realm>,
+    source: RecordedCell<IDBRequestSource>,
 
     // A request has a transaction which is initially null.
-    transaction: Cell<Option<Ref<IDBTransaction>>>,
+    transaction: RecordedCell<Option<Ref<IDBTransaction>>>,
 
     // AD-HOC: Set to true to prevent queued operations and result events from executing.
     aborted: Cell<bool>,
 
     // NB: The cursor whose iteration this request reports, which takes on what it found when the success event fires.
-    iterated_cursor: Cell<Option<AnyIDBCursor>>,
+    iterated_cursor: RecordedCell<Option<AnyIDBCursor>>,
 }
 
 impl Wrappable for IDBRequest {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
-}
 
-impl GetTheParent for IDBRequest {
     fn get_the_parent(&self) -> Option<CppEventTarget> {
         // https://w3c.github.io/IndexedDB/#request-construct
         // A request’s get the parent algorithm returns the request’s transaction.
@@ -103,23 +99,22 @@ impl GetTheParent for IDBRequest {
 }
 
 impl IDBRequest {
-    pub(crate) fn new(realm: Gc<Realm>, source: IDBRequestSource) -> Self {
+    pub(crate) fn new(source: IDBRequestSource) -> Self {
         Self {
             event_target: CppEventTarget::new(),
             processed: Cell::new(false),
             done: Cell::new(false),
-            result: Cell::new(StoredValue::UNDEFINED),
+            result: RecordedCell::new(StoredValue::UNDEFINED),
             error: GcRefCell::new(None),
-            source: Cell::new(source),
-            realm,
-            transaction: Cell::new(None),
+            source: RecordedCell::new(source),
+            transaction: RecordedCell::new(None),
             aborted: Cell::new(false),
-            iterated_cursor: Cell::new(None),
+            iterated_cursor: RecordedCell::new(None),
         }
     }
 
-    pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, source: IDBRequestSource) -> Ref<IDBRequest> {
-        let request = allocate(vm, |_| IDBRequest::new(realm, source));
+    pub(crate) fn create(vm: &Vm, source: IDBRequestSource) -> Ref<IDBRequest> {
+        let request = allocate(vm, |_| IDBRequest::new(source));
         request.event_target.set_owner(request);
         request
     }
@@ -138,10 +133,6 @@ impl IDBRequest {
 
     pub(crate) fn transaction_object(&self) -> Option<Ref<IDBTransaction>> {
         self.transaction.get()
-    }
-
-    pub(crate) fn realm(&self) -> Gc<Realm> {
-        self.realm
     }
 
     pub(crate) fn set_done(&self, done: bool) {
@@ -193,10 +184,7 @@ impl IDBRequest {
     pub(crate) fn result<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("The request is not done"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The request is not done"));
         }
 
         // 2. Return this's result, or undefined if the request resulted in an error.
@@ -214,10 +202,7 @@ impl IDBRequest {
     pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyDOMException>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done.get() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("The request is not done"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The request is not done"));
         }
 
         // 2. Return this's error, or null if no error occurred.
@@ -266,7 +251,7 @@ impl Deref for AnyIDBRequest {
             Self::IDBRequest(request) => request,
             Self::IDBOpenDBRequest(request) => {
                 let request: &IDBOpenDBRequest = request;
-                request.parent()
+                request
             }
         }
     }

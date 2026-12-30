@@ -26,7 +26,9 @@
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
-#include <UI/Qt/BookmarkStore.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/WebContentPage.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/SessionStore.h>
 
 namespace LadybirdSDE {
@@ -125,7 +127,7 @@ static void forget_history_site(u64 page_id, JsonValue const& data)
         return;
     auto parsed_url = URL::Parser::basic_parse(*url);
     if (parsed_url.has_value())
-        EngineApplication::the().history_store().remove_entries_for_same_site(*parsed_url);
+        (void)EngineApplication::the().history_store().remove_entries_for_same_site(*parsed_url);
 }
 
 EngineApplication::EngineApplication()
@@ -150,14 +152,14 @@ EngineApplication::EngineApplication()
 }
 EngineApplication::~EngineApplication() = default;
 
-Ladybird::BookmarkStore& EngineApplication::bookmark_store()
+WebView::BookmarkStore& EngineApplication::bookmark_store()
 {
     if (!m_bookmark_store) {
         (void)history_store();
         if (!m_favicon_store)
             m_favicon_store = WebView::FaviconStore::create();
         auto path = LexicalPath::join(profile().paths().config, "Bookmarks.json"sv).string();
-        m_bookmark_store = make<Ladybird::BookmarkStore>(Ladybird::BookmarkStore::create(move(path), *m_favicon_store));
+        m_bookmark_store = make<WebView::BookmarkStore>(WebView::BookmarkStore::create(move(path), *m_favicon_store));
     }
     return *m_bookmark_store;
 }
@@ -261,7 +263,8 @@ Function<void()> EngineApplication::fetch_remote_suggestions(WebView::SearchEngi
     if (!url.has_value())
         return {};
 
-    auto client = WebView::Application::request_server_client(is_private);
+    auto session = WebView::Application::session_for_new_view(is_private);
+    auto client = WebView::Application::request_server_client(*session);
     if (client.is_error())
         return {};
 
@@ -269,7 +272,7 @@ Function<void()> EngineApplication::fetch_remote_suggestions(WebView::SearchEngi
     if (!request)
         return {};
     request->set_buffered_request_finished_callback(
-        [on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> response_code, Optional<String>, Requests::CacheState, Core::ImmutableBytes payload) mutable {
+        [on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error, NonnullRefPtr<HTTP::HeaderList> headers, Optional<u32> response_code, Optional<String> const&, Requests::CacheState, Core::ImmutableBytes payload) mutable {
             WebView::AutocompleteHost::RemoteResponse response;
             response.had_network_error = network_error.has_value();
             response.response_code = response_code;
@@ -326,9 +329,9 @@ void EngineApplication::open_url_in_new_window(URL::URL const& url, WebView::IsP
     warnln("LadybirdEngine: no frontend is connected to open a new window for '{}'", url);
 }
 
-void EngineApplication::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
+void EngineApplication::open_navigation_in_new_window(WebView::WebContentPage::NavigationFromPage navigation, WebView::IsPrivate is_private)
 {
-    open_url_in_new_window(navigation.url, is_private);
+    open_url_in_new_window(navigation.descriptor.url, is_private);
 }
 
 void EngineApplication::open_download(WebView::FileDownloader::Download const& download) const

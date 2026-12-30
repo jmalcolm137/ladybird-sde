@@ -9,7 +9,7 @@ use smallvec::{SmallVec, smallvec};
 use crate::css::computed_value_types::{ComputedFilter, ComputedStyleValueHandle, MaskValues};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{
-    backface_visibility, content_visibility, isolation, line_style, mix_blend_mode, outline_style, overflow,
+    backface_visibility, content_visibility, isolation, keyword, line_style, mix_blend_mode, outline_style, overflow,
     positioning, transform_style,
 };
 use crate::css::css_pixels::CssPixels;
@@ -19,6 +19,7 @@ use crate::css::style_value::StyleValueData;
 use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::layout::node_facts::{self, NodeShape};
 use crate::painting::paint_read::{PaintRead, PaintRow};
+use libgfx_rust::Color;
 
 pub(crate) const SEPARATOR_COMMA: u8 = 1;
 
@@ -51,14 +52,7 @@ pub(crate) fn comma_items(value: &StyleValueData) -> SmallVec<[&StyleValueData; 
 }
 
 pub(crate) fn is_abstract_image(value: &StyleValueData) -> bool {
-    matches!(
-        value,
-        StyleValueData::Image { .. }
-            | StyleValueData::ImageSet { .. }
-            | StyleValueData::LinearGradient { .. }
-            | StyleValueData::ConicGradient { .. }
-            | StyleValueData::RadialGradient { .. }
-    )
+    value.is_image()
 }
 
 pub(crate) fn has_css_borders(style: ComputedValuesView<'_>) -> bool {
@@ -142,6 +136,12 @@ pub(crate) fn will_change_promotes_transform_node(style: ComputedValuesView<'_>)
 
 pub(crate) fn will_change_promotes_effects_node(style: ComputedValuesView<'_>) -> bool {
     will_change_has_any_property(style, &[b"opacity".as_slice(), b"filter".as_slice()])
+}
+
+/// Whether this box can make an enclosing group need isolation from the backdrop.
+pub(crate) fn may_isolate_ancestors(style: ComputedValuesView<'_>) -> bool {
+    let effects = style.effects();
+    effects.mix_blend_mode != mix_blend_mode::NORMAL || filter_has_filters(&effects.backdrop_filter)
 }
 
 // https://drafts.fxtf.org/filter-effects-2/#BackdropRoot
@@ -281,7 +281,8 @@ pub(crate) fn has_style_containment(style: ComputedValuesView<'_>) -> bool {
     box_values.style_containment
         || box_values.is_size_container
         || box_values.is_inline_size_container
-        || style.content_visibility() == content_visibility::AUTO
+        // NB: content-visibility has no effect on an element without a principal box.
+        || (style.content_visibility() == content_visibility::AUTO && !box_values.display.is_contents())
 }
 
 pub(crate) fn has_paint_containment(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -297,6 +298,17 @@ pub(crate) fn kind_is_svg_element_box(kind: NodeKind) -> bool {
 /// element. Like ownerSVGElement, this takes an svg element in a foreignObject for an outermost one.
 pub(crate) fn kind_nests_svg_element(kind: NodeKind) -> bool {
     kind_is_svg_element_box(kind) && kind != NodeKind::SVGForeignObjectBox
+}
+
+/// The box of the outermost svg element around `node` if that is SVG content, or else `node`.
+pub(crate) fn closest_css_box(arena: &impl PaintRead, node: NodeSlotId) -> NodeSlotId {
+    let mut node = node;
+    while let Some(parent) = arena.node_parent_if_live(node)
+        && arena.node_kind_if_live(parent).is_some_and(kind_nests_svg_element)
+    {
+        node = parent;
+    }
+    node
 }
 
 /// Whether `node` is clipped by a clip-path as a CSS box is: in its own border box space rather than an SVG user space.
@@ -678,9 +690,20 @@ pub(crate) fn outline_geometry(style: ComputedValuesView<'_>) -> Option<OutlineG
     Some(OutlineGeometry { line_style, width })
 }
 
-pub(crate) fn auto_outline_data(auto_outline_color: u32) -> OutlineData {
+/// The system color the CSS keyword `keyword_code` names in a dark or a light color scheme.
+pub(crate) fn system_color(keyword_code: u16, dark: bool) -> Color {
+    let rgba = crate::css::color_resolution::system_color_for_keyword(keyword_code, dark)
+        .expect("system color keyword resolves");
+    Color::from_rgba(rgba.r, rgba.g, rgba.b, rgba.a)
+}
+
+pub(crate) fn auto_outline_color() -> Color {
+    system_color(keyword::ACCENTCOLOR, false)
+}
+
+pub(crate) fn auto_outline_data() -> OutlineData {
     OutlineData {
-        color: auto_outline_color,
+        color: auto_outline_color().0,
         geometry: OutlineGeometry {
             line_style: line_style::SOLID,
             width: CssPixels::from_integer(2),
@@ -693,7 +716,6 @@ pub(crate) fn outline_data(
     arena: &impl PaintRead,
     node: NodeSlotId,
     window_is_focused: impl FnOnce() -> bool,
-    auto_outline_color: u32,
 ) -> Option<OutlineData> {
     let style = arena.node_style_if_live(node)?;
     let is_auto = style.misc_layout().outline_style == outline_style::AUTO;
@@ -702,7 +724,7 @@ pub(crate) fn outline_data(
     }
     let geometry = outline_geometry(style)?;
     let color = if is_auto {
-        auto_outline_color
+        auto_outline_color().0
     } else {
         style.outline_color()
     };
@@ -840,6 +862,10 @@ pub(crate) fn display(arena: &impl PaintRead, node: NodeSlotId) -> crate::css::d
 
 pub(crate) fn is_anonymous(arena: &impl PaintRead, node: NodeSlotId) -> bool {
     has_flag(arena, node, NodeFlag::Anonymous)
+}
+
+pub(crate) fn is_break(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena.node_kind_if_live(node) == Some(NodeKind::BreakNode)
 }
 
 pub(crate) fn is_replaced_box(arena: &impl PaintRead, node: NodeSlotId) -> bool {

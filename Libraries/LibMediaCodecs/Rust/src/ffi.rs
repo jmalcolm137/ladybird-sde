@@ -11,6 +11,7 @@ use ak::time::Duration;
 use core::ffi::c_void;
 use libcore_rust::anonymous_buffer::{AnonymousBuffer, SharedMemoryHandle, SharedMemoryMapping};
 use libmedia_rust::codec_id::CodecID;
+use libmedia_rust::color::coding_independent_code_points::CodingIndependentCodePoints;
 use libmedia_rust::decoder_error::{DecoderError, DecoderErrorCategory, DecoderErrorOr};
 use libmedia_rust::gfx::IntSize;
 use libmedia_rust::subsampling::Subsampling;
@@ -111,6 +112,8 @@ unsafe extern "C" {
         bit_depth: u8,
         subsampled_x: bool,
         subsampled_y: bool,
+        matrix_coefficients: u8,
+        video_full_range_flag: u8,
         planes: *const u8,
         size: usize,
     ) -> *mut CppDecoderError;
@@ -245,8 +248,7 @@ fn storage_freed_callback_to_ffi(callback: Option<StorageFreedCallback>) -> FfiS
     }
 }
 
-// A slot of a VideoFramePool. Another process may still have the slot's memory mapped from an earlier frame, so the
-// bytes are only reached through a pointer and by copying.
+// Another process may still have the slot mapped from an earlier frame. Access its bytes only through pointers.
 pub struct AcquiredSlot {
     storage: Arc<VideoFrameStorage>,
     bytes: *mut u8,
@@ -405,6 +407,7 @@ impl FFmpegVideoEncoder {
         size: IntSize,
         bit_depth: u8,
         subsampling: Subsampling,
+        cicp: CodingIndependentCodePoints,
         planes: &SharedMemoryMapping,
     ) -> DecoderErrorOr<()> {
         // SAFETY: C++ checks the layout against the length and only copies from the mapping during this call.
@@ -416,6 +419,8 @@ impl FFmpegVideoEncoder {
                 bit_depth,
                 subsampling.x(),
                 subsampling.y(),
+                cicp.matrix_coefficients() as u8,
+                cicp.video_full_range_flag() as u8,
                 planes.as_ptr(),
                 planes.len(),
             ))

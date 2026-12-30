@@ -28,10 +28,15 @@ use libhttp_rust::http::{
 };
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, JSONObject, Object,
-    PrimitiveString, Realm, Trace, Utf16View, Value, Visitor, Vm,
+    Realm, Trace, Utf16View, Value, Visitor, Vm,
 };
 use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
+use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::document_loading::{build_xml_document, parse_html_document};
+use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::encoding_detection::{run_bom_sniff, run_prescan_byte_stream_algorithm};
+use libweb_rust::html::navigable_container::about_blank;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
@@ -41,56 +46,46 @@ use super::xml_http_request_event_target::XMLHttpRequestEventTarget;
 use super::xml_http_request_upload::XMLHttpRequestUpload;
 use crate::bindings::conversions::{BufferSource, ByteString, CppInterface, UsvString};
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::{
     current_settings_object, relevant_settings_object, settings_object_of_realm,
 };
-use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
-    Inherits, Ref, Wrappable, allocate, cell_into_abi, realm_is_window, with_temporary_execution_context, wrap,
+    Ref, Wrappable, allocate, inherits, realm_is_window, with_temporary_execution_context, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::realm_data::wrapper_world_of;
+use crate::bindings::world::on_main_thread;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
+use crate::dom::document::CppDocument;
 use crate::dom::event::Event;
 use crate::dom::event::EventInit;
-use crate::domurl::url_input;
 use crate::domurl::url_search_params::URLSearchParams;
 use crate::fetch::body::{ProcessBodyIncrementally, incrementally_read};
-use crate::fetch::body_init::{XMLHttpRequestBodyInit, new_stream_with_byte_reading_support, safely_extract_body};
+use crate::fetch::body_init::{
+    XMLHttpRequestBodyInit, byte_sequence_as_body, new_stream_with_byte_reading_support, safely_extract_body,
+};
+use crate::fetch::fetch_method::give_request_origin_of_wrapper_world;
+use crate::fetch::fetching::{
+    BodyIntent, FetchAlgorithms, ProcessRequestBody, ProcessRequestBodySteps, ProcessResponse,
+    ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, ProcessResponseSteps, UseParallelQueue, fetch,
+};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::{CppRequest, InfrastructureRequest, materialize};
 use crate::fetch::infrastructure::http::response_view::{CppResponseView, ResponseFields};
+use crate::fetch::infrastructure::http::responses::BodyBytes;
 use crate::file_api::blob::{AnyBlob, Blob};
 use crate::html::fetch_client::FetchClient;
+use crate::html::fetching::{Awaited, Wait, wait_until_over};
+use crate::html::html_insertion::{fragment_serializing_algorithm_steps, is_in_xml_document};
 use crate::platform::timer::CppTimer;
 use libhttp_rust::header::is_forbidden_request_header;
-
-unsafe extern "C" {
-    fn web_xhr_document_is_html_document(document: *mut c_void) -> bool;
-    fn web_xhr_document_as_body(stream: *mut c_void, document: *mut c_void) -> *mut c_void;
-    fn web_xhr_fetch(
-        settings_object: *mut c_void,
-        host_defined: *mut c_void,
-        request: *mut c_void,
-        xhr: *mut c_void,
-        sync_send: *mut c_void,
-        request_body_length: u64,
-    ) -> *mut c_void;
-    fn web_xhr_pause_until_sync_send_is_over(sync_send: *mut c_void);
-    fn web_xhr_create_document_response(
-        relevant_settings_object: *mut c_void,
-        response: *mut c_void,
-        received_bytes: ak::Span<'_, u8>,
-        final_mime: usize,
-        final_mime_is_html: bool,
-        final_encoding: ak::Span<'_, u8>,
-        has_final_encoding: bool,
-    ) -> *mut c_void;
-}
 
 // https://xhr.spec.whatwg.org/#xmlhttprequestresponsetype
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +105,11 @@ pub(crate) enum DocumentOrXMLHttpRequestBodyInit {
     FormData(Ref<FormData>),
     URLSearchParams(Ref<URLSearchParams>),
     USVString(UsvString),
+}
+
+fn document_of_body(document: &CppInterface) -> DomNode {
+    DomNode::of_wrapper(&document.wrapper(), NodeClassId::Document)
+        .expect("the bindings converted the body to a Document")
 }
 
 // https://xhr.spec.whatwg.org/#concept-xmlhttprequest-state
@@ -261,14 +261,13 @@ unsafe impl Trace for ResponseObject {
 
 #[derive(Trace)]
 struct CachedResponseObject {
-    #[gc(untraced)]
     wrapper_world: WrapperWorld,
     /// NB: The object is of the wrapper world, which only reads it back as it is, with StoredValue::raw().
     object: StoredValue,
 }
 
 #[derive(Trace)]
-pub(crate) struct SyncSend {
+struct SyncSend {
     #[gc(untraced)]
     processed_response: Cell<bool>,
     #[gc(untraced)]
@@ -281,11 +280,87 @@ impl EmbedderValue for SyncSend {
     const CLASS: &'static EmbedderClass<Self> = &SYNC_SEND_CLASS;
 }
 
-pub(crate) type SyncSendRef = Gc<EmbedderCell<SyncSend>>;
+type SyncSendRef = Gc<EmbedderCell<SyncSend>>;
 
-impl SyncSend {
-    pub(crate) fn is_over(&self) -> bool {
+impl Awaited for SyncSend {
+    fn is_over(&self) -> bool {
         self.processed_response.get() || self.did_time_out.get()
+    }
+}
+
+thread_local! {
+    /// The requests that the synchronous send() calls of the thread wait for, which nest.
+    static SYNCHRONOUS_REQUESTS: RefCell<Vec<CppRequest>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `matches` answers true, given `context`, for a request that a synchronous send() of this thread waits for,
+/// which pauses its event loop.
+///
+/// # Safety
+///
+/// `matches` must take `context` and a request that it does not keep.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_xhr_waits_for_a_synchronous_request(
+    context: *const c_void,
+    matches: unsafe extern "C" fn(*const c_void, *mut c_void) -> bool,
+) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    SYNCHRONOUS_REQUESTS.with_borrow(|requests| {
+        requests
+            .iter()
+            .any(|request| unsafe { matches(context, request.as_ptr()) })
+    })
+}
+
+/// The algorithms of the fetch of an asynchronous send().
+#[derive(Clone, Trace)]
+struct AsyncSendSteps {
+    xhr: Ref<XMLHttpRequest>,
+    /// NB: The algorithms name their request, so that the XMLHttpRequest can tell which fetch runs them.
+    #[gc(untraced)]
+    request: CppRequest,
+    #[gc(untraced)]
+    request_body_length: u64,
+}
+
+impl ProcessRequestBody for AsyncSendSteps {
+    fn process_request_body_chunk_length(&self, vm: &Vm, bytes_length: u64) {
+        if self.xhr.is_fetching(self.request.as_ptr()) {
+            self.xhr
+                .process_request_body_chunk_length(vm, self.request_body_length, bytes_length);
+        }
+    }
+
+    fn process_request_end_of_body(&self, vm: &Vm) {
+        if self.xhr.is_fetching(self.request.as_ptr()) {
+            self.xhr.process_request_end_of_body(vm, self.request_body_length);
+        }
+    }
+}
+
+impl ProcessResponse for AsyncSendSteps {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView) {
+        let request = self.request.as_ptr();
+        if self.xhr.is_fetching(request) {
+            XMLHttpRequest::process_response(self.xhr, vm, request, response.clone());
+        }
+    }
+}
+
+/// The processResponseConsumeBody of the fetch of a synchronous send().
+#[derive(Trace)]
+struct SyncSendSteps {
+    xhr: Ref<XMLHttpRequest>,
+    sync_send: SyncSendRef,
+}
+
+impl ProcessResponseConsumeBody for SyncSendSteps {
+    fn process_response(&self, _: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+        self.xhr.process_response_consume_body(
+            &self.sync_send,
+            Response::fetched_response(response.clone()),
+            body_bytes,
+        );
     }
 }
 
@@ -321,14 +396,9 @@ impl ProcessBodyIncrementally for ResponseBodySteps {
     }
 }
 
-pub(crate) enum NullOrFailureOrBytes<'a> {
-    Null,
-    Failure,
-    Bytes(&'a [u8]),
-}
-
 // https://xhr.spec.whatwg.org/#xmlhttprequest
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct XMLHttpRequest {
     target: XMLHttpRequestEventTarget,
     realm: Gc<Realm>,
@@ -350,17 +420,23 @@ pub(crate) struct XMLHttpRequest {
     #[gc(untraced)]
     send: Cell<bool>,
 
-    // https://xhr.spec.whatwg.org/#timeout
-    // timeout
-    //     An unsigned integer, initially 0.
-    #[gc(untraced)]
-    timeout: Cell<u32>,
-
     // https://xhr.spec.whatwg.org/#cross-origin-credentials
     // cross-origin credentials
     //     A boolean, initially false.
     #[gc(untraced)]
     cross_origin_credentials: Cell<bool>,
+
+    // https://xhr.spec.whatwg.org/#response-type
+    // response type
+    //     One of the empty string, "arraybuffer", "blob", "document", "json", and "text"; initially the empty string.
+    #[gc(untraced)]
+    response_type: Cell<XMLHttpRequestResponseType>,
+
+    // https://xhr.spec.whatwg.org/#timeout
+    // timeout
+    //     An unsigned integer, initially 0.
+    #[gc(untraced)]
+    timeout: Cell<u32>,
 
     // https://xhr.spec.whatwg.org/#request-method
     // request method
@@ -420,12 +496,6 @@ pub(crate) struct XMLHttpRequest {
     #[gc(untraced)]
     received_bytes: RefCell<Vec<u8>>,
 
-    // https://xhr.spec.whatwg.org/#response-type
-    // response type
-    //     One of the empty string, "arraybuffer", "blob", "document", "json", and "text"; initially the empty string.
-    #[gc(untraced)]
-    response_type: Cell<XMLHttpRequestResponseType>,
-
     // https://xhr.spec.whatwg.org/#response-object
     // response object
     //     An object, failure, or null, initially null.
@@ -465,11 +535,7 @@ pub(crate) struct XMLHttpRequest {
     timeout_timer: GcRefCell<Option<CppTimer>>,
 }
 
-impl Inherits<XMLHttpRequestEventTarget> for XMLHttpRequest {
-    fn parent(&self) -> &XMLHttpRequestEventTarget {
-        &self.target
-    }
-}
+inherits!(XMLHttpRequest, XMLHttpRequestEventTarget, target);
 
 impl Wrappable for XMLHttpRequest {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
@@ -478,12 +544,6 @@ impl Wrappable for XMLHttpRequest {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.target.cpp_parent()
-    }
-}
-
-impl GetTheParent for XMLHttpRequest {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -582,28 +642,17 @@ fn is_legacy_uppercased_byte_less_than(a: &[u8], b: &[u8]) -> bool {
 }
 
 // https://xhr.spec.whatwg.org/#concept-event-fire-progress
-fn fire_progress_event(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    target: &CppEventTarget,
-    event_name: &str,
-    transmitted: u64,
-    length: u64,
-) {
+fn fire_progress_event(vm: &Vm, target: &CppEventTarget, event_name: &str, transmitted: u64, length: u64) {
     // To fire a progress event named e at target, given transmitted and length, means to fire an event named e at target, using ProgressEvent,
     // with the loaded attribute initialized to transmitted, and if length is not 0, with the lengthComputable attribute initialized to true
     // and the total attribute initialized to length.
     let event_init = ProgressEventInit {
-        parent: EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        },
+        parent: EventInit::default(),
         length_computable: length != 0,
         loaded: transmitted as f64,
         total: length as f64,
     };
-    let event = ProgressEvent::create(vm, realm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
+    let event = ProgressEvent::create(vm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
     target.dispatch_event(event);
 }
 
@@ -680,23 +729,16 @@ impl XMLHttpRequest {
     }
 
     fn fire_event(&self, event_name: &str) {
-        let event = Event::create(self.realm, event_name, false, false, false);
+        let event = Event::create(event_name, false, false, false);
         self.event_target().dispatch_event(event);
     }
 
     fn fire_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
-        fire_progress_event(vm, self.realm, self.event_target(), event_name, transmitted, length);
+        fire_progress_event(vm, self.event_target(), event_name, transmitted, length);
     }
 
     fn fire_upload_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
-        fire_progress_event(
-            vm,
-            self.realm,
-            self.upload_object.event_target(),
-            event_name,
-            transmitted,
-            length,
-        );
+        fire_progress_event(vm, self.upload_object.event_target(), event_name, transmitted, length);
     }
 
     fn restart_timeout_timer(this: Ref<Self>, vm: &Vm) {
@@ -741,7 +783,7 @@ impl XMLHttpRequest {
     //          response then runs after them. Other engines deliver nothing of a fetch that ended, and pages rely on
     //          that. So the algorithms of a fetch run only for the request of the last send(), until one of those ends
     //          its fetch.
-    pub(crate) fn is_fetching(&self, request: *mut c_void) -> bool {
+    fn is_fetching(&self, request: *mut c_void) -> bool {
         self.fetched_request.get() == request
     }
 
@@ -756,9 +798,9 @@ impl XMLHttpRequest {
         // 1. If this’s response type is not the empty string or "text", then throw an "InvalidStateError" DOMException.
         let response_type = self.response_type.get();
         if response_type != XMLHttpRequestResponseType::Empty && response_type != XMLHttpRequestResponseType::Text {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"XHR responseText can only be used for responseType \"\" or \"text\""),
+                "XHR responseText can only be used for responseType \"\" or \"text\"",
             ));
         }
 
@@ -776,9 +818,9 @@ impl XMLHttpRequest {
         // 1. If this’s response type is not the empty string or "document", then throw an "InvalidStateError" DOMException.
         let response_type = self.response_type.get();
         if response_type != XMLHttpRequestResponseType::Empty && response_type != XMLHttpRequestResponseType::Document {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"XHR responseXML can only be used for responseXML \"\" or \"document\""),
+                "XHR responseXML can only be used for responseXML \"\" or \"document\"",
             ));
         }
 
@@ -830,11 +872,11 @@ impl XMLHttpRequest {
         if response_type == XMLHttpRequestResponseType::Empty || response_type == XMLHttpRequestResponseType::Text {
             // 1. If this’s state is not loading or done, then return the empty string.
             if self.state.get() != State::Loading && self.state.get() != State::Done {
-                return Ok(Value::from_string(PrimitiveString::create(vm, Utf16String::default())));
+                return Ok(Value::from_utf16_string(vm, Utf16String::default()));
             }
 
             // 2. Return the result of getting a text response for this.
-            return Ok(Value::from_string(PrimitiveString::create(vm, self.text_response())));
+            return Ok(Value::from_utf16_string(vm, self.text_response()));
         }
 
         // 2. If this’s state is not done, then return null.
@@ -939,17 +981,17 @@ impl XMLHttpRequest {
 
         // 2. If this’s state is loading or done, then throw an "InvalidStateError" DOMException.
         if self.state.get() == State::Loading || self.state.get() == State::Done {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Can't readyState when XHR is loading or done"),
+                "Can't readyState when XHR is loading or done",
             ));
         }
 
         // 3. If the current global object is a Window object and this’s synchronous flag is set, then throw an "InvalidAccessError" DOMException.
         if current_global_object_is_window && self.synchronous.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_ascii(b"Can't set readyState on synchronous XHR in Window environment"),
+                "Can't set readyState on synchronous XHR in Window environment",
             ));
         }
 
@@ -992,12 +1034,8 @@ impl XMLHttpRequest {
             && self.final_mime_type().essence().is_xml()
         {
             // then use the rules set forth in the XML specifications to determine the encoding. Let charset be the determined encoding. [XML] [XML-NAMES]
-            // NB: The encoding declaration names the encoding, which this finds the way the HTML Standard does when
-            //     sniffing an encoding. Without one, charset stays null and is set to UTF-8 below, as the XML
-            //     specification requires.
-            if let Some(xml_encoding) = libweb_rust::encoding_detection::get_an_xml_encoding(&received_bytes) {
-                charset = Encoding::for_label(xml_encoding.as_bytes());
-            }
+            let xml_encoding = libweb_rust::dom::document_loading::determine_xml_encoding(&received_bytes, None);
+            charset = Encoding::for_label(xml_encoding.as_bytes());
         }
 
         // 4. If charset is null, then set charset to UTF-8.
@@ -1016,7 +1054,7 @@ impl XMLHttpRequest {
             return;
         }
         let response = response
-            .fetched_view()
+            .fetched()
             .expect("a response with a body is one that the fetch handed over");
 
         // 2. Let finalMIME be the result of get a final MIME type for xhr.
@@ -1033,32 +1071,66 @@ impl XMLHttpRequest {
             return;
         }
 
-        // NB: LibWeb creates and parses the document in steps 5 to 11.
-        let final_mime = Utf16String::from_utf8(&final_mime.serialize());
-        let final_encoding = self.final_encoding();
-        let final_encoding_name = final_encoding.map_or("", Encoding::name);
         let received_bytes = self.received_bytes.borrow().clone();
-        // SAFETY: The settings object and the response are live, and the bytes, the MIME type and the encoding are lent
-        //         for the call. LibWeb returns null or a live Document.
-        let document = unsafe {
-            let document = web_xhr_create_document_response(
-                relevant_settings_object(self.relevant_global_object()).as_ptr(),
-                response.as_ptr(),
-                ak::Span::new(&received_bytes),
-                final_mime.raw_identity(),
-                final_mime_is_html,
-                ak::Span::new(final_encoding_name.as_bytes()),
-                final_encoding.is_some(),
-            );
-            (!document.is_null()).then(|| CppCell::from_raw(document))
-        };
-        let Some(document) = document else {
-            self.reset_response_object();
-            return;
+        let vm = Vm::of_this_thread();
+        let main_thread = on_main_thread(vm);
+        // NB: Only a Window has XMLHttpRequests whose response is a document.
+        let associated_document = window_from_global_object(self.relevant_global_object())
+            .expect("the relevant global object is a Window")
+            .associated_document();
+        let url = response.url().cloned().unwrap_or_else(about_blank);
+
+        // 5. If finalMIME is an HTML MIME type, then:
+        let document = if final_mime_is_html {
+            // 1. Let charset be the result of get a final encoding for xhr.
+            // INTEROP: The document's encoding follows the BOM even when the response specifies a charset.
+            let charset = run_bom_sniff(&received_bytes)
+                .or_else(|| self.final_encoding().map(Encoding::name))
+                // 2. If charset is null, prescan the first 1024 bytes of xhr’s received bytes and if that does not
+                //    terminate unsuccessfully then let charset be the return value.
+                .or_else(|| run_prescan_byte_stream_algorithm(&received_bytes))
+                // 3. If charset is null, then set charset to UTF-8.
+                .unwrap_or("UTF-8");
+
+            // 4. Let document be a document that represents the result parsing xhr’s received bytes following the rules
+            //    set forth in the HTML Standard for an HTML parser with scripting disabled and a known definite
+            //    encoding charset.
+            let document = CppDocument::create(&associated_document, NodeClassId::Document, &about_blank());
+            parse_html_document(main_thread, document.cell(), &received_bytes, charset);
+
+            // 5. Flag document as an HTML document.
+            dom_bindings::make_html_document(main_thread, document.cell());
+            document
+        }
+        // 6. Otherwise, let document be a document that represents the result of running the XML parser with XML
+        //    scripting support disabled on xhr’s received bytes. If that fails (unsupported character encoding,
+        //    namespace well-formedness error, etc.), then return null.
+        else {
+            let document = CppDocument::create(&associated_document, NodeClassId::XMLDocument, &url);
+            let final_encoding = self.final_encoding().map(Encoding::name);
+            if !build_xml_document(main_thread, document.cell(), &received_bytes, final_encoding, true) {
+                self.reset_response_object();
+                return;
+            }
+            document
         };
 
+        // 7. If charset is null, then set charset to UTF-8.
+        // 8. Set document’s encoding to charset.
+        // NB: The parsers have set the encoding.
+        // INTEROP: An XML document keeps the encoding that the XML parser determined.
+
+        // 9. Set document’s content type to finalMIME.
+        document.set_content_type(&final_mime.serialize());
+
+        // 10. Set document’s URL to xhr’s response’s URL.
+        dom_bindings::set_the_url(main_thread, document.cell(), url);
+
+        // 11. Set document’s origin to xhr’s relevant settings object’s origin.
+        document.set_origin(relevant_settings_object(self.relevant_global_object()).origin());
+
         // 12. Set xhr’s response object to document.
-        self.set_response_object(ResponseObject::Document(document));
+        self.set_response_object(ResponseObject::Document(document.as_cell().clone()));
     }
 
     // https://xhr.spec.whatwg.org/#final-mime-type
@@ -1121,18 +1193,12 @@ impl XMLHttpRequest {
     ) -> WebIdlResult<()> {
         // 1. If this’s state is not opened, then throw an "InvalidStateError" DOMException.
         if self.state.get() != State::Opened {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"XHR readyState is not OPENED"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "XHR readyState is not OPENED"));
         }
 
         // 2. If this’s send() flag is set, then throw an "InvalidStateError" DOMException.
         if self.send.get() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"XHR send() flag is already set"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "XHR send() flag is already set"));
         }
 
         let name = name.into_bytes();
@@ -1142,15 +1208,15 @@ impl XMLHttpRequest {
 
         // 4. If name is not a header name or value is not a header value, then throw a "SyntaxError" DOMException.
         if !is_header_name(&name) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "SyntaxError",
-                Utf16String::from_ascii(b"Header name contains invalid characters."),
+                "Header name contains invalid characters.",
             ));
         }
         if !is_header_value(&value) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "SyntaxError",
-                Utf16String::from_ascii(b"Header value contains invalid characters."),
+                "Header value contains invalid characters.",
             ));
         }
 
@@ -1184,25 +1250,25 @@ impl XMLHttpRequest {
         if let Some(window) = window_from_global_object(self.relevant_global_object())
             && !window.associated_document().is_fully_active()
         {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Invalid state: Window's associated document is not fully active."),
+                "Invalid state: Window's associated document is not fully active.",
             ));
         }
 
         // 2. If method is not a method, then throw a "SyntaxError" DOMException.
         if !is_method(method.as_bytes()) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "SyntaxError",
-                Utf16String::from_ascii(b"An invalid or illegal string was specified."),
+                "An invalid or illegal string was specified.",
             ));
         }
 
         // 3. If method is a forbidden method, then throw a "SecurityError" DOMException.
         if is_forbidden_method(method.as_bytes()) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "SecurityError",
-                Utf16String::from_ascii(b"Forbidden method, must not be 'CONNECT', 'TRACE', or 'TRACK'"),
+                "Forbidden method, must not be 'CONNECT', 'TRACE', or 'TRACK'",
             ));
         }
 
@@ -1215,7 +1281,7 @@ impl XMLHttpRequest {
 
         // 6. If parsedURL is failure, then throw a "SyntaxError" DOMException.
         let Some(mut parsed_url) = parsed_url else {
-            return Err(Exception::Dom("SyntaxError", Utf16String::from_ascii(b"Invalid URL")));
+            return Err(Exception::dom("SyntaxError", "Invalid URL"));
         };
 
         // 7. If the async argument is omitted, set async to true, and set username and password to null.
@@ -1225,11 +1291,11 @@ impl XMLHttpRequest {
         if parsed_url.serialized_host().is_some() {
             // 1. If the username argument is not null, set the username given parsedURL and username.
             if let Some(username) = &username {
-                parsed_url.set_username(url_input(username.units()));
+                parsed_url.set_username(username.units());
             }
             // 2. If the password argument is not null, set the password given parsedURL and password.
             if let Some(password) = &password {
-                parsed_url.set_password(url_input(password.units()));
+                parsed_url.set_password(password.units());
             }
         }
 
@@ -1239,11 +1305,9 @@ impl XMLHttpRequest {
             && current_global_object_is_window(cx.vm())
             && (self.timeout.get() != 0 || self.response_type.get() != XMLHttpRequestResponseType::Empty)
         {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_ascii(
-                    b"Synchronous XMLHttpRequests in a Window context do not support timeout or a non-empty responseType",
-                ),
+                "Synchronous XMLHttpRequests in a Window context do not support timeout or a non-empty responseType",
             ));
         }
 
@@ -1301,18 +1365,12 @@ impl XMLHttpRequest {
 
         // 1. If this’s state is not opened, then throw an "InvalidStateError" DOMException.
         if this.state.get() != State::Opened {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"XHR readyState is not OPENED"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "XHR readyState is not OPENED"));
         }
 
         // 2. If this’s send() flag is set, then throw an "InvalidStateError" DOMException.
         if this.send.get() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"XHR send() flag is already set"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "XHR send() flag is already set"));
         }
 
         // 3. If this’s request method is `GET` or `HEAD`, then set body to null.
@@ -1332,13 +1390,10 @@ impl XMLHttpRequest {
             if let DocumentOrXMLHttpRequestBodyInit::Document(document) = &body {
                 // NB: The byte sequence is extracted into a stream of the associated realm.
                 let stream = new_stream_with_byte_reading_support(vm, associated_realm);
-                // SAFETY: The stream and the Document are live, and LibWeb returns a live body.
-                let request_body = unsafe {
-                    CppBody::from_raw(web_xhr_document_as_body(
-                        cell_into_abi(stream),
-                        document.cell_ptr().as_ptr(),
-                    ))
-                };
+                let document = document_of_body(document);
+                let serialized = fragment_serializing_algorithm_steps(&document, cx, false, false).must();
+                let serialized = ak::Utf16View::from(serialized.as_units()).to_utf8();
+                let request_body = byte_sequence_as_body(stream, serialized.as_bytes());
                 this.request_body.replace(Some(request_body));
             }
             // 3. Otherwise:
@@ -1412,8 +1467,7 @@ impl XMLHttpRequest {
             // 6. Otherwise:
             else if let DocumentOrXMLHttpRequestBodyInit::Document(document) = &body {
                 // NOTE: A document can only be an HTML document or XML document.
-                // SAFETY: The Document is live.
-                let is_html_document = unsafe { web_xhr_document_is_html_document(document.cell_ptr().as_ptr()) };
+                let is_html_document = !is_in_xml_document(&document_of_body(document));
 
                 // 1. If body is an HTML document, then set (`Content-Type`, `text/html;charset=UTF-8`) in this’s author request headers.
                 // 2. Otherwise, if body is an XML document, set (`Content-Type`, `application/xml;charset=UTF-8`) in this’s author request headers.
@@ -1562,21 +1616,25 @@ impl XMLHttpRequest {
             // NB: See process_response().
 
             // 10. Set this’s fetch controller to the result of fetching req with processRequestBodyChunkLength set to processRequestBodyChunkLength, processRequestEndOfBody set to processRequestEndOfBody, and processResponse set to processResponse.
-            // SAFETY: The settings object, the host defined data, the request and this are live, and LibWeb returns a live
-            //         fetch controller.
-            let fetch_controller = unsafe {
-                CppFetchController::from_raw(web_xhr_fetch(
-                    settings_object_of_realm(vm, associated_realm).as_ptr(),
-                    associated_realm
-                        .host_defined()
-                        .expect("a realm of LibWeb has host defined data")
-                        .as_ptr(),
-                    request.as_ptr(),
-                    cell_into_abi(*this),
-                    core::ptr::null_mut(),
-                    request_body_length,
-                ))
+            give_request_origin_of_wrapper_world(vm, &request, associated_realm);
+            let steps = AsyncSendSteps {
+                xhr: *this,
+                request: request.clone(),
+                request_body_length,
             };
+            let algorithms = FetchAlgorithms {
+                process_request_body: Some(ProcessRequestBodySteps::new(vm, steps.clone())),
+                process_response: Some(ProcessResponseSteps::new(vm, steps)),
+                ..FetchAlgorithms::new(BodyIntent::DeliverStreamToConsumerAgent)
+            };
+            let settings_object = settings_object_of_realm(vm, associated_realm);
+            let fetch_controller = fetch(&settings_object, &request, &algorithms, UseParallelQueue::No);
+
+            // AD-HOC: Stopping the fetch, as aborting the document does, discards it without a response. Hand this an
+            //         aborted network error instead, so that it fires abort as for a canceled fetch.
+            fetch_controller.set_stop_steps(vm, (*this, fetch_controller.clone()), |vm, (this, fetch_controller)| {
+                Self::fetch_stopped(this, vm, fetch_controller);
+            });
             this.fetch_controller.replace(fetch_controller);
 
             // 11. Let now be the present time.
@@ -1602,21 +1660,21 @@ impl XMLHttpRequest {
             // NB: See process_response_consume_body().
 
             // 3. Set this’s fetch controller to the result of fetching req with processResponseConsumeBody set to processResponseConsumeBody and useParallelQueue set to true.
-            // SAFETY: The settings object, the host defined data, the request, this and the flags are live, and LibWeb
-            //         returns a live fetch controller.
-            let fetch_controller = unsafe {
-                CppFetchController::from_raw(web_xhr_fetch(
-                    settings_object_of_realm(vm, associated_realm).as_ptr(),
-                    associated_realm
-                        .host_defined()
-                        .expect("a realm of LibWeb has host defined data")
-                        .as_ptr(),
-                    request.as_ptr(),
-                    cell_into_abi(*this),
-                    sync_send.as_ptr().cast(),
-                    0,
-                ))
+            give_request_origin_of_wrapper_world(vm, &request, associated_realm);
+            let steps = SyncSendSteps { xhr: *this, sync_send };
+            let algorithms = FetchAlgorithms {
+                process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+                ..FetchAlgorithms::new(BodyIntent::SyncAccumulate)
             };
+            let settings_object = settings_object_of_realm(vm, associated_realm);
+            let fetch_controller = fetch(&settings_object, &request, &algorithms, UseParallelQueue::Yes);
+
+            // AD-HOC: Stopping the fetch, as aborting the document does, discards it without a response. Hand this a
+            //         network error instead, so that send() throws rather than waiting for good.
+            fetch_controller.set_stop_steps(vm, (*this, sync_send), |_, (this, sync_send)| {
+                let response = Response::network_error("The request was stopped");
+                this.process_response_consume_body(&sync_send, response, BodyBytes::Null);
+            });
             this.fetch_controller.replace(fetch_controller.clone());
 
             // 4. Let now be the present time.
@@ -1635,9 +1693,15 @@ impl XMLHttpRequest {
                 this.timeout_timer.replace(Some(timer));
             }
 
-            // NB: XHR/XMLHttpRequest.cpp pauses the event loop for the wait.
-            // SAFETY: The flags are live.
-            unsafe { web_xhr_pause_until_sync_send_is_over(sync_send.as_ptr().cast()) };
+            // NB: While a sync send() is blocked, the event loop must not run tasks or perform microtask checkpoints
+            //     (https://html.spec.whatwg.org/multipage/webappapis.html#pause). The fetch above runs on a parallel
+            //     queue, and progresses on the platform event loop (deferred invocations, IPC, timers) — all that's
+            //     pumped here. So, the response arrives and is read to completion while the HTML event loop stays
+            //     paused; see the sync XHR body path in fetch_response_handover(), and the direct delivery in
+            //     BodyStreamPullSource::push_while_paused().
+            SYNCHRONOUS_REQUESTS.with_borrow_mut(|requests| requests.push(request));
+            wait_until_over(&settings_object, Wait::Pause, sync_send);
+            SYNCHRONOUS_REQUESTS.with_borrow_mut(Vec::pop);
 
             this.stop_timeout_timer();
 
@@ -1648,9 +1712,10 @@ impl XMLHttpRequest {
             }
 
             // 7. Report timing for this’s fetch controller given the current global object.
-            // AD-HOC: A request that timed out before its fetch set up the report timing steps has no timing to report.
+            // AD-HOC: A request that timed out or was stopped before its fetch set up the report timing steps has no
+            //         timing to report.
             //         Spec issue: https://github.com/whatwg/xhr/issues/412
-            if !this.timed_out.get() || fetch_controller.has_report_timing_steps() {
+            if fetch_controller.has_report_timing_steps() {
                 fetch_controller.report_timing(&current_settings_object(vm));
             }
 
@@ -1661,7 +1726,7 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_request_body_chunk_length(&self, vm: &Vm, request_body_length: u64, bytes_length: u64) {
+    fn process_request_body_chunk_length(&self, vm: &Vm, request_body_length: u64, bytes_length: u64) {
         // AD-HOC: Fetch transmits the body again for each redirect, and runs process request end-of-body for a
         //         null body, so ignore everything after the upload completed.
         //         Spec issue: https://github.com/whatwg/xhr/issues/242
@@ -1691,7 +1756,7 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_request_end_of_body(&self, vm: &Vm, request_body_length: u64) {
+    fn process_request_end_of_body(&self, vm: &Vm, request_body_length: u64) {
         // AD-HOC: Fetch transmits the body again for each redirect, and runs process request end-of-body for a
         //         null body, so ignore everything after the upload completed.
         //         Spec issue: https://github.com/whatwg/xhr/issues/242
@@ -1718,7 +1783,7 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_response(this: Ref<Self>, vm: &Vm, request: *mut c_void, response: CppResponseView) {
+    fn process_response(this: Ref<Self>, vm: &Vm, request: *mut c_void, response: CppResponseView) {
         // 1. Set this’s response to response.
         this.set_response(Response::fetched_response(response));
 
@@ -1780,7 +1845,7 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_body_chunk(&self, vm: &Vm, length: u64, bytes: &[u8]) {
+    fn process_body_chunk(&self, vm: &Vm, length: u64, bytes: &[u8]) {
         // 1. Append bytes to this’s received bytes.
         self.received_bytes.borrow_mut().extend_from_slice(bytes);
 
@@ -1812,13 +1877,13 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_end_of_body(&self, vm: &Vm) {
+    fn process_end_of_body(&self, vm: &Vm) {
         // NOTE: This cannot throw, as `handle_response_end_of_body` only throws in a synchronous context.
         self.handle_response_end_of_body(vm).must();
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_body_error(&self, vm: &Vm) {
+    fn process_body_error(&self, vm: &Vm) {
         // 1. Set this’s response to a network error.
         self.set_response(Response::network_error("A network error occurred processing body."));
         // 2. Run handle errors for this.
@@ -1827,24 +1892,25 @@ impl XMLHttpRequest {
     }
 
     // https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-    pub(crate) fn process_response_consume_body(
+    fn process_response_consume_body(
         &self,
         sync_send: &SyncSend,
-        response: CppResponseView,
-        null_or_failure_or_bytes: NullOrFailureOrBytes<'_>,
+        response: Response,
+        null_or_failure_or_bytes: BodyBytes<'_>,
     ) {
-        // AD-HOC: Leave this's response and received bytes alone once send() returned for a timeout.
-        if sync_send.did_time_out.get() {
+        // AD-HOC: Leave this's response and received bytes alone once send() returned for a timeout or a stopped fetch,
+        //         since the fetch's body can still be read to its end.
+        if sync_send.is_over() {
             return;
         }
 
         // 1. If nullOrFailureOrBytes is not failure, then set this’s response to response.
-        if !matches!(null_or_failure_or_bytes, NullOrFailureOrBytes::Failure) {
-            self.set_response(Response::fetched_response(response));
+        if !matches!(null_or_failure_or_bytes, BodyBytes::Failure) {
+            self.set_response(response);
         }
 
         // 2. If nullOrFailureOrBytes is a byte sequence, then append nullOrFailureOrBytes to this’s received bytes.
-        if let NullOrFailureOrBytes::Bytes(bytes) = null_or_failure_or_bytes {
+        if let Some(bytes) = null_or_failure_or_bytes.byte_sequence() {
             self.received_bytes.borrow_mut().extend_from_slice(bytes);
         }
 
@@ -1854,7 +1920,7 @@ impl XMLHttpRequest {
 
     // AD-HOC: Stopping the fetch, as aborting the document does, discards it without a response. Hand this an
     //         aborted network error instead, so that it fires abort as for a canceled fetch.
-    pub(crate) fn fetch_stopped(this: Ref<Self>, vm: &Vm, fetch_controller: CppFetchController) {
+    fn fetch_stopped(this: Ref<Self>, vm: &Vm, fetch_controller: CppFetchController) {
         queue_a_global_task(
             vm,
             this.relevant_global_object(),
@@ -1934,9 +2000,9 @@ impl XMLHttpRequest {
     pub(crate) fn override_mime_type(&self, _: &BrandedCallContext<'_>, mime: Utf16String) -> WebIdlResult<()> {
         // 1. If this’s state is loading or done, then throw an "InvalidStateError" DOMException.
         if self.state.get() == State::Loading || self.state.get() == State::Done {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Cannot override MIME type when state is Loading or Done."),
+                "Cannot override MIME type when state is Loading or Done.",
             ));
         }
 
@@ -1960,11 +2026,9 @@ impl XMLHttpRequest {
         // 1. If the current global object is a Window object and this’s synchronous flag is set,
         //    then throw an "InvalidAccessError" DOMException.
         if current_global_object_is_window(cx.vm()) && this.synchronous.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidAccessError",
-                Utf16String::from_ascii(
-                    b"Use of XMLHttpRequest's timeout attribute is not supported in the synchronous mode in window context.",
-                ),
+                "Use of XMLHttpRequest's timeout attribute is not supported in the synchronous mode in window context.",
             ));
         }
 
@@ -1989,18 +2053,15 @@ impl XMLHttpRequest {
     pub(crate) fn set_with_credentials(&self, _: &BrandedCallContext<'_>, with_credentials: bool) -> WebIdlResult<()> {
         // 1. If this’s state is not unsent or opened, then throw an "InvalidStateError" DOMException.
         if self.state.get() != State::Unsent && self.state.get() != State::Opened {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"XHR readyState is not UNSENT or OPENED"),
+                "XHR readyState is not UNSENT or OPENED",
             ));
         }
 
         // 2. If this’s send() flag is set, then throw an "InvalidStateError" DOMException.
         if self.send.get() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"XHR send() flag is already set"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "XHR send() flag is already set"));
         }
 
         // 3. Set this’s cross-origin credentials to the given value.

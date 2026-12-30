@@ -99,6 +99,36 @@ const CALENDAR_FIELDS: [CalendarField; 14] = [
     CalendarField::TimeZone,
 ];
 
+/// The fields that name a date.
+pub(crate) const DATE_FIELDS: [CalendarField; 4] = [
+    CalendarField::Year,
+    CalendarField::Month,
+    CalendarField::MonthCode,
+    CalendarField::Day,
+];
+
+/// The fields that name a wall-clock time.
+pub(crate) const TIME_FIELDS: [CalendarField; 6] = [
+    CalendarField::Hour,
+    CalendarField::Minute,
+    CalendarField::Second,
+    CalendarField::Millisecond,
+    CalendarField::Microsecond,
+    CalendarField::Nanosecond,
+];
+
+/// The fields that name a time in a time zone.
+pub(crate) const TIME_AND_ZONE_FIELDS: [CalendarField; 8] = [
+    CalendarField::Hour,
+    CalendarField::Minute,
+    CalendarField::Second,
+    CalendarField::Millisecond,
+    CalendarField::Microsecond,
+    CalendarField::Nanosecond,
+    CalendarField::Offset,
+    CalendarField::TimeZone,
+];
+
 // https://tc39.es/proposal-temporal/#table-temporal-calendar-fields-record-fields
 #[derive(Clone, PartialEq)]
 pub struct CalendarFields {
@@ -273,7 +303,7 @@ fn sorted_calendar_fields(fields: &[CalendarField]) -> Vec<CalendarFieldData> {
     result.sort_by(|lhs, rhs| {
         let lhs = Utf16View::of_fly_string(lhs.property.as_string());
         let rhs = Utf16View::of_fly_string(rhs.property.as_string());
-        lhs.code_units().cmp(rhs.code_units())
+        lhs.as_ak_view().cmp(&rhs.as_ak_view())
     });
 
     result

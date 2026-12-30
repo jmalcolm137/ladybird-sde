@@ -48,7 +48,7 @@ pub(crate) struct StyleRecordView<'a> {
     pub payloads: &'a crate::css::computed_values::StyleGroups,
     pub base_payloads: &'a crate::css::computed_values::StyleGroups,
     /// The base record, whose longhands the view reads.
-    pub(in crate::css::style) record: &'a std::sync::Arc<super::pipeline::Record>,
+    pub(crate) record: &'a std::sync::Arc<super::pipeline::Record>,
     pub animated_overlay: Option<&'a crate::css::animated_overlay::AnimatedOverlay>,
     pub pseudo_element_styles: u64,
     pub counter_style_environment_identity: u64,
@@ -141,15 +141,6 @@ impl<'a> ViewLonghands<'a> {
     ) -> R {
         let record = super::pipeline::Record::of_test_values(value_of);
         read(ViewLonghands::of_record(&record))
-    }
-
-    /// The longhands of the style record `record` points at.
-    ///
-    /// # Safety
-    /// `record` must point at a style record that stays live for `'a`.
-    pub(crate) unsafe fn of_raw_record(record: *const std::ffi::c_void) -> Self {
-        // SAFETY: Guaranteed by the caller.
-        Self::of_record(unsafe { &*record.cast::<super::pipeline::Record>() })
     }
 
     /// Whether these are the longhands of the record of `other`.
@@ -251,7 +242,7 @@ impl<'a> ViewLonghands<'a> {
         overlay?
             .get(property)
             .filter(|entry| crate::css::animated_overlay::overlay_wins(entry, self.is_important(property)))
-            .map(crate::css::animated_overlay::FfiAnimatedOverlayEntry::value_handle)
+            .map(|entry| &entry.value)
     }
 
     /// The packed values a group build reads, with the winning entries of the overlay applied.
@@ -270,7 +261,7 @@ impl<'a> ViewLonghands<'a> {
                 if let Some(field) = StyleBitField::of(entry.property)
                     && crate::css::animated_overlay::overlay_wins(entry, self.is_important(entry.property))
                 {
-                    let value = entry.value_handle();
+                    let value = &entry.value;
                     bits = match value.optional_data() {
                         Some(_) => bits.with_value(field, value),
                         None => bits.with(field, StyleBits::INITIAL.get(field)),
@@ -347,29 +338,6 @@ impl<'a> ViewLonghands<'a> {
         self.0.effective_color_scheme()
     }
 
-    /// The value of `property` the element's styles read, as [`Self::effective_value`] answers it
-    /// with what `overlay` composes where `with_animations` asks for that, and which source it is.
-    pub(crate) fn effective_value_and_source(
-        self,
-        overlay: Option<&'a crate::css::animated_overlay::AnimatedOverlay>,
-        property: u16,
-        with_animations: bool,
-    ) -> (&'a RetainedStyleValueData, u8) {
-        use crate::css::computed_longhand_table::{
-            EFFECTIVE_LONGHAND_SOURCE_OVERLAY, EFFECTIVE_LONGHAND_SOURCE_SPECIFIED, EFFECTIVE_LONGHAND_SOURCE_TABLE,
-        };
-        if with_animations && let Some(value) = self.overlay_value(overlay, property) {
-            return (value, EFFECTIVE_LONGHAND_SOURCE_OVERLAY);
-        }
-        match self.0.rare().value_facts.value_read_in_place(property) {
-            Some(value) => (value, EFFECTIVE_LONGHAND_SOURCE_SPECIFIED),
-            None => (
-                self.0.longhand(crate::css::computed_values::LonghandID::new(property)),
-                EFFECTIVE_LONGHAND_SOURCE_TABLE,
-            ),
-        }
-    }
-
     /// The value of `property` the element's styles read: what `overlay` composes over these
     /// longhands where it wins, else its recorded `currentcolor`-dependent specified value where
     /// the computation did not evaluate it, else its computed value, as
@@ -440,11 +408,7 @@ impl<'a> ViewLonghands<'a> {
                 crate::css::property_metadata::property_is_inherited(entry.property)
                     && crate::css::animated_overlay::overlay_wins(entry, self.is_important(entry.property))
             })
-            .map(|entry| (entry.property, entry.clone_value()))
-    }
-
-    pub(crate) fn uncoordinated_background_value(self, property: u16) -> Option<&'a RetainedStyleValueData> {
-        self.0.rare().value_facts.uncoordinated_background_value(property)
+            .map(|entry| (entry.property, entry.value.clone()))
     }
 
     /// The groups the base style resolved against the element's color, excluding values
@@ -803,7 +767,6 @@ struct AnimationOverlayPublication {
 }
 
 pub struct AnimationOverlayUpdate {
-    pub previous_style_record: FinalStyleRecordID,
     pub style_record: FinalStyleRecordID,
     pub slot_allocated: bool,
     pub slot_released: bool,
@@ -932,10 +895,8 @@ pub struct ComputedGroupSets {
     leases: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     live_animation_overlay_assignments: usize,
     next_animation_overlay_generation: u64,
-    /// Which elements have entries in pseudo_rows_by_node. Both installation and layout check
-    /// every element, but few need to read any of the rows.
-    elements_with_pseudo_rows: super::column::BitColumn,
-    pseudo_rows_by_node: crate::cow_map::CowMap<StyleNodeID, PseudoComputedRows>,
+    /// Both installation and layout check every element, but few need to read any of the rows.
+    pseudo_rows_by_node: super::element_map::ElementMap<PseudoComputedRows>,
     /// How many installed records were freed since what they named was last reclaimed.
     records_freed_since_reclamation: usize,
     next_reclamation_after: usize,
@@ -956,7 +917,6 @@ impl Default for ComputedGroupSets {
             leases: std::sync::Arc::default(),
             live_animation_overlay_assignments: 0,
             next_animation_overlay_generation: 0,
-            elements_with_pseudo_rows: Default::default(),
             pseudo_rows_by_node: Default::default(),
             records_freed_since_reclamation: 0,
             next_reclamation_after: 1024,
@@ -981,7 +941,6 @@ impl ComputedGroupSets {
                 + self.animation_overlay_slots.heap_size()
                 + self.animation_overlay_slots_by_record.heap_size()
                 + vec_bytes(&self.held_animation_overlay_slots)
-                + self.elements_with_pseudo_rows.heap_size()
                 + pseudo_rows.heap_size()
                 + pseudo_rows.iter().map(|(_, rows)| small_vec_bytes(rows)).sum::<usize>(),
         );
@@ -1065,15 +1024,10 @@ impl ComputedGroupSets {
 
     /// Whether the node holds a record for no pseudo-element.
     pub(super) fn has_no_pseudo_rows(&self, node: StyleNodeID) -> bool {
-        let has_rows = self.elements_with_pseudo_rows.contains(node.element_slot());
-        debug_assert_eq!(has_rows, self.pseudo_rows_by_node.contains_key(&node));
-        !has_rows
+        !self.pseudo_rows_by_node.contains_key(&node)
     }
 
     fn pseudo_rows(&self, node: StyleNodeID) -> &[PseudoComputedRow] {
-        if self.has_no_pseudo_rows(node) {
-            return &[];
-        }
         self.pseudo_rows_by_node.get(&node).map_or(&[], |rows| rows.as_slice())
     }
 
@@ -1100,11 +1054,7 @@ impl ComputedGroupSets {
         node: StyleNodeID,
         target: super::pipeline::PseudoElementTarget,
     ) -> &mut PseudoComputedRow {
-        let index = node.element_index().expect("only elements hold pseudo-element records") as usize;
-        let rows = self.pseudo_rows_by_node.entry(node).or_default();
-        if rows.is_empty() {
-            self.elements_with_pseudo_rows.set(index, true);
-        }
+        let rows = self.pseudo_rows_by_node.get_or_insert_with(node, Default::default);
         let row_index = rows.iter().position(|row| row.target() == target).unwrap_or_else(|| {
             rows.push(PseudoComputedRow::new(target));
             rows.len() - 1
@@ -1123,7 +1073,6 @@ impl ComputedGroupSets {
         rows.remove(row_index);
         if rows.is_empty() {
             self.pseudo_rows_by_node.remove(&node);
-            self.elements_with_pseudo_rows.set(node.element_slot(), false);
         }
     }
 
@@ -1342,6 +1291,11 @@ impl ComputedGroupSets {
             self.installed_column.get(index)?.as_ref()?.id,
             self.animation_overlay_column.get(index),
         ))
+    }
+
+    /// Whether an element of the document may remember its size, as one does with auto in contain-intrinsic-size.
+    pub(crate) fn may_have_elements_remembering_size(&self) -> bool {
+        self.installed.holds_records_remembering_size()
     }
 
     /// Whether a target holds a record beneath its composition.
@@ -1655,7 +1609,6 @@ impl ComputedGroupSets {
         parent_in_display_none_subtree: bool,
     ) -> Option<AnimationOverlayUpdate> {
         let (base, current_slot) = self.assigned_record_and_overlay_slot(target)?;
-        let previous_style_record = self.final_style_record(base, current_slot);
         let animated_overlay = unsafe { animated_overlay.as_ref() };
         let in_display_none_subtree =
             self.animation_overlay_in_display_none_subtree(base, animated_overlay, parent_in_display_none_subtree);
@@ -1669,7 +1622,6 @@ impl ComputedGroupSets {
         );
         self.set_animation_overlay_slot_of(target, publication.slot);
         Some(AnimationOverlayUpdate {
-            previous_style_record,
             style_record: publication.final_style_record,
             slot_allocated: publication.slot_allocated,
             slot_released: publication.slot_released,
@@ -1812,7 +1764,6 @@ impl ComputedGroupSets {
             self.release_animation_overlay_assignment(slot);
         }
         if let Some(rows) = self.pseudo_rows_by_node.remove(&node) {
-            self.elements_with_pseudo_rows.set(index, false);
             for row in rows {
                 if let Some(installed) = row.installed {
                     self.installed.release(installed);
@@ -2284,7 +2235,6 @@ mod tests {
         let defaults = crate::css::computed_values::DefaultGroups::default();
 
         let composed = compose(&mut sets, &defaults, target, &animated_overlay, 9);
-        assert_eq!(composed.previous_style_record, record);
         assert!(composed.slot_allocated);
         assert!(composed.record_updated);
         assert!(composed.style_record.is_animation_overlay());

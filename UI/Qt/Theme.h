@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Optional.h>
+#include <AK/StringView.h>
 #include <AK/Types.h>
 
 #include <QColor>
@@ -25,9 +26,9 @@ namespace Ladybird::Theme {
 
 // The colors of the window chrome: the tab strip, the toolbar and what sits on them.
 struct ChromeColors {
-    QColor strip;         // Tab strip, sidebar
-    QColor toolbar;       // Toolbar, active tab, selected tab in the sidebar
-    QColor sidebar;       // Vertical tabs sidebar and rail
+    QColor strip;   // Tab strip
+    QColor toolbar; // Toolbar, active horizontal tab, sidebar and rail
+    QColor sidebar_active_tab;
     QColor field;         // Address field fill
     QColor field_focused; // Address field fill while editing
     QColor text;          // Titles, URL domain
@@ -46,6 +47,22 @@ struct ChromeColors {
     // With increased contrast, the address field and the active tab are outlined. Otherwise these are transparent.
     QColor field_edge;
     QColor active_tab_edge;
+
+    // WebExtension themes can style the active tab separately from the toolbar, and the text
+    // on each surface separately from the text in the address field.
+    QColor selected_tab_background() const { return tab_selected.isValid() ? tab_selected : toolbar; }
+    QColor sidebar_background() const { return sidebar.isValid() ? sidebar : toolbar; }
+
+    QColor tab_selected {};
+    QColor sidebar {};
+    QColor toolbar_text {};
+    QColor tab_text {};
+    QColor tab_background {};
+    QColor tab_background_text {};
+    QColor header_button_background {};
+    QColor toolbar_button_hover { hover };
+    QColor field_hover {};
+    QColor field_icon {};
 };
 
 // The colors of menus, popovers, dialogs and the other surfaces that float over the chrome or the page.
@@ -69,10 +86,10 @@ struct PanelColors {
 };
 
 bool is_dark();
+bool system_is_dark(Qt::ColorScheme);
 bool has_increased_contrast();
 
-// The light or dark appearance the desktop's settings portal reports. Qt's own color scheme is Unknown where Qt has no
-// platform theme for the desktop, and the chrome then follows this one.
+// The desktop's settings portal can report an explicit preference even when Qt's platform theme disagrees.
 void set_desktop_prefers_dark(Optional<bool>);
 Optional<bool> desktop_prefers_dark();
 
@@ -88,6 +105,10 @@ ChromeColors const& chrome();
 // A private window's chrome is violet-dark in either appearance, so it never looks like a normal window. The chrome
 // inside a window marked as private takes its colors from a palette marked as private.
 void mark_private_window(QWidget& window);
+bool set_extension_colors(QWidget& window, StringView colors_json);
+void refresh_extension_colors();
+void clear_extension_colors(QWidget& window);
+QPalette base_chrome_palette(QWidget const&);
 QPalette chrome_palette(QWidget const&);
 bool is_private(QPalette const&);
 ChromeColors const& chrome(QPalette const&);
@@ -100,6 +121,12 @@ PanelColors const& panel();
 // suggestions. In a private window, these suit its violet-dark chrome.
 PanelColors const& panel(QPalette const&);
 PanelColors const& panel(QWidget const&);
+
+struct SuggestionColors {
+    QColor text;
+    QColor detail;
+};
+SuggestionColors suggestion_colors(QPalette const&, bool hovered);
 
 // The palette for widgets that take the interface theme's appearance, such as the reviews of reports. Some platform
 // themes keep the system's palette whatever color scheme is asked for, and the panel colors then stand in for it.

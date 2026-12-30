@@ -16,6 +16,7 @@
 #include <LibWebView/AutocompleteRanker.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/UIRequestSession.h>
 #include <stdlib.h>
 
 namespace {
@@ -75,15 +76,17 @@ public:
             return [] { };
         }
         auto url = engine.suggestions_url_for_query(query);
-        auto client = WebView::Application::request_server_client(is_private);
-        if (!url.has_value() || client.is_error()) {
+        WebView::UIRequestSession session(is_private);
+        RefPtr<Requests::Request> request;
+        if (url.has_value())
+            request = session.start_request("GET"sv, *url, HTTP::HeaderList::create(), {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes);
+        if (!request) {
             on_response({ .had_network_error = true, .response_code = {}, .content_type = {}, .body = {} });
             return [] { };
         }
-        auto request = client.value()->start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site());
         auto request_id = m_next_request_id++;
         request->set_buffered_request_finished_callback(
-            [this, request_id, on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error,
+            [session = move(session), this, request_id, on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error,
                 HTTP::HeaderList const& headers, Optional<u32> response_code, Optional<String> const&, Requests::CacheState, Core::ImmutableBytes payload) {
                 // A canceled request can still finish before its deferred stop runs.
                 if (!m_requests.contains(request_id))
@@ -151,7 +154,7 @@ TEST_CASE(autocomplete)
 
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
-    WebView::Application::settings().set_search_engine_settings({});
+    WebView::Application::settings().apply_changes(R"({"searchEngine":{"engine":null,"suggestions":false}})"sv);
     auto saw_bookmark = false;
     auto bookmark_query_completed = false;
     {
@@ -237,6 +240,50 @@ TEST_CASE(autocomplete)
         Core::EventLoop::current().spin_until([&]() { return private_query_completed; });
     }
 
+    // The omnibox worker can be answering a history search when the user commits a suggestion and then clears history.
+    // The clear must include both queued writes and the worker's own store when it has no database.
+    {
+        auto history = WebView::HistoryStore::create();
+        auto& service = app->autocomplete_service();
+        auto since = UnixDateTime::now();
+        auto record = [&](String destination, UnixDateTime used_at) {
+            service.record_engagement({ .input = "guide"_string, .destination = move(destination), .was_explicit = true, .used_at = used_at });
+        };
+        auto suggestions = [&](u64 id) {
+            Optional<Vector<String>> results;
+            auto client = service.register_client([&](auto, auto suggestions) {
+                results.emplace();
+                for (auto& suggestion : suggestions)
+                    results->append(move(suggestion.text));
+            });
+            service.query(client, id, "guide"_string, 10);
+            Core::EventLoop::current().spin_until([&] { return results.has_value(); });
+            service.unregister_client(client);
+            return results.release_value();
+        };
+
+        record("https://old.example/"_string, since - AK::Duration::from_seconds(1));
+        record("https://recent.example/"_string, since);
+        VERIFY(service.clear_history_since(*history, since));
+        EXPECT_EQ(suggestions(1), Vector<String> { "https://old.example/"_string });
+
+        auto url = URL::Parser::basic_parse("https://old.example/"sv).release_value();
+        service.remove_history_entry(*history, url, WebView::RemoveHistoryEntryEngagements::No);
+        EXPECT_EQ(suggestions(2), Vector<String> { "https://old.example/"_string });
+        record("https://old.example/#part"_string, since);
+        record("https://sub.old.example/"_string, since);
+        service.remove_history_entry(*history, url, WebView::RemoveHistoryEntryEngagements::Yes);
+        EXPECT_EQ(suggestions(3), Vector<String> { "https://sub.old.example/"_string });
+        record("https://old.example/other"_string, since);
+        TRY_OR_FAIL(service.forget_history_site(*history, url));
+        EXPECT(suggestions(4).is_empty());
+
+        record("https://queued.example/"_string, since);
+        VERIFY(service.clear_history_since(*history, UnixDateTime::earliest()));
+        record("https://new.example/"_string, since);
+        EXPECT_EQ(suggestions(5), Vector<String> { "https://new.example/"_string });
+    }
+
     auto short_bookmark_query_completed = false;
     {
         WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
@@ -282,6 +329,25 @@ TEST_CASE(autocomplete)
     }
 
     {
+        WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
+        bool completed = false;
+        autocomplete.on_autocomplete_query_complete = [&](auto, auto const& suggestions, WebView::AutocompleteResultKind kind) {
+            if (kind != WebView::AutocompleteResultKind::Final)
+                return;
+            VERIFY(!suggestions.is_empty());
+            EXPECT_EQ(suggestions.first().source, WebView::AutocompleteSuggestionSource::LiteralURL);
+            EXPECT_EQ(suggestions.first().text, "unknown:value"sv);
+            EXPECT(suggestions.contains([](auto const& suggestion) {
+                return suggestion.source == WebView::AutocompleteSuggestionSource::ChooseSearchEngine && !suggestion.can_be_automatically_selected;
+            }));
+            completed = true;
+        };
+        autocomplete.query_autocomplete_engine(106, "unknown:value"_string);
+        app->complete_next_external_url_handler_query(false);
+        Core::EventLoop::current().spin_until([&] { return completed; });
+    }
+
+    {
         auto history = WebView::HistoryStore::create();
         WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
         Vector<WebView::AutocompleteBookmark> bookmarks;
@@ -314,9 +380,7 @@ TEST_CASE(autocomplete)
             bookmarks.append({ .url = MUST(String::formatted("https://{}.example/", host)), .title = "db"_string, .folder = {}, .favicon_png = {} });
         check_default("db"_string, "http://db/"sv, Source::ChooseSearchEngine);
 
-        WebView::Application::settings().set_search_engine_settings({
-            .engine = WebView::Application::settings().find_search_engine_by_name("Google"sv),
-        });
+        WebView::Application::settings().apply_changes(R"({"searchEngine":{"engine":"Google"}})"sv);
         check_default("db"_string, "http://db/"sv);
         bookmarks.clear();
 
@@ -536,15 +600,15 @@ TEST_CASE(autocomplete)
     // A closed loopback port makes the request fail fast and deterministically, with no real network.
     // Its on_finish synchronously delivers the final result. A data: URL cannot be used because the request
     // server's DNS path requires a host.
-    WebView::Application::settings().add_custom_search_engine(WebView::SearchEngine {
-        .name = "Test"_string,
-        .query_url = "http://127.0.0.1:47919/search?q=%s"_string,
-        .suggestions_url = "http://127.0.0.1:47919/suggest?q=%s"_string,
-    });
-    WebView::Application::settings().set_search_engine_settings({
-        .engine = WebView::Application::settings().find_search_engine_by_name("Test"sv),
-        .suggestions = true,
-    });
+    WebView::Application::settings().apply_changes(R"({"searchEngine":{
+        "custom": [{
+            "name": "Test",
+            "url": "http://127.0.0.1:47919/search?q=%s",
+            "suggestionsUrl": "http://127.0.0.1:47919/suggest?q=%s"
+        }],
+        "engine": "Test",
+        "suggestions": true
+    }})"sv);
 
     WebView::Autocomplete autocomplete { *app, WebView::IsPrivate::No };
     auto request_completed = false;
@@ -661,7 +725,7 @@ TEST_CASE(autocomplete)
     // A service without a history database of its own leaves extension searches to the store of the UI.
     {
         auto search_completed = false;
-        app->autocomplete_service().search_history({ .id = 1, .text = "lady"_string, .visited_since = {}, .visited_until = {}, .max_results = 10 }, [&](auto entries) {
+        app->autocomplete_service().search_history({ .text = "lady"_string, .visited_since_in_milliseconds = 0, .visited_until_in_milliseconds = 0, .max_results = 10 }, [&](auto entries) {
             VERIFY(!entries.has_value());
             search_completed = true;
         });

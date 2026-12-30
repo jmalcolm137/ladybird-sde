@@ -15,6 +15,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ak::thread_qos::{ThreadQoS, set_current_thread_qos};
+
 pub type Task = Box<dyn FnOnce() + Send>;
 
 /// The queue of the tasks that belong to no client, and outlive the client that made them.
@@ -60,6 +62,7 @@ pub struct CompilePool {
     task_available: Condvar,
     max_thread_count: usize,
     thread_name: &'static str,
+    thread_qos: ThreadQoS,
     idle_delay: Duration,
     on_idle: Box<dyn Fn() + Send + Sync>,
 }
@@ -70,6 +73,7 @@ impl CompilePool {
     pub fn new(
         max_thread_count: usize,
         thread_name: &'static str,
+        thread_qos: ThreadQoS,
         idle_delay: Duration,
         on_idle: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -81,6 +85,7 @@ impl CompilePool {
             task_available: Condvar::new(),
             max_thread_count: max_thread_count.max(1),
             thread_name,
+            thread_qos,
             idle_delay,
             on_idle: Box::new(on_idle),
         })
@@ -101,33 +106,49 @@ impl CompilePool {
         self.enqueue(UNOWNED, task);
     }
 
+    /// Runs a task that nothing depends on like [`Self::run_unowned()`], or drops it if the process cannot start a thread
+    /// for it.
+    pub fn run_unowned_if_possible(self: &Arc<Self>, task: Task) {
+        let _ = self.try_enqueue(UNOWNED, task);
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn enqueue(self: &Arc<Self>, client: u64, task: Task) {
-        let mut state = self.lock_state();
-        state.enqueue(client, task);
-        if state.queued_task_count > state.idle_thread_count && state.thread_count < self.max_thread_count {
-            self.start_thread(&mut state);
-        }
-        drop(state);
-        self.task_available.notify_one();
+        self.try_enqueue(client, task).expect("starting a compile thread");
     }
 
-    fn start_thread(self: &Arc<Self>, state: &mut State) {
-        let pool = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name(self.thread_name.to_string())
-            .spawn(move || pool.run_thread());
-        match spawned {
-            Ok(_) => state.thread_count += 1,
+    /// Drops the task if the pool has no thread and cannot start one.
+    fn try_enqueue(self: &Arc<Self>, client: u64, task: Task) -> std::io::Result<()> {
+        let mut state = self.lock_state();
+        if state.queued_task_count >= state.idle_thread_count
+            && state.thread_count < self.max_thread_count
+            && let Err(error) = self.start_thread(&mut state)
             // NB: The pool needs one thread. If the process cannot start more, the tasks run on those it started.
-            Err(error) => assert!(state.thread_count > 0, "starting a compile thread: {error}"),
+            && state.thread_count == 0
+        {
+            return Err(error);
         }
+        state.enqueue(client, task);
+        drop(state);
+        self.task_available.notify_one();
+        Ok(())
+    }
+
+    fn start_thread(self: &Arc<Self>, state: &mut State) -> std::io::Result<()> {
+        let pool = Arc::clone(self);
+        std::thread::Builder::new()
+            .name(self.thread_name.to_string())
+            .spawn(move || pool.run_thread())?;
+        state.thread_count += 1;
+        Ok(())
     }
 
     fn run_thread(&self) {
+        // NB: A thread still runs its tasks at another class.
+        let _ = set_current_thread_qos(self.thread_qos, 0);
         let mut has_run_tasks_since_idle = false;
         loop {
             match self.next_task(has_run_tasks_since_idle) {
@@ -210,7 +231,7 @@ mod tests {
     const LONG_ENOUGH: Duration = Duration::from_secs(30);
 
     fn pool(max_thread_count: usize) -> Arc<CompilePool> {
-        CompilePool::new(max_thread_count, "test pool", NEVER, || {})
+        CompilePool::new(max_thread_count, "test pool", ThreadQoS::Default, NEVER, || {})
     }
 
     /// Takes the only thread of a pool until the returned sender is used or dropped.
@@ -377,9 +398,15 @@ mod tests {
     fn a_thread_reports_idle_once_after_it_ran_tasks() {
         let idle_calls = Arc::new(AtomicUsize::new(0));
         let idle_calls_of_pool = Arc::clone(&idle_calls);
-        let pool = CompilePool::new(1, "test pool", Duration::from_millis(10), move || {
-            idle_calls_of_pool.fetch_add(1, Ordering::SeqCst);
-        });
+        let pool = CompilePool::new(
+            1,
+            "test pool",
+            ThreadQoS::Default,
+            Duration::from_millis(10),
+            move || {
+                idle_calls_of_pool.fetch_add(1, Ordering::SeqCst);
+            },
+        );
         let client = pool.add_client();
         let (log_sender, log) = channel();
         client.submit(logging_task(&log_sender, "task"));

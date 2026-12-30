@@ -10,60 +10,48 @@
 //! TextTrack, https://html.spec.whatwg.org/multipage/media.html#texttrack, and the steps of the track element whose
 //! text track it is, https://html.spec.whatwg.org/multipage/media.html#the-track-element
 //!
-//! A track element keeps a TextTrack, which keeps the state of the track processing model of the element. C++ keeps
-//! the fetch of the track URL, which the steps here reach through the web_html_track_element_* hooks.
+//! A track element keeps a TextTrack, which keeps the state of the track processing model of the element.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{GcRefCell, Trace, Vm};
+use libfetch_rust::infrastructure::http::request::{InitiatorType, Mode};
+use libjs_rust::api::{GcRefCell, RecordedCell, Trace, Vm};
+use liburl_rust::{BasicParseOptions, basic_parse};
+use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{InterfaceObjectRef, TimeMarchesOnReason, TrackElementAttribute};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::node_class::NodeClassId;
 
+use crate::bindings::Exception;
 use crate::bindings::WebIdlResult;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::promise::deferred_invoke;
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, interface_cell, interface_object_ref};
+use crate::bindings::promise::{TaskSource, deferred_invoke, queue_an_element_task};
+use crate::bindings::world::{BrandedCallContext, on_main_thread};
+use crate::dom::document::document_of;
+use crate::dom::element::CppElement;
+use crate::fetch::fetching::{
+    BodyIntent, FetchAlgorithms, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps, UseParallelQueue, fetch,
+};
+use crate::fetch::infrastructure::fetch_controller::CppFetchController;
+use crate::fetch::infrastructure::http::requests::{Destination, materialize};
+use crate::fetch::infrastructure::http::response_view::CppResponseView;
+use crate::fetch::infrastructure::http::responses::BodyBytes;
+use crate::fetch::response::is_ok_status;
+use crate::html::cors_setting_attribute::cors_setting_attribute_from_keyword;
+use crate::html::fetch_client::FetchClient;
+use crate::html::fetching::create_a_potential_cors_request;
 use crate::html::text_track_cue::AnyTextTrackCue;
 use crate::html::text_track_cue_list::TextTrackCueList;
-use crate::html::text_track_list::{TextTrackList, TimeMarchesOnReason};
+use crate::html::text_track_list::TextTrackList;
 use crate::web_vtt::parser::{ParsedCue, parse_webvtt_file};
 use crate::web_vtt::vtt_cue::VTTCue;
-
-use crate::bindings::dom_node::dom_exception;
-
-unsafe extern "C" {
-    fn web_html_track_element_parent_is_media_element(element: *mut c_void) -> bool;
-    fn web_html_track_element_fetch(element: *mut c_void, url: usize, src_generation: u64);
-    fn web_html_track_element_has_fetch_controller(element: *mut c_void) -> bool;
-    fn web_html_track_element_abort_fetch(element: *mut c_void);
-    fn web_html_track_element_queue_task(
-        element: *mut c_void,
-        task_source: u8,
-        cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void),
-    );
-    fn web_html_track_element_fire_event(element: *mut c_void, event: TrackElementEvent);
-}
-
-/// The events that the track element fires, which web_html_track_element_fire_event() fires.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-enum TrackElementEvent {
-    Load,
-    Error,
-}
-
-/// HTML::Task::Source, of the tasks that the track element queues.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-enum TrackElementTaskSource {
-    DOMManipulation = 1,
-    Networking = 3,
-}
 
 // https://html.spec.whatwg.org/multipage/media.html#texttrackkind
 #[repr(u8)]
@@ -95,24 +83,11 @@ pub(crate) enum ReadinessState {
     FailedToLoad,
 }
 
-/// The attributes of a track element that its text track follows, which HTMLTrackElement::attribute_changed() names.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-#[expect(dead_code, reason = "C++ passes the variants")]
-pub enum TrackElementAttribute {
-    Kind,
-    Label,
-    Srclang,
-    Src,
-    Id,
-    Default,
-}
-
 // https://html.spec.whatwg.org/multipage/media.html#texttrack
 #[derive(Trace)]
 pub(crate) struct TextTrack {
     event_target: CppEventTarget,
-    this: Cell<Option<Ref<TextTrack>>>,
+    this: RecordedCell<Option<Ref<TextTrack>>>,
 
     // https://html.spec.whatwg.org/multipage/media.html#text-track-kind
     #[gc(untraced = "an enum holds no cells")]
@@ -161,6 +136,7 @@ pub(crate) struct TextTrack {
     awaiting_readiness: Cell<bool>,
     /// Incremented whenever the src attribute changes, so cues from a previously given URL are not added.
     src_generation: Cell<u64>,
+    fetch_controller: GcRefCell<Option<CppFetchController>>,
     /// The src generation of the fetch that the track processing model started last.
     fetch_src_generation: Cell<u64>,
     /// The src generation of the fetch that the track processing model aborted last, whose pending tasks are
@@ -173,12 +149,6 @@ pub(crate) struct TextTrack {
 impl Wrappable for TextTrack {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for TextTrack {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -226,7 +196,7 @@ impl TextTrack {
     pub(crate) fn create(vm: &Vm, track_element: Option<CppCell>) -> Ref<TextTrack> {
         let track = allocate(vm, |_| TextTrack {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             kind: Cell::new(TextTrackKind::Subtitles),
             label: RefCell::default(),
             language: RefCell::default(),
@@ -246,6 +216,7 @@ impl TextTrack {
             processing_model_url: RefCell::default(),
             awaiting_readiness: Cell::new(false),
             src_generation: Cell::new(0),
+            fetch_controller: GcRefCell::new(None),
             fetch_src_generation: Cell::new(0),
             aborted_src_generation: Cell::new(None),
             awaiting_stable_state: Cell::new(false),
@@ -529,7 +500,7 @@ impl TextTrack {
         // 1. If the given cue is not in this's text track list of cues, then throw a "NotFoundError" DOMException.
         let index = self.list_of_cues.borrow().iter().position(|entry| entry.ptr_eq(&cue));
         let Some(index) = index else {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "NotFoundError",
                 "Cue is not in this text track's list of cues",
             ));
@@ -546,11 +517,25 @@ impl TextTrack {
         Ok(())
     }
 
-    fn track_element_ptr(&self) -> *mut c_void {
-        self.track_element
+    fn track_element_node(&self) -> DomNode {
+        let track_element = self
+            .track_element
             .as_ref()
-            .expect("only the text track of a track element runs the track processing model")
-            .as_ptr()
+            .expect("only the text track of a track element runs the track processing model");
+        // SAFETY: The track element is live.
+        DomNode::from(unsafe { &*track_element.as_ptr().cast::<NodeCell>() })
+    }
+
+    fn relevant_settings_object(&self, vm: &Vm) -> CppEnvironmentSettingsObject {
+        document_of(vm, self.track_element_node().cell()).relevant_settings_object()
+    }
+
+    fn parent_media_element(&self, vm: &Vm) -> Option<CppElement> {
+        dom_bindings::parent_element(on_main_thread(vm), self.track_element_node().cell())
+            .map(|parent| DomNode::from(parent.cell()))
+            .filter(|parent| parent.class_id().is_a(NodeClassId::HTMLMediaElement))
+            // SAFETY: The parent is a live media element.
+            .map(|media_element| unsafe { CppElement::from_raw(media_element.as_ptr()) })
     }
 
     fn track_is_hidden_or_showing(&self) -> bool {
@@ -589,15 +574,11 @@ impl TextTrack {
                 // 3. If value is not the empty string, then set trackURL to the result of encoding-parsing-and-
                 //    serializing a URL given value, relative to the element's node document.
                 if !value.is_empty() {
-                    // SAFETY: The track element is live, and the value is a live string while the call borrows it.
-                    let url = unsafe {
-                        crate::bindings::services::web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(
-                            self.track_element_ptr(),
-                            value.raw_identity(),
-                        )
-                    };
-                    // SAFETY: A raw word other than zero is that of a string whose reference passes to the caller.
-                    track_url = (url != 0).then(|| unsafe { Utf16String::from_raw_owned(url) });
+                    track_url = dom_bindings::encoding_parse_and_serialize_url(
+                        on_main_thread(vm),
+                        self.track_element_node().cell(),
+                        value.as_units(),
+                    );
                 }
 
                 // 4. Set the element's track URL to trackURL if it is not failure; otherwise to the empty string.
@@ -630,14 +611,13 @@ impl TextTrack {
         // particular, not adding any cues to the text track list of cues after the moment the URL changed), and then
         // queue an element task on the DOM manipulation task source given the track element that first changes the
         // text track readiness state to failed to load and then fires an event named error at the track element.
-        // SAFETY: The track element is live.
+        let fetch_controller = self.fetch_controller.borrow().clone();
         if self.loading.get()
-            && unsafe { web_html_track_element_has_fetch_controller(self.track_element_ptr()) }
             && track_is_hidden_or_showing
+            && let Some(fetch_controller) = fetch_controller
         {
             self.loading.set(false);
-            // SAFETY: The track element is live.
-            unsafe { web_html_track_element_abort_fetch(self.track_element_ptr()) };
+            fetch_controller.abort(self.relevant_settings_object(vm).realm());
             self.aborted_src_generation.set(Some(self.fetch_src_generation.get()));
             self.track_failed_to_load(vm);
         }
@@ -694,6 +674,12 @@ impl TextTrack {
             list.add_newly_introduced_cues(vm, &self.list_of_cues.borrow());
             list.queue_track_event_task(TrackListEvent::AddTrack, self.this());
             TextTrackList::text_track_corresponding_to_track_element_added(vm, list);
+
+            // https://html.spec.whatwg.org/multipage/media.html#start-the-track-processing-model
+            // When a text track corresponding to a track element experiences any of the following circumstances, the
+            // user agent must start the track processing model for that text track and its track element:
+            // - The track element's parent element changes and the new parent is a media element.
+            self.start_the_track_processing_model(vm);
         }
     }
 
@@ -726,8 +712,7 @@ impl TextTrack {
         }
 
         // 3. If the text track's track element does not have a media element as a parent, return.
-        // SAFETY: The track element is live.
-        if !unsafe { web_html_track_element_parent_is_media_element(self.track_element_ptr()) } {
+        if self.parent_media_element(vm).is_none() {
             return;
         }
 
@@ -751,7 +736,11 @@ impl TextTrack {
 
         // 8. ⌛ If the track element's parent is a media element, then let corsAttributeState be the state of the
         //    parent media element's crossorigin content attribute. Otherwise, let corsAttributeState be No CORS.
-        // NB: web_html_track_element_fetch() takes this step, as it fetches.
+        let cors_attribute_state = cors_setting_attribute_from_keyword(
+            self.parent_media_element(vm)
+                .and_then(|media_element| media_element.get_attribute_ns(None, &ak::fly_string!("crossorigin")))
+                .as_ref(),
+        );
 
         // 9. End the synchronous section, continuing the remaining steps in parallel.
 
@@ -759,15 +748,38 @@ impl TextTrack {
         if !url.is_empty() {
             // 1. Let request be the result of creating a potential-CORS request given URL, "track", and
             //    corsAttributeState, and with the same-origin fallback flag set.
+            let url = basic_parse(url.as_units(), BasicParseOptions::new()).expect("a track URL is a serialized URL");
+            let mut request = create_a_potential_cors_request(&url, Some(Destination::Track), cors_attribute_state);
+            // NB: This is what the flag does.
+            if request.mode == Mode::NoCors {
+                request.mode = Mode::SameOrigin;
+            }
+
             // 2. Set request's client to the track element's node document's relevant settings object.
+            let settings_object = self.relevant_settings_object(vm);
+            request.client = Some(FetchClient::SettingsObject(settings_object.clone()));
+
             // 3. Set request's initiator type to "track".
+            request.initiator_type = Some(InitiatorType::Track);
+
             // 4. Fetch request.
             self.loading.set(true);
             self.fetch_src_generation.set(self.src_generation.get());
-            // SAFETY: The track element is live, and the URL is a live string while the call borrows it.
-            unsafe {
-                web_html_track_element_fetch(self.track_element_ptr(), url.raw_identity(), self.src_generation.get());
-            }
+            let process_response = ProcessTrackResponse {
+                track: self.this(),
+                src_generation: self.src_generation.get(),
+            };
+            let algorithms = FetchAlgorithms {
+                process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, process_response)),
+                ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
+            };
+            let fetch_controller = fetch(
+                &settings_object,
+                &materialize(&request),
+                &algorithms,
+                UseParallelQueue::No,
+            );
+            *self.fetch_controller.borrow_mut(vm) = Some(fetch_controller);
         } else {
             self.loading.set(false);
             self.track_failed_to_load(vm);
@@ -791,35 +803,21 @@ impl TextTrack {
         self.continue_after_track_url_change(vm);
     }
 
-    fn queue_track_element_task<C: Trace + Clone + 'static>(
-        &self,
-        vm: &Vm,
-        task_source: TrackElementTaskSource,
-        captures: C,
-        steps: fn(&Vm, C),
-    ) {
-        let cell = crate::bindings::promise::pending_steps(vm, captures, steps);
-        // SAFETY: The track element and the cell are live.
-        unsafe {
-            web_html_track_element_queue_task(
-                self.track_element_ptr(),
-                task_source as u8,
-                cell,
-                crate::bindings::promise::run_pending_steps,
-            );
-        }
-    }
-
-    fn fire_track_element_event(&self, event: TrackElementEvent) {
-        // SAFETY: The track element is live.
-        unsafe { web_html_track_element_fire_event(self.track_element_ptr(), event) };
-    }
-
     fn track_failed_to_load(&self, vm: &Vm) {
-        self.queue_track_element_task(vm, TrackElementTaskSource::DOMManipulation, self.this(), |vm, track| {
-            track.set_readiness_state(vm, ReadinessState::FailedToLoad);
-            track.fire_track_element_event(TrackElementEvent::Error);
-        });
+        queue_an_element_task(
+            vm,
+            &self.track_element_node(),
+            TaskSource::DOMManipulation,
+            self.this(),
+            |vm, track| {
+                track.set_readiness_state(vm, ReadinessState::FailedToLoad);
+                dom_bindings::track_element_fire_load_or_error_event(
+                    on_main_thread(vm),
+                    track.track_element_node().cell(),
+                    false,
+                );
+            },
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#start-the-track-processing-model
@@ -858,26 +856,36 @@ impl TextTrack {
             src_generation,
             cues: std::rc::Rc::new(cues),
         };
-        self.queue_track_element_task(vm, TrackElementTaskSource::Networking, loaded, |vm, loaded| {
-            let track = loaded.track;
-            if track.aborted_src_generation.get() == Some(loaded.src_generation) {
-                return;
-            }
-            if loaded.src_generation == track.src_generation.get() {
-                for parsed_cue in loaded.cues.iter() {
-                    let Ok(cue) =
-                        VTTCue::create(vm, parsed_cue.start_time, parsed_cue.end_time, parsed_cue.text.clone())
-                    else {
-                        unreachable!("the parser makes cues whose end time is neither negative infinity nor NaN");
-                    };
-                    cue.parent().set_identifier(parsed_cue.identifier.clone());
-                    track.add_cue_to_list(vm, AnyTextTrackCue::VTTCue(cue));
+        queue_an_element_task(
+            vm,
+            &self.track_element_node(),
+            TaskSource::Networking,
+            loaded,
+            |vm, loaded| {
+                let track = loaded.track;
+                if track.aborted_src_generation.get() == Some(loaded.src_generation) {
+                    return;
                 }
-            }
+                if loaded.src_generation == track.src_generation.get() {
+                    for parsed_cue in loaded.cues.iter() {
+                        let Ok(cue) =
+                            VTTCue::create(vm, parsed_cue.start_time, parsed_cue.end_time, parsed_cue.text.clone())
+                        else {
+                            unreachable!("the parser makes cues whose end time is neither negative infinity nor NaN");
+                        };
+                        cue.set_identifier(parsed_cue.identifier.clone());
+                        track.add_cue_to_list(vm, AnyTextTrackCue::VTTCue(cue));
+                    }
+                }
 
-            track.set_readiness_state(vm, ReadinessState::Loaded);
-            track.fire_track_element_event(TrackElementEvent::Load);
-        });
+                track.set_readiness_state(vm, ReadinessState::Loaded);
+                dom_bindings::track_element_fire_load_or_error_event(
+                    on_main_thread(vm),
+                    track.track_element_node().cell(),
+                    true,
+                );
+            },
+        );
     }
 }
 
@@ -900,11 +908,10 @@ pub(crate) enum TrackListEvent {
     RemoveTrack,
 }
 
-/// Creates a TextTrack, which corresponds to the track element if one is given.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_text_track_create(track_element: Option<&LentCppCell<cpp_class::Cell>>) -> *mut c_void {
+/// A new TextTrack of the track element.
+pub(crate) fn create_text_track_of_element(track_element: &NodeCell) -> InterfaceObjectRef {
     let vm = Vm::of_this_thread();
-    cell_into_abi(TextTrack::create(vm, track_element.map(CppCell::from_lent)))
+    interface_object_ref(TextTrack::create(vm, Some(CppCell::of_node(track_element))))
 }
 
 #[unsafe(no_mangle)]
@@ -912,66 +919,56 @@ pub extern "C" fn web_rust_text_track_event_target(track: &InterfaceCell) -> *mu
     track.implementation::<TextTrack>().event_target.as_ptr()
 }
 
-/// The steps of a track element whose attribute changed, to the value given, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_track_element_attribute_changed(
-    track: &InterfaceCell,
+/// The steps of a track element whose attribute was changed to the value, or removed.
+pub(crate) fn track_element_attribute_changed(
+    track: InterfaceObjectRef,
     attribute: TrackElementAttribute,
-    value: Option<LentUtf16String<'_>>,
+    value: Option<Utf16String>,
 ) {
-    let vm = track.vm();
-    let value = value.map(|value| value.to_utf16_string());
-    track
-        .implementation::<TextTrack>()
-        .attribute_changed(vm, attribute, value);
+    let track = interface_cell(&track).implementation::<TextTrack>();
+    track.attribute_changed(Vm::of_this_thread(), attribute, value);
 }
 
-/// The steps of a track element that was inserted, whose parent is a media element with the list of text tracks given,
-/// if any.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_track_element_inserted(
-    track: &InterfaceCell,
-    parent_text_tracks: Option<&InterfaceCell>,
-) {
-    let vm = track.vm();
-    let parent_list = parent_text_tracks.map(|list| list.object::<TextTrackList>());
-    track.implementation::<TextTrack>().inserted(vm, parent_list);
+/// The steps of a track element that was inserted, given the list of text tracks of its parent if that is a media
+/// element.
+pub(crate) fn track_element_inserted(track: InterfaceObjectRef, parent_text_tracks: Option<InterfaceObjectRef>) {
+    let track = interface_cell(&track).implementation::<TextTrack>();
+    track.inserted(Vm::of_this_thread(), parent_text_tracks.map(text_track_list));
 }
 
-/// The steps of a track element whose parent changed, from a media element with the old list of text tracks given, if
-/// any, to one with the new list of text tracks given, if any.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_track_element_parent_changed(
-    track: &InterfaceCell,
-    old_text_tracks: Option<&InterfaceCell>,
-    new_text_tracks: Option<&InterfaceCell>,
+/// The steps of a track element whose parent changed, given the lists of text tracks of those of the old and the new
+/// parent that are media elements.
+pub(crate) fn track_element_parent_changed(
+    track: InterfaceObjectRef,
+    old_text_tracks: Option<InterfaceObjectRef>,
+    new_text_tracks: Option<InterfaceObjectRef>,
 ) {
-    let vm = track.vm();
-    let old_list = old_text_tracks.map(|list| list.object::<TextTrackList>());
-    let new_list = new_text_tracks.map(|list| list.object::<TextTrackList>());
-    track
-        .implementation::<TextTrack>()
-        .parent_changed(vm, old_list, new_list);
+    let track = interface_cell(&track).implementation::<TextTrack>();
+    track.parent_changed(
+        Vm::of_this_thread(),
+        old_text_tracks.map(text_track_list),
+        new_text_tracks.map(text_track_list),
+    );
 }
 
-/// The steps of a track element whose fetch of its track URL, which it started while the src attribute had changed
-/// `src_generation` times, processed its response, whose body is given where the fetch did not fail.
-///
-/// # Safety
-///
-/// Where `succeeded` is true, `body` must point to `length` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_html_track_element_process_response(
-    track: &InterfaceCell,
+fn text_track_list(list: InterfaceObjectRef) -> Ref<TextTrackList> {
+    interface_cell(&list).object()
+}
+
+/// What processes the response to the fetch of the track URL of a track element, which the element started while its
+/// src attribute had changed `src_generation` times.
+#[derive(Trace)]
+struct ProcessTrackResponse {
+    track: Ref<TextTrack>,
     src_generation: u64,
-    succeeded: bool,
-    body: *const u8,
-    length: usize,
-) {
-    let vm = track.vm();
-    // SAFETY: The caller passes `length` bytes where the fetch succeeded.
-    let body = succeeded.then(|| unsafe { ak::slice_from_raw_parts(body, length) });
-    track
-        .implementation::<TextTrack>()
-        .process_response(vm, src_generation, body);
+}
+
+impl ProcessResponseConsumeBody for ProcessTrackResponse {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+        let response = response.describe_without_body();
+        let body = body_bytes
+            .byte_sequence()
+            .filter(|_| response.url().is_some() && is_ok_status(response.status));
+        self.track.process_response(vm, self.src_generation, body);
+    }
 }

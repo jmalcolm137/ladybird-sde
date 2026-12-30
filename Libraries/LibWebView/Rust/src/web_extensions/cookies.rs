@@ -12,6 +12,7 @@ use libhttp_rust::cookie::{cookie_contains_invalid_control_character, domain_mat
 use libwebcommon_rust::web_extensions::match_pattern::MatchPatternSet;
 use serde_json::{Map, Value, json};
 
+use super::api::expect_properties;
 use super::manifest::Manifest;
 use super::parse_url;
 use super::tabs::{details, optional_bool, optional_string};
@@ -21,6 +22,24 @@ pub const DEFAULT_STORE_ID: &str = "firefox-default";
 
 /// The ID of the store of the cookies of private sessions, which only extensions that run in private windows may use.
 pub const PRIVATE_STORE_ID: &str = "firefox-private";
+
+/// A window or download always uses the cookie store of its session.
+pub(super) fn check_store(store: &str, is_private: bool, has_cookies_permission: bool) -> Result<(), String> {
+    if !has_cookies_permission {
+        return Err(format!("No permission for cookieStoreId: {store}"));
+    }
+    match store {
+        DEFAULT_STORE_ID if is_private => {
+            Err("Illegal to set non-private cookieStoreId in a private window".to_owned())
+        }
+        PRIVATE_STORE_ID if !is_private => {
+            Err("Illegal to set private cookieStoreId in a non-private window".to_owned())
+        }
+        DEFAULT_STORE_ID | PRIVATE_STORE_ID => Ok(()),
+        _ if store.starts_with("firefox-container-") => Err("Contextual identities are currently disabled".to_owned()),
+        _ => Err(format!("Illegal cookieStoreId: {store}")),
+    }
+}
 
 /// The most cookies that getAll() gives. It rejects a call that matches more.
 // FIXME: Give every matching cookie, once the answer can come in parts.
@@ -289,7 +308,7 @@ impl Store {
     }
 }
 
-fn store_id(is_private: bool) -> &'static str {
+pub(super) fn store_id(is_private: bool) -> &'static str {
     if is_private { PRIVATE_STORE_ID } else { DEFAULT_STORE_ID }
 }
 
@@ -303,17 +322,6 @@ pub struct Stores<'a> {
 }
 
 const INVALID_PARTITION_KEY: &str = "Invalid value for 'partitionKey' attribute";
-
-/// Checks that the details have only the properties, as other browsers check them against their schema.
-fn expect_properties(details: &Map<String, Value>, properties: &[&str]) -> Result<(), String> {
-    match details.keys().find(|key| !properties.contains(&key.as_str())) {
-        Some(key) => Err(format!(
-            "Unexpected property \"{}\"",
-            key.chars().take(64).collect::<String>()
-        )),
-        None => Ok(()),
-    }
-}
 
 fn required_string<'a>(details: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     optional_string(details, key)?.ok_or_else(|| format!("Property \"{key}\" is required"))

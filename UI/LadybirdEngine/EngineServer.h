@@ -156,6 +156,7 @@ private:
         OwnPtr<WebView::WebCompatReport> compat_report;
         Optional<ByteBuffer> compat_report_screenshot;
         bool compat_report_has_page_dumps { false };
+        Optional<u64> select_dropdown_request_id;
     };
 
     void read_available();
@@ -334,6 +335,7 @@ private:
     u64 m_next_frame_buffer_id { 1 };
     u64 m_next_permission_id { 1 };
     u64 m_next_paste_confirmation_id { 1 };
+    u64 m_next_select_dropdown_id { 1 };
     bool m_quitting { false };
 };
 

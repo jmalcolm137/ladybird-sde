@@ -141,7 +141,7 @@ fn read_property_without_running_script(vm: &Vm, base: Value, name: &[u8]) -> Op
 
     let object = base.to_object(vm).ok()?;
 
-    let key = PropertyKey::from(Utf16FlyString::from_utf16(&utf16_from_wtf8(name)?));
+    let key = PropertyKey::from(Utf16FlyString::from_wtf8(name)?);
     let mut holder = Some(object);
     while let Some(object) = holder {
         if object.is_proxy_object() {
@@ -170,7 +170,7 @@ fn read_property_without_running_script(vm: &Vm, base: Value, name: &[u8]) -> Op
 /// The value of the global named `name`, read without running any page script.
 fn read_global_without_running_script(vm: &Vm, realm: Gc<Realm>, name: &[u8]) -> Option<Value> {
     let declarative_record = realm.global_environment().declarative_record();
-    let binding_name = Utf16FlyString::from_utf16(&utf16_from_wtf8(name)?);
+    let binding_name = Utf16FlyString::from_wtf8(name)?;
     if declarative_record.bindings().contains(&binding_name) {
         return declarative_record.get_binding_value(vm, &binding_name, false).ok();
     }
@@ -250,12 +250,12 @@ impl Matches {
 }
 
 /// The names that complete the input, in the order a console lists them, and the end of the input that each replaces.
-struct ConsoleInputCompletion {
-    matches: Vec<Vec<u8>>,
+pub(crate) struct ConsoleInputCompletion {
+    pub(crate) matches: Vec<Vec<u8>>,
     match_prop: Vec<u8>,
 }
 
-fn complete_console_input(vm: &Vm, realm: Gc<Realm>, input: &[u8]) -> Option<ConsoleInputCompletion> {
+pub(crate) fn complete_console_input(vm: &Vm, realm: Gc<Realm>, input: &[u8]) -> Option<ConsoleInputCompletion> {
     // NB: The names are cut out of the input as it is, so that a lone surrogate in one still matches a property. Only
     //     finding where the names are looks at characters, where a lone surrogate counts as U+FFFD.
     let input_code_points = code_points_of_input(input);

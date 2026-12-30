@@ -205,7 +205,7 @@ fn compare_constants(lhs: &ConstantValue, rhs: &ConstantValue) -> Option<Option<
     };
     Some(match (lhs, rhs) {
         // String-string comparison is lexicographic (by UTF-16 code units).
-        (ConstantValue::String(a), ConstantValue::String(b)) => Some(a.to_utf16().cmp(&b.to_utf16())),
+        (ConstantValue::String(a), ConstantValue::String(b)) => Some(a.cmp(b)),
         (ConstantValue::BigInt(a), ConstantValue::BigInt(b)) => Some(a.cmp(b)),
         (ConstantValue::BigInt(b), ConstantValue::Number(n)) => compare_bigint_and_number(b, *n),
         (ConstantValue::Number(n), ConstantValue::BigInt(b)) => compare_bigint_and_number(b, *n).map(Ordering::reverse),
@@ -262,7 +262,7 @@ pub(super) fn try_constant_fold_binary(
             let mut result = Utf16StringBuilder::new();
             result.append(Utf16View::of_string(&a));
             result.append(Utf16View::of_string(&b));
-            return Some(constants.add_string(result.to_utf16_string()));
+            return Some(constants.add_string(result.into_utf16_string()));
         }
         BinaryOp::StrictlyEquals | BinaryOp::StrictlyInequals => {
             let equal = match (lhs_const, rhs_const) {

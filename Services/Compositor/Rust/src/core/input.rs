@@ -42,7 +42,8 @@ impl CompositorCore {
     pub fn handle_and_dispatch_key_event(
         &self,
         context_id: CompositorContextId,
-        mut event: KeyEvent,
+        dispatch_id: u64,
+        event: KeyEvent,
         allow_keyboard_scroll: bool,
         now: MonotonicTime,
     ) {
@@ -54,6 +55,7 @@ impl CompositorCore {
         };
 
         let mut later_keys_need_not_wait = false;
+        let mut scroll_count = None;
         if allow_keyboard_scroll {
             let scroll_box = context.borrow().box_scrolled_for_key_event(&event);
             if let Some(scroll_box) = scroll_box {
@@ -63,17 +65,16 @@ impl CompositorCore {
             let result = context.borrow_mut().handle_key_event(&event, now);
             later_keys_need_not_wait =
                 self.apply_context_update_result(context_id, context, &result) && event.r#type == KeyEventType::KeyDown;
-            event.async_scroll_performed_default_action =
-                later_keys_need_not_wait && !result.key_found_nothing_to_scroll;
             if later_keys_need_not_wait && result.key_found_nothing_to_scroll {
-                event.user_input_scroll_count_with_nothing_to_scroll = Some(context.borrow().user_input_scroll_count());
+                scroll_count = Some(context.borrow().user_input_scroll_count());
             }
         }
 
-        // The scroll updates the event produced reach WebContent ahead of the event itself on the same connection.
+        // WebContent releases the Hub's key behind the scroll updates on this connection.
         self.publish_pending_async_scroll_updates(context);
-        context.borrow().dispatch_key_event_to_web_content(&event);
-        // The compositor forwarded the key event to WebContent, after performing its default action by scrolling if it says so.
+        context
+            .borrow()
+            .did_finish_keyboard_scroll(dispatch_id, later_keys_need_not_wait, scroll_count);
         self.host.post_to_presentation(
             presentation_id,
             compositor_presentation_client::messages::DidDispatchInputEvent {
@@ -215,18 +216,18 @@ impl CompositorCore {
     }
 }
 
-// The content box of a nested context is drawn scaled to the size of its viewport.
+// The viewport of a nested context is drawn scaled to the size of its rect in the context around it.
 pub(super) fn position_in_nested_context(
     hit: &NestedContextHit,
     nested_context: &RefCell<ContextState>,
 ) -> Option<FloatPoint> {
     let viewport_size = nested_context.borrow().viewport_size();
-    if hit.content_box_size.is_empty() || viewport_size.width <= 0 || viewport_size.height <= 0 {
+    if hit.viewport_rect_size.is_empty() || viewport_size.width <= 0 || viewport_size.height <= 0 {
         return None;
     }
     Some(FloatPoint {
-        x: hit.position_in_content_box.x * viewport_size.width as f32 / hit.content_box_size.width,
-        y: hit.position_in_content_box.y * viewport_size.height as f32 / hit.content_box_size.height,
+        x: hit.position_in_viewport_rect.x * viewport_size.width as f32 / hit.viewport_rect_size.width,
+        y: hit.position_in_viewport_rect.y * viewport_size.height as f32 / hit.viewport_rect_size.height,
     })
 }
 

@@ -15,6 +15,7 @@ use ak::Utf16StringUnits;
 
 use super::attributes::HTML_NAMESPACE;
 use super::attributes::synchronize_attribute;
+use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use super::qualified_name::XML_NAMESPACE;
@@ -301,7 +302,7 @@ fn record_namespace_information(
 }
 
 /// https://w3c.github.io/DOM-Parsing/#dfn-serializing-an-attribute-value
-fn serialize_an_attribute_value(markup: &mut Vec<u16>, attribute_value: Utf16StringUnits<'_>) {
+pub(crate) fn serialize_an_attribute_value(markup: &mut Vec<u16>, attribute_value: Utf16StringUnits<'_>) {
     // FIXME: 1. If require well-formed is true, and attribute value contains characters that are not matched by the
     //           XML Char production, then throw an exception. The serialization of attribute value would not be
     //           well-formed.
@@ -1232,28 +1233,34 @@ pub(crate) fn fragment_xml_serialization(
     require_well_formed: bool,
     children_only: bool,
 ) -> Result<ak::Utf16String> {
-    let mut markup = Vec::new();
-    match children_only {
+    let markup = match children_only {
         // AD-HOC: XML serialization algorithm returns the "outer" XML serialization of the node.
         //         For inner, concatenate the serialization of all children.
-        true => node
-            .children()
-            .try_for_each(|child| xml_serialization(main_thread, child, require_well_formed, &mut markup))?,
-        false => xml_serialization(main_thread, node, require_well_formed, &mut markup)?,
-    }
+        true => xml_serialization_of_children(main_thread, node, require_well_formed)?,
+        false => {
+            let mut markup = Vec::new();
+            xml_serialization(main_thread, node, require_well_formed, &mut markup)?;
+            markup
+        }
+    };
     Ok(ak::Utf16String::from_utf16(&markup))
 }
 
-/// The XML serialization of each child of `node` given `require_well_formed`, concatenated, as the fragment serializing
-/// algorithm steps take it for a node of an XML document.
+/// The XML serialization of each child of `node`, or of its template contents if it's a template element, given
+/// `require_well_formed`, concatenated, as the fragment serializing algorithm steps take it for a node of an XML document.
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
 pub(crate) fn xml_serialization_of_children(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     require_well_formed: bool,
 ) -> core::result::Result<Vec<u16>, XmlSerializationException> {
+    let parent = match node.class_id().is_a(NodeClassId::HTMLTemplateElement) {
+        true => template_contents(node),
+        false => node,
+    };
     let mut markup = Vec::new();
-    node.children()
+    parent
+        .children()
         .try_for_each(|child| xml_serialization(main_thread, child, require_well_formed, &mut markup))?;
     Ok(markup)
 }

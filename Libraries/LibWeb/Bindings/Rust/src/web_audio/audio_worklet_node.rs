@@ -6,7 +6,6 @@
 
 #![allow(clippy::collapsible_if, reason = "preserve the C++ branch structure")]
 
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -15,42 +14,40 @@ use std::sync::Arc;
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, GcWeak, MarkedVec, Object, PropertyKey, RecordedCell,
     TypedArrayBase, TypedArrayKind, Value, Vm, call, construct, create_typed_array,
 };
 use libjs_rust::api::{Gc, Trace};
-use libweb_rust::web_audio::rendering::audio_worklet_pipe::{
+use libweb_webaudio::rendering::audio_worklet_pipe::{
     AudioWorkletPipe, AudioWorkletPipeClient, Config, WorkletPipeState, ring_sizing_for_device_latency,
 };
-use libweb_rust::web_audio::rendering::audio_worklet_render_node::create_audio_worklet_render_node;
-use libweb_rust::web_audio::rendering::render_node::RenderAudioParam;
+use libweb_webaudio::rendering::audio_worklet_render_node::create_audio_worklet_render_node;
+use libweb_webaudio::rendering::render_node::RenderAudioParam;
 
 use super::audio_array::{float32_array_length, overwrite_float32_array};
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_param_map::AudioParamMap;
 use super::audio_worklet_global_scope::{AudioWorkletGlobalScope, PendingProcessorConstructionData};
 use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::interface::{
-    cell_into_abi, implementation_if_wrapper, with_temporary_execution_context,
-    with_temporary_execution_context_and_callbacks, wrap,
+    implementation_if_wrapper, with_temporary_execution_context, with_temporary_execution_context_and_callbacks, wrap,
 };
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::StoredValue;
 use crate::bindings::world::with_call_context;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::html::exception_reporting::ErrorInformation;
 use crate::html::message_port::MessagePort;
 use crate::html::structured_serialize::transfer_record::TransferRecord;
 use crate::html::structured_serialize::{structured_deserialize_with_transfer, structured_serialize_with_transfer};
 
 // https://webaudio.github.io/web-audio-api/#AudioWorkletNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct AudioWorkletNode {
     node: AudioNode,
 
@@ -62,16 +59,12 @@ pub(crate) struct AudioWorkletNode {
     parameter_names: Vec<Utf16String>, // descriptor order; keys for the `parameters` argument
     port: Ref<MessagePort>,
     scope: Gc<EmbedderCell<AudioWorkletGlobalScope>>,
-    processor: Cell<Option<Ref<AudioWorkletProcessor>>>,
+    processor: RecordedCell<Option<Ref<AudioWorkletProcessor>>>,
     #[gc(untraced)]
     pipe: RefCell<Option<Arc<AudioWorkletPipe>>>,
 }
 
-impl Inherits<AudioNode> for AudioWorkletNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(AudioWorkletNode, AudioNode, node);
 
 impl Wrappable for AudioWorkletNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -86,12 +79,6 @@ impl Wrappable for AudioWorkletNode {
             pipe.set_state(WorkletPipeState::ShutDown);
         }
         node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for AudioWorkletNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -116,16 +103,6 @@ static PROCESSOR_CONSTRUCTION_TASK_CLASS: EmbedderClass<ProcessorConstructionTas
     EmbedderClass::new("AudioWorkletProcessorConstructionTask");
 impl EmbedderValue for ProcessorConstructionTask {
     const CLASS: &'static EmbedderClass<Self> = &PROCESSOR_CONSTRUCTION_TASK_CLASS;
-}
-
-unsafe extern "C" {
-    /// Queues a task to fire a processorerror event with the message at the target. Lends the message for the call.
-    fn web_audio_worklet_queue_processor_error(
-        node: *mut c_void,
-        target: *mut c_void,
-        global: *mut c_void,
-        message: usize,
-    );
 }
 
 struct PumpClient {
@@ -178,9 +155,9 @@ impl AudioWorkletNode {
         // https://webaudio.github.io/web-audio-api/#configuring-channels-with-audioworkletnodeoptions
         // If both numberOfInputs and numberOfOutputs are zero, throw a NotSupportedError.
         if options.number_of_inputs == 0 && options.number_of_outputs == 0 {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"AudioWorkletNode must have at least one input or output"),
+                "AudioWorkletNode must have at least one input or output",
             ));
         }
 
@@ -188,16 +165,16 @@ impl AudioWorkletNode {
         // throw a NotSupportedError if any entry is zero or greater than the supported maximum.
         if let Some(output_channel_count) = &options.output_channel_count {
             if output_channel_count.len() != options.number_of_outputs as usize {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "IndexSizeError",
-                    Utf16String::from_ascii(b"outputChannelCount length must equal numberOfOutputs"),
+                    "outputChannelCount length must equal numberOfOutputs",
                 ));
             }
             for channel_count in output_channel_count {
                 if *channel_count == 0 || *channel_count > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "NotSupportedError",
-                        Utf16String::from_ascii(b"outputChannelCount entries must be between 1 and 32"),
+                        "outputChannelCount entries must be between 1 and 32",
                     ));
                 }
             }
@@ -219,18 +196,13 @@ impl AudioWorkletNode {
             parameter_names: descriptors.iter().map(|descriptor| descriptor.name.clone()).collect(),
             port: node_port,
             scope,
-            processor: Cell::new(None),
+            processor: RecordedCell::new(None),
             pipe: RefCell::new(None),
         });
         node.node.set_this(AnyAudioNode::AudioWorkletNode(node));
         node.node.event_target().set_owner(node);
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
 
         // 3. Let map be a new AudioParamMap; for each descriptor in the parameter descriptors, create an
         //    AudioParam and append it to map; apply parameterData overrides.
@@ -765,14 +737,24 @@ impl AudioWorkletNode {
         // "...the processor will queue a task to fire an event named processorerror using ErrorEvent at the
         //  associated AudioWorkletNode."
         let message = error.to_utf16_string_without_side_effects();
-        unsafe {
-            web_audio_worklet_queue_processor_error(
-                cell_into_abi(self.this()),
-                self.node.event_target().as_ptr(),
-                self.node.context_value().global_event_target().as_ptr(),
-                message.raw_identity(),
-            );
-        };
+        queue_a_global_task(
+            Vm::of_this_thread(),
+            self.node.context_value().realm().global_object(),
+            TaskSource::DOMManipulation,
+            (self.this(), message),
+            |vm, (node, message)| {
+                let error_information = ErrorInformation {
+                    message,
+                    filename: Utf16String::default(),
+                    error: StoredValue::UNDEFINED,
+                    lineno: 0,
+                    colno: 0,
+                };
+                node.node
+                    .event_target()
+                    .dispatch_event(error_information.create_error_event(vm, "processorerror", false));
+            },
+        );
     }
 
     pub(crate) fn parameters(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AudioParamMap>> {

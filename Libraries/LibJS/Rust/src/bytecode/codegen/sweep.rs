@@ -26,6 +26,7 @@ use crate::bytecode::operand::IdentifierTableIndex;
 use crate::bytecode::operand::Operand;
 use crate::bytecode::source_map::SourceOffset;
 use crate::parser::literals::parse_bigint_literal;
+use crate::regexp_flags::RegExpFlags;
 use libjs_parser::base::OutOfStack;
 use libjs_parser::columns::NONE;
 use libjs_parser::columns::function_flag;
@@ -63,11 +64,16 @@ pub(super) fn binary_operator_of_assignment(operator: AssignmentOp) -> Option<Bi
 /// The tag after `row`, parentheses aside, which is what decides what `row` is for.
 #[inline(always)]
 pub(super) fn next_tag(tags: &[u8], row: usize) -> u8 {
+    tags[row_after_parentheses(tags, row)]
+}
+
+#[inline(always)]
+fn row_after_parentheses(tags: &[u8], row: usize) -> usize {
     let mut next = row + 1;
     while tags[next] == tag::PAREN {
         next += 1;
     }
-    tags[next]
+    next
 }
 
 #[inline(always)]
@@ -151,14 +157,7 @@ impl Generator<'_> {
                 }
                 tag::IDENT_CALLEE => {
                     let ident = self.identifier_of(Name(a));
-                    if self.builtin_abstract_operations_enabled
-                        && let Identifier::Global(name) = ident
-                        && self.is_builtin_operation(name)
-                    {
-                        self.callee_of_builtin_operation(name);
-                    } else {
-                        self.callee_of_identifier(ident, SourceOffset(b));
-                    }
+                    self.callee_of_identifier(ident, SourceOffset(b));
                 }
                 tag::IDENT_TARGET => {
                     let ident = self.identifier_of(Name(a));
@@ -243,8 +242,7 @@ impl Generator<'_> {
                     let pattern = tree.source_units(positions[row] + 1, a);
                     let flags = tree.source_units(a + 1, b);
                     let source_index = self.intern_string_text(pattern);
-                    let flags_index = self.intern_string_text(flags);
-                    self.value_of_regular_expression(source_index, flags_index);
+                    self.value_of_regular_expression(source_index, RegExpFlags::of_literal(flags));
                 }
                 tag::THIS => self.value_of_this(),
                 tag::PAREN => {}
@@ -407,7 +405,16 @@ impl Generator<'_> {
                 tag::IF_FUNCTION_BLOCK => self.block_end(),
                 tag::RETURN => self.return_statement(a != 0),
                 tag::THROW => self.throw_statement(),
-                tag::AWAIT => self.await_value(),
+                tag::AWAIT => {
+                    let next = row_after_parentheses(tags, row);
+                    let consumed_immediately = match tags[next] {
+                        // NB: An arrow with an expression body has no explicit return row.
+                        tag::FUNCTION => next == end_row,
+                        tag::EXPR_STMT | tag::MARK_DISCARD | tag::RETURN | tag::THROW | tag::AWAIT => next < end_row,
+                        _ => false,
+                    };
+                    self.await_value(consumed_immediately);
+                }
                 tag::YIELD => self.yield_value(a != 0, false),
                 tag::YIELD_STAR => self.yield_value(true, true),
                 tag::BREAK => self.break_statement((a != NONE).then_some(Name(a))),
@@ -507,7 +514,7 @@ impl Generator<'_> {
                 let mut prefixed = crate::utf16::Utf16StringBuilder::new();
                 prefixed.append_ascii(if method_tag == tag::GETTER { "get " } else { "set " });
                 prefixed.append(text.view());
-                let prefixed = prefixed.to_utf16_string();
+                let prefixed = prefixed.into_utf16_string();
                 self.context
                     .names
                     .fly_string_of_any_text(crate::utf16::Utf16View::of_string(&prefixed))
@@ -617,10 +624,7 @@ impl Generator<'_> {
 
 /// Whether the function expression at `row` is what the code around it calls, directly or through `call` or `apply`.
 fn is_called_right_away(tree: &SyntaxTree<'_>, row: usize) -> bool {
-    let mut next = row + 1;
-    while tree.ast.tag[next] == tag::PAREN {
-        next += 1;
-    }
+    let next = row_after_parentheses(tree.ast.tag, row);
     match tree.ast.tag[next] {
         tag::MARK_CALLEE => true,
         tag::MEMBER_CALLEE => {

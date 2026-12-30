@@ -5,9 +5,7 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -26,8 +24,7 @@ use crate::runtime::intl::abstract_operations::{
 use crate::runtime::intl::intl::Intl;
 use crate::runtime::intl::number_format::{ComputedRoundingPriority, NumberFormat, NumberFormatBase, currency_digits};
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::ordinary_has_instance;
@@ -47,59 +44,25 @@ fn ascii_uppercase_currency_code(currency: Utf16View<'_>) -> Utf16String {
     Utf16String::from_utf16(&code)
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct NumberFormatConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    NumberFormatConstructor,
-    initialize: NumberFormatConstructor::initialize,
-    call: NumberFormatConstructor::call,
-    construct: NumberFormatConstructor::construct
-);
+define_constructor!(NumberFormatConstructor, NumberFormat);
 
 impl NumberFormatConstructor {
     // 16.1 The Intl.NumberFormat Constructor, https://tc39.es/ecma402/#sec-intl-numberformat-constructor
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<NumberFormatConstructor> {
-        realm.create_object(vm, |_| NumberFormatConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.NumberFormat.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 16.2.1 Intl.NumberFormat.prototype, https://tc39.es/ecma402/#sec-intl.numberformat.prototype
-        object.define_direct_property(
-            vm,
-            &NAMES.prototype,
-            Value::from_object(realm.intrinsics().intl_number_format_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().intl_number_format_prototype(vm));
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &NAMES.supportedLocalesOf,
-            raw_native!(NumberFormatConstructor::supported_locales_of),
-            1,
-            attr,
-            None,
+            &[(
+                &NAMES.supportedLocalesOf,
+                raw_native!(NumberFormatConstructor::supported_locales_of),
+                1,
+            )],
         );
 
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 0);
     }
 
     // 16.1.1 Intl.NumberFormat ( [ locales [ , options ] ] ), https://tc39.es/ecma402/#sec-intl.numberformat

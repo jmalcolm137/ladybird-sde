@@ -389,6 +389,8 @@ pub struct Parser<'a, 'k, U: Unit> {
 
     pub has_top_level_await: bool,
     pub first_token_start: u32,
+    /// Where the name in the last sourceURL comment so far starts and ends.
+    pub source_url: Option<(u32, u32)>,
     pub(crate) class_start: u32,
     pub(crate) if_start: u32,
     pub(crate) retain_next_function: bool,
@@ -640,6 +642,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             stamp: 0,
             has_top_level_await: false,
             first_token_start: 0,
+            source_url: None,
             class_start: 0,
             if_start: 0,
             retain_next_function: false,
@@ -725,6 +728,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let rows = Ast::with_capacities(self.zone, nodes + nodes / 2, self.ast.extra.len());
         let tree = core::mem::replace(&mut self.ast, rows);
         let private_names = self.eval_referenced_private_names.take();
+        // NB: The names in the comments of functions count, and this skips functions.
+        let source_url = self.source_url;
         let (first_token_start, strict, has_top_level_await) =
             (self.first_token_start, self.strict, self.has_top_level_await);
         self.finish_reparse();
@@ -739,6 +744,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let rows = core::mem::replace(&mut self.ast, tree);
         self.eval_referenced_private_names = private_names;
         self.first_token_start = first_token_start;
+        self.source_url = source_url;
         self.strict = strict;
         self.has_top_level_await = has_top_level_await;
         match error {
@@ -1593,8 +1599,15 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.ast.tag[node as usize] == tag::IDENT && self.ast.a[node as usize] == N_ARGUMENTS
     }
 
-    /// The mention of `arguments` that `parse_atom()` counted turned out to be the base of a read of `arguments.length`
-    /// or `arguments[key]`.
+    pub(crate) fn note_arguments_use(&mut self) {
+        self.might_need_arguments = true;
+        self.arguments_other_uses += 1;
+        if (!self.strict || self.arguments_of_sloppy_function) && !self.is_declared_in_current_function(N_ARGUMENTS) {
+            self.scopes.last_mut().unwrap().arguments_access = true;
+        }
+    }
+
+    /// The use of `arguments` turned out to be the base of a read of `arguments.length` or `arguments[key]`.
     pub(crate) fn note_arguments_read(&mut self) {
         debug_assert!(self.arguments_other_uses != 0);
         self.arguments_other_uses = self.arguments_other_uses.saturating_sub(1);

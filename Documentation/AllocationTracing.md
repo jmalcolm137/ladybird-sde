@@ -6,8 +6,8 @@ SPDX-License-Identifier: BSD-2-Clause
 
 # Recording AK allocations
 
-An opt-in mimalloc build can record the allocation requests that reach
-AK, including requests from Rust through AK. The recorder observes each
+An opt-in build can record the allocation requests that reach AK,
+including requests from Rust through AK. The recorder observes each
 process separately. It does not see memory allocated directly by another
 library, page residency, or which bytes the caller touched.
 
@@ -17,8 +17,9 @@ directory on a local disk and allow 48 MB per million events.
 
 ## Recording a visit
 
-Start from an existing POSIX mimalloc build. The recorder is off by
-default and incompatible with the address and thread sanitizers.
+Start from a POSIX build using either LibAllocator or the system allocator.
+The recorder is off by default and incompatible with the address, memory
+and thread sanitizers.
 
 ```sh
 cmake -S . -B Build/release -DENABLE_ALLOCATION_TRACING=ON
@@ -60,8 +61,8 @@ records. Each record occupies 48 bytes, with the layout
 | Time | 8 | Nanoseconds from CLOCK_MONOTONIC |
 | Address | 8 | Allocation result or address being freed |
 | Size | 8 | Requested size, or element size for calloc |
-| Usable size | 8 | Capacity reported by mimalloc for a successful allocation |
-| Argument | 8 | Count for calloc, alignment for aligned allocation, old address for realloc |
+| Usable size | 8 | Capacity of a successful allocation, or the requested size if unavailable |
+| Argument | 8 | Count for calloc, alignment for aligned allocation, old address for realloc, mode for collect (0 idle, 1 forced) |
 | Thread | 4 | Sequential thread ID within this process image, starting at 1 |
 | Operation | 1 | 0 malloc, 1 calloc, 2 aligned, 3 realloc, 4 free, 5 collect, 6 end |
 | Partition | 1 | Index in [HeapPartition](../AK/kmalloc.h), starting at 0 for General |
@@ -78,8 +79,9 @@ replaces its source even if the address stays the same. A failed
 allocation has a null result. A failed realloc keeps its source live.
 The recorder omits null frees. Only allocation requests carry a
 partition. A collection marks completion of an explicit AK collection
-by the calling thread. Objects still live at the end of the recording
-can be freed later.
+by the calling thread. Older recordings always replay collections in
+idle mode because they stored zero in the argument field. Objects
+still live at the end of the recording can be freed later.
 
 ## Inspecting and replaying
 
@@ -136,6 +138,13 @@ pages in the process are reclaimed. The tool reads
 time and at the end. Peaks between samples can be missed. The tool
 rejects samples with swapped pages because a drop in RSS can then
 obscure memory use.
+
+On macOS, footprint reports the change in the process's physical
+footprint, the figure that Activity Monitor shows and memory limits
+apply to, at the same intervals. An allocator that writes to a page it
+marked with `MADV_FREE_REUSABLE` without first marking it with
+`MADV_FREE_REUSE` makes this figure smaller than the memory it uses.
+Compare the fragmentation results to detect that.
 
 Fragmentation reports two differences after every operation.
 

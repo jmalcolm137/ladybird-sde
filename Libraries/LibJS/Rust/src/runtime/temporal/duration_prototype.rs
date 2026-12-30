@@ -6,14 +6,11 @@
 
 //! %Temporal.Duration.prototype%.
 
-use ak::Utf16String;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     RoundingMode, construct, get_options_object, get_rounding_increment_option, get_rounding_mode_option,
 };
@@ -24,7 +21,7 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::duration_format::{DurationFormat, partition_duration_format_pattern};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
+use crate::runtime::object::define_prototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -32,10 +29,11 @@ use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::{
     ArithmeticOperation, Overflow, Precision, Unit, UnitCategory, UnitDefault, UnitGroup, UnitValue,
-    get_temporal_fractional_second_digits_option, get_temporal_relative_to_option, get_temporal_unit_valued_option,
-    is_calendar_unit, larger_of_two_temporal_units, maximum_temporal_duration_rounding_increment,
-    round_number_to_increment, temporal_unit_category, temporal_unit_to_string, to_seconds_string_precision_record,
-    validate_temporal_rounding_increment, validate_temporal_unit_value,
+    get_options_or_string_option, get_temporal_fractional_second_digits_option, get_temporal_relative_to_option,
+    get_temporal_unit_valued_option, is_calendar_unit, larger_of_two_temporal_units,
+    maximum_temporal_duration_rounding_increment, round_number_to_increment, temporal_unit_category,
+    temporal_unit_to_string, to_seconds_string_precision_record, validate_temporal_rounding_increment,
+    validate_temporal_unit_value,
 };
 use crate::runtime::temporal::calendar::calendar_date_add;
 use crate::runtime::temporal::duration::{
@@ -55,72 +53,30 @@ use crate::runtime::temporal::zoned_date_time::{
 };
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
-// 7.3 Properties of the Temporal.Duration Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-duration-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct DurationPrototype {
-    base: Object,
-}
+pub(crate) static YEARS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::years_getter);
+pub(crate) static MONTHS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::months_getter);
+pub(crate) static WEEKS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::weeks_getter);
+pub(crate) static DAYS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::days_getter);
+pub(crate) static HOURS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::hours_getter);
+pub(crate) static MINUTES_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::minutes_getter);
+pub(crate) static SECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::seconds_getter);
+pub(crate) static MILLISECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::milliseconds_getter);
+pub(crate) static MICROSECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::microseconds_getter);
+pub(crate) static NANOSECONDS_GETTER: RawNativeFunctionPointer = raw_native!(DurationPrototype::nanoseconds_getter);
 
-define_object_class!(DurationPrototype, extends: [Object], methods: {
-    initialize: DurationPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 7.3 Properties of the Temporal.Duration Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-duration-prototype-object
+define_prototype!(DurationPrototype);
 
 fn typed_this_duration(vm: &Vm) -> ThrowCompletionOr<Gc<Duration>> {
     typed_this_object::<Duration>(vm, "Temporal.Duration")
 }
 
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
-}
-
-/// Duration.prototype.round ( roundTo ) and Duration.prototype.total ( totalOf ) take either an options object, or a
-/// string that becomes the value of `key` in a new options object.
-fn get_options_or_string_option(vm: &Vm, value: Value, key: &PropertyKey) -> ThrowCompletionOr<Gc<Object>> {
-    let realm = vm.current_realm().expect("a builtin runs in a realm");
-
-    // 4. If roundTo is a String, then
-    if value.is_string() {
-        // a. Let paramString be roundTo.
-        let param_string = value;
-
-        // b. Set roundTo to OrdinaryObjectCreate(null).
-        let options = Object::create(vm, realm, None);
-
-        // c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
-        options.create_data_property_or_throw(vm, key, param_string).must();
-        return Ok(options);
-    }
-
-    // 5. Else,
-    // a. Set roundTo to ? GetOptionsObject(roundTo).
-    get_options_object(vm, value)
-}
-
 impl DurationPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<DurationPrototype> {
-        realm.create_prototype_object(vm, |_| DurationPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 7.3.2 Temporal.Duration.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.duration.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.Duration")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.Duration");
 
         let define_getter = |name: &PropertyKey, getter| {
             object.define_native_accessor(
@@ -132,16 +88,16 @@ impl DurationPrototype {
                 PropertyAttributes::new(Attribute::CONFIGURABLE),
             );
         };
-        define_getter(&names.years, raw_native!(DurationPrototype::years_getter));
-        define_getter(&names.months, raw_native!(DurationPrototype::months_getter));
-        define_getter(&names.weeks, raw_native!(DurationPrototype::weeks_getter));
-        define_getter(&names.days, raw_native!(DurationPrototype::days_getter));
-        define_getter(&names.hours, raw_native!(DurationPrototype::hours_getter));
-        define_getter(&names.minutes, raw_native!(DurationPrototype::minutes_getter));
-        define_getter(&names.seconds, raw_native!(DurationPrototype::seconds_getter));
-        define_getter(&names.milliseconds, raw_native!(DurationPrototype::milliseconds_getter));
-        define_getter(&names.microseconds, raw_native!(DurationPrototype::microseconds_getter));
-        define_getter(&names.nanoseconds, raw_native!(DurationPrototype::nanoseconds_getter));
+        define_getter(&names.years, YEARS_GETTER);
+        define_getter(&names.months, MONTHS_GETTER);
+        define_getter(&names.weeks, WEEKS_GETTER);
+        define_getter(&names.days, DAYS_GETTER);
+        define_getter(&names.hours, HOURS_GETTER);
+        define_getter(&names.minutes, MINUTES_GETTER);
+        define_getter(&names.seconds, SECONDS_GETTER);
+        define_getter(&names.milliseconds, MILLISECONDS_GETTER);
+        define_getter(&names.microseconds, MICROSECONDS_GETTER);
+        define_getter(&names.nanoseconds, NANOSECONDS_GETTER);
         define_getter(&names.sign, raw_native!(DurationPrototype::sign_getter));
         define_getter(&names.blank, raw_native!(DurationPrototype::blank_getter));
 
@@ -920,7 +876,7 @@ impl DurationPrototype {
         // 11. If precision.[[Unit]] is NANOSECOND and precision.[[Increment]] = 1, then
         if precision.unit == Unit::Nanosecond && precision.increment == 1 {
             // a. Return TemporalDurationToString(duration, precision.[[Precision]]).
-            return Ok(string_value(
+            return Ok(Value::from_utf8(
                 vm,
                 &temporal_duration_to_string(&duration, precision.precision.to_precision()),
             ));
@@ -951,7 +907,7 @@ impl DurationPrototype {
         let rounded_duration = temporal_duration_from_internal(vm, &internal_duration, rounded_largest_unit)?;
 
         // 18. Return TemporalDurationToString(roundedDuration, precision.[[Precision]]).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_duration_to_string(&rounded_duration, precision.precision.to_precision()),
         ))
@@ -964,7 +920,7 @@ impl DurationPrototype {
         let duration = typed_this_duration(vm)?;
 
         // 3. Return TemporalDurationToString(duration, AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &temporal_duration_to_string(&duration, Precision::Auto),
         ))
@@ -993,7 +949,7 @@ impl DurationPrototype {
         .expect("the Intl.DurationFormat constructor creates an Intl.DurationFormat");
 
         // 4. Let parts be PartitionDurationFormatPattern(formatter, duration).
-        let parts = partition_duration_format_pattern(vm, formatter, duration);
+        let parts = partition_duration_format_pattern(vm, formatter, duration)?;
 
         // 5. Let result be the empty String.
         let mut result = Utf16StringBuilder::new();
@@ -1005,10 +961,7 @@ impl DurationPrototype {
         }
 
         // 7. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            result.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, result)))
     }
 
     // 7.3.25 Temporal.Duration.prototype.valueOf ( ), https://tc39.es/proposal-temporal/#sec-temporal.duration.prototype.valueof

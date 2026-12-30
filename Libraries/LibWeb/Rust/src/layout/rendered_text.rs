@@ -8,6 +8,7 @@ use super::LayoutNodeArena;
 use super::node_data::NodeSlotId;
 use super::text_chunker::TextChunkStyle;
 use super::text_transform::{TextFeatures, TextRenderingOptions, render_text};
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::text_transform;
 use ak::character_types::is_ascii_space;
 use std::sync::Arc;
@@ -135,7 +136,7 @@ pub(super) fn transform_uses_locale(transform: u8) -> bool {
     )
 }
 
-/// Enrolls the text under `root` whose casing, small capitals or loose line breaking depends on its language, and answers
+/// Enrolls the text under `root` whose casing, small capitals or line breaking depends on its language, and answers
 /// whether there is any text under `root` at all, as the language of every text selects the OpenType language system it
 /// is shaped in. This only enrolls text; source views are requested after DOM language invalidation completes.
 pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, root: NodeSlotId) -> bool {
@@ -147,7 +148,7 @@ pub(crate) fn enroll_text_after_language_change(arena: &mut LayoutNodeArena, roo
         !parent.is_invalid()
             && arena.style_view(parent).is_some_and(|values| {
                 transform_uses_locale(values.inherited_text().text_transform)
-                    || values.line_break() == crate::css::css_enums::line_break::LOOSE
+                    || super::text_chunker::LineBreakLanguage::matters_for(values.line_break())
                     || values
                         .font()
                         .frozen_font_list
@@ -514,6 +515,13 @@ pub(super) fn length_in_code_units(text: &ak::Utf16String) -> usize {
     }
 }
 
+/// Changes to the source text, its range or the language queue their own updates.
+pub(super) fn same_text_rendering_inputs(before: ComputedValuesView<'_>, after: ComputedValuesView<'_>) -> bool {
+    before.inherited_text().text_transform == after.inherited_text().text_transform
+        && before.inherited_text().text_security == after.inherited_text().text_security
+        && before.white_space_collapse() == after.white_space_collapse()
+}
+
 /// Publishes the rendered text of `id`, a live text node with a styled parent, where what it renders changed.
 pub(super) fn ensure_text_content(arena: &mut LayoutNodeArena, id: NodeSlotId) {
     if arena.text_content_needs_sync(id) {
@@ -607,6 +615,7 @@ mod tests {
             )),
             frozen_font_list_fill_generation: 0,
             splits_at_orientation_changes: false,
+            autospace: 0,
             shaping_language: libgfx_rust::text_layout::ShapingLanguage::from_tag(
                 &"tr".encode_utf16().collect::<Vec<_>>(),
             ),
@@ -832,6 +841,7 @@ mod tests {
         arena.write_shape(node).set_parent(parent);
         let sharp_s_first = || content("SSS", 0, 2, vec![edit(0, 1, 0, 2)]);
         arena.set_text_content(node, sharp_s_first());
+        drop(arena.take_memo_invalidations());
         let epoch = arena.data(parent).fragment_cache_epoch;
         assert_eq!(arena.rendered_text_offset_for_dom_offset(node, 1, Start), 2);
         arena.set_text_content(node, sharp_s_first());
@@ -875,6 +885,7 @@ mod tests {
             ..Default::default()
         };
         arena.set_text_content(node, rendered.clone());
+        drop(arena.take_memo_invalidations());
         let epoch = arena.data(parent).fragment_cache_epoch;
         change.apply(&mut arena, MarkedBox::Row(node));
         let next = arena.data(parent).fragment_cache_epoch;
@@ -886,6 +897,7 @@ mod tests {
         arena.set_text_content(node, rendered);
         arena.finish_text_content_sync(node);
         assert!(arena.node_needs_layout_update(node));
+        drop(arena.take_memo_invalidations());
         change.apply(&mut arena, MarkedBox::Row(node));
         assert_ne!(next, arena.data(parent).fragment_cache_epoch);
     }

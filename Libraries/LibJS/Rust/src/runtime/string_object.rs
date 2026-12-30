@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::{ControlFlow, Deref};
-
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
@@ -37,7 +35,7 @@ pub struct StringObject {
 
 pub static STRING_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     initialize: StringObject::initialize,
-    internal_get_own_property: StringObject::internal_get_own_property,
+    internal_get_own_property: Some(StringObject::internal_get_own_property),
     // StringGetOwnProperty exposes one property per UTF-16 code unit. We don't need the
     // substring to know it's there. Higher indices can still be ordinary properties.
     has_own_index: Some(|object, key| {
@@ -45,21 +43,13 @@ pub static STRING_OBJECT_METHODS: ObjectMethods = ObjectMethods {
             || object.storage_has(key)
     }),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number(),
-    internal_define_own_property: StringObject::internal_define_own_property,
-    internal_own_property_keys: StringObject::internal_own_property_keys,
+    internal_define_own_property: Some(StringObject::internal_define_own_property),
+    internal_own_property_keys: Some(StringObject::internal_own_property_keys),
     eligible_for_own_property_enumeration_fast_path: Some(|_| false),
     ..ORDINARY_OBJECT_METHODS
 };
 
 define_cell!(StringObject, Object, extends: [Object], methods: STRING_OBJECT_METHODS);
-
-impl Deref for StringObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 /// The String object an internal method of a String object was called on.
 fn as_string_object(object: &Object) -> &StringObject {
@@ -277,31 +267,11 @@ impl StringObject {
             }
         }
 
-        // The keys are copied out first, since turning them into values allocates.
-        let string_keys = MarkedVec::new(vm);
-        let symbol_keys = MarkedVec::new(vm);
-        object.shape().for_each_property_in_insertion_order(|property_key, _| {
-            if property_key.is_string() {
-                string_keys.push(property_key.clone());
-            } else if property_key.is_symbol() && !property_key.is_private() {
-                symbol_keys.push(property_key.clone());
-            }
-            ControlFlow::Continue(())
-        });
-
         // 7. For each own property key P of O such that P is a String and P is not an array index, in ascending chronological order of property creation, do
-        for index in 0..string_keys.len() {
-            let property_key: PropertyKey = string_keys.get(index).expect("the index is in bounds");
-            // a. Add P as the last element of keys.
-            keys.push(property_key.to_value(vm));
-        }
-
+        //     a. Add P as the last element of keys.
         // 8. For each own property key P of O such that P is a Symbol, in ascending chronological order of property creation, do
-        for index in 0..symbol_keys.len() {
-            let property_key: PropertyKey = symbol_keys.get(index).expect("the index is in bounds");
-            // a. Add P as the last element of keys.
-            keys.push(property_key.to_value(vm));
-        }
+        //     a. Add P as the last element of keys.
+        object.push_named_property_keys(vm, &keys);
 
         // 9. Return keys.
         Ok(keys)

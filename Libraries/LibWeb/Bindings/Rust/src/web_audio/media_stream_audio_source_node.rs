@@ -10,20 +10,16 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use ak::Utf16String;
 use libjs_rust::api::{Trace, Utf16View};
-use libweb_rust::web_audio::control_message::{ControlMessage, FfiSharedCppObject};
-use libweb_rust::web_audio::rendering::audio_frame_ring::AudioFrameRingCallbacks;
-use libweb_rust::web_audio::rendering::media_stream_source_render_node::create_media_stream_source_render_node;
-use libweb_rust::web_audio::rendering::node_message::{NodeMessage, SetMediaStreamSourceRing, SharedCppObject};
+use libweb_webaudio::control_message::{ControlMessage, FfiSharedCppObject};
+use libweb_webaudio::rendering::audio_frame_ring::AudioFrameRingCallbacks;
+use libweb_webaudio::rendering::media_stream_source_render_node::create_media_stream_source_render_node;
+use libweb_webaudio::rendering::node_message::{NodeMessage, SetMediaStreamSourceRing, SharedCppObject};
 
 use super::audio_context::AudioContext;
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::media_capture::media_stream::MediaStream;
@@ -31,6 +27,7 @@ use crate::media_capture::media_stream_track::{AnyMediaStreamTrack, MediaStreamT
 
 // https://webaudio.github.io/web-audio-api/#MediaStreamAudioSourceNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct MediaStreamAudioSourceNode {
     node: AudioNode,
 
@@ -48,11 +45,7 @@ pub(crate) struct MediaStreamAudioSourceNode {
     sink: RefCell<Option<SharedCppObject>>,
 }
 
-impl Inherits<AudioNode> for MediaStreamAudioSourceNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(MediaStreamAudioSourceNode, AudioNode, node);
 
 impl Wrappable for MediaStreamAudioSourceNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -71,12 +64,6 @@ impl Wrappable for MediaStreamAudioSourceNode {
                 unsafe { web_audio_media_source_detach(track.as_abi(), sink.pointer) };
             }
         }
-    }
-}
-
-impl GetTheParent for MediaStreamAudioSourceNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -104,10 +91,7 @@ impl MediaStreamAudioSourceNode {
         let input_stream = options.media_stream;
         let audio_tracks = input_stream.tracks_of_kind(cx.vm(), Some(MediaStreamTrackKind::Audio));
         if audio_tracks.is_empty() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"MediaStream has no audio tracks"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "MediaStream has no audio tracks"));
         }
 
         // 2. Let tracks be the list of all MediaStreamTracks of inputStream that have a kind of "audio".
@@ -130,13 +114,11 @@ impl MediaStreamAudioSourceNode {
         node.node.event_target().set_owner(node);
 
         // https://webaudio.github.io/web-audio-api/#MediaStreamAudioSourceNode
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
-        node.node
-            .initialize_audio_node_options(cx, &AudioNodeOptions::default(), &default_options)?;
+        node.node.initialize_audio_node_options(
+            cx,
+            &AudioNodeOptions::default(),
+            &AudioNodeDefaultOptions::default(),
+        )?;
 
         // 5. Set an internal slot [[input track]] on this MediaStreamAudioSourceNode to be the first element of tracks.
         //    This is the track used as the input audio for this MediaStreamAudioSourceNode.
@@ -151,7 +133,7 @@ impl MediaStreamAudioSourceNode {
             )
         });
         node.attach_input_track();
-        context.parent().add_media_stream_source(cx.vm(), node);
+        context.add_media_stream_source(cx.vm(), node);
         Ok(node)
     }
 

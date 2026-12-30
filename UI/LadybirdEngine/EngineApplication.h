@@ -16,8 +16,11 @@
 #include <LibWebView/FileDownloader.h>
 
 namespace Ladybird {
-class BookmarkStore;
 class SessionStore;
+}
+
+namespace WebView {
+class BookmarkStore;
 }
 
 namespace LadybirdSDE {
@@ -38,7 +41,7 @@ public:
 
     // Bookmarks and history are UI state the reference frontend keeps in its UI process. The engine host owns them here
     // because the LibGUI chrome is a separate process.
-    Ladybird::BookmarkStore& bookmark_store();
+    WebView::BookmarkStore& bookmark_store();
     WebView::HistoryStore& history_store();
     Ladybird::SessionStore* session_store(WebView::IsPrivate = WebView::IsPrivate::No);
     void flush_session_store();
@@ -75,7 +78,7 @@ protected:
     virtual bool should_coordinate_browser_process() const override { return false; }
     virtual Optional<WebView::ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, WebView::ViewImplementation const* = nullptr, WebView::Application::MayBePrivate = WebView::Application::MayBePrivate::Yes) const override;
     virtual void open_url_in_new_window(URL::URL const&, WebView::IsPrivate) override;
-    virtual void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate) override;
+    virtual void open_navigation_in_new_window(WebView::WebContentPage::NavigationFromPage, WebView::IsPrivate) override;
 
 private:
     WebView::AutocompleteService& autocomplete_service() override;
@@ -87,7 +90,7 @@ private:
     ByteString m_frame_directory;
     OwnPtr<WebView::AutocompleteService> m_autocomplete_service;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
-    OwnPtr<Ladybird::BookmarkStore> m_bookmark_store;
+    OwnPtr<WebView::BookmarkStore> m_bookmark_store;
     OwnPtr<WebView::HistoryStore> m_history_store;
     OwnPtr<Ladybird::SessionStore> m_session_store;
     OwnPtr<Ladybird::SessionStore> m_private_session_store;

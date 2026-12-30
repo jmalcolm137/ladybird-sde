@@ -9,13 +9,14 @@ use crate::ipc_types::hub_client::messages as events;
 use crate::ipc_types::hub_server::{Handler, messages};
 use crate::view::{CppView, View};
 use crate::windows;
-use libipc_rust::Misbehavior;
+use libipc_rust::{Misbehavior, Reply};
 use std::rc::Rc;
 
 unsafe extern "C" {
     pub fn hub_quit();
     pub fn hub_prepare_close(view: *mut CppView) -> PreparedClose;
     pub fn hub_close_immediately(view: *mut CppView);
+    pub fn hub_keep_extension_session_values(source: u64, is_window: bool, tab: *const CppView);
 }
 
 macro_rules! application_commands {
@@ -23,17 +24,6 @@ macro_rules! application_commands {
         $(
             fn $method(&mut self, message: messages::$message) -> Result<(), Misbehavior> {
                 message.apply();
-                Ok(())
-            }
-        )*
-    };
-}
-
-macro_rules! replies {
-    ($($method:ident => $message:ident),* $(,)?) => {
-        $(
-            fn $method(&mut self, message: messages::$message) -> Result<(), Misbehavior> {
-                message.apply(&self.replies);
                 Ok(())
             }
         )*
@@ -128,30 +118,18 @@ impl Handler for Rc<Service> {
     fn page_host_await_synchronized_resize_frame(
         &mut self,
         message: messages::PageHostAwaitSynchronizedResizeFrame,
+        reply: Reply<messages::PageHostAwaitSynchronizedResizeFrameResponse>,
     ) -> Result<(), Misbehavior> {
-        let messages::PageHostAwaitSynchronizedResizeFrame {
-            page_host_id,
-            token,
-            size,
-        } = message;
-        // SAFETY: Page hosts are accessed only on the browser thread.
-        if !unsafe {
-            windows::hub_page_host_await_synchronized_resize_frame(page_host_id, token, size.width, size.height)
-        } {
-            windows::hub_resize_frame_held(self, page_host_id, token);
-        }
+        message.apply(reply);
         Ok(())
     }
 
     fn page_host_commit_synchronized_resize(
         &mut self,
         message: messages::PageHostCommitSynchronizedResize,
+        reply: Reply<messages::PageHostCommitSynchronizedResizeResponse>,
     ) -> Result<(), Misbehavior> {
-        let messages::PageHostCommitSynchronizedResize { page_host_id, token } = message;
-        // SAFETY: Page hosts are accessed only on the browser thread.
-        if !unsafe { windows::hub_page_host_commit_synchronized_resize(page_host_id, token) } {
-            windows::hub_resize_committed(self, page_host_id, token);
-        }
+        message.apply(reply);
         Ok(())
     }
 
@@ -177,34 +155,31 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
-    fn default_browser_make_default_finished(
+    fn fetch_search_suggestions(
         &mut self,
-        message: messages::DefaultBrowserMakeDefaultFinished,
+        message: messages::FetchSearchSuggestions,
+        reply: Reply<messages::FetchSearchSuggestionsResponse>,
     ) -> Result<(), Misbehavior> {
-        self.finish_making_default(message);
-        Ok(())
-    }
-
-    fn fetch_search_suggestions(&mut self, message: messages::FetchSearchSuggestions) -> Result<(), Misbehavior> {
         self.start_request(
-            message.request_id,
             crate::requests::RequestOptions::suggestions(),
             |options| message.apply(options),
+            reply,
+            |response| messages::FetchSearchSuggestionsResponse { response },
         );
         Ok(())
     }
 
-    fn post_report(&mut self, message: messages::PostReport) -> Result<(), Misbehavior> {
+    fn post_report(
+        &mut self,
+        message: messages::PostReport,
+        reply: Reply<messages::PostReportResponse>,
+    ) -> Result<(), Misbehavior> {
         self.start_request(
-            message.request_id,
             crate::requests::RequestOptions::report(),
             |options| message.apply(options),
+            reply,
+            |response| messages::PostReportResponse { response },
         );
-        Ok(())
-    }
-
-    fn stop_request(&mut self, message: messages::StopRequest) -> Result<(), Misbehavior> {
-        self.requests.stop(message.request_id);
         Ok(())
     }
 
@@ -278,35 +253,31 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
-    fn view_load_navigation(&mut self, message: messages::ViewLoadNavigation) -> Result<(), Misbehavior> {
-        // LibWebView releases the held source of the navigation if the view has gone away.
+    fn view_load_held_navigation(&mut self, message: messages::ViewLoadHeldNavigation) -> Result<(), Misbehavior> {
+        // LibWebView releases the held navigation if the view has gone away.
         let view = self.browser.find(message.view_id);
         message.apply(view);
         Ok(())
     }
 
-    fn view_take_frame_snapshot(&mut self, message: messages::ViewTakeFrameSnapshot) -> Result<(), Misbehavior> {
+    fn view_request_selected_text(
+        &mut self,
+        message: messages::ViewRequestSelectedText,
+        reply: Reply<messages::ViewRequestSelectedTextResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewDidTakeFrameSnapshot {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                snapshot: None,
-            });
+            message.apply(view, reply);
         }
         Ok(())
     }
 
-    fn view_request_selected_text(&mut self, message: messages::ViewRequestSelectedText) -> Result<(), Misbehavior> {
+    fn view_request_page_dumps(
+        &mut self,
+        message: messages::ViewRequestPageDumps,
+        reply: Reply<messages::ViewRequestPageDumpsResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewSelectedText {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                text: None,
-            });
+            message.apply(view, reply);
         }
         Ok(())
     }
@@ -314,29 +285,42 @@ impl Handler for Rc<Service> {
     fn view_request_close_preflight(
         &mut self,
         message: messages::ViewRequestClosePreflight,
+        reply: Reply<messages::ViewRequestClosePreflightResponse>,
     ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewClosePreflightFinished {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                may_close: true,
-            });
+            message.apply(view, reply);
         }
         Ok(())
     }
 
-    fn view_request_page_dumps(&mut self, message: messages::ViewRequestPageDumps) -> Result<(), Misbehavior> {
+    fn view_take_frame_snapshot(
+        &mut self,
+        message: messages::ViewTakeFrameSnapshot,
+        reply: Reply<messages::ViewTakeFrameSnapshotResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewPageDumps {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                dumps: None,
-            });
+            message.apply(view, reply);
         }
+        Ok(())
+    }
+
+    fn view_check_single_word_search(
+        &mut self,
+        message: messages::ViewCheckSingleWordSearch,
+        reply: Reply<messages::ViewCheckSingleWordSearchResponse>,
+    ) -> Result<(), Misbehavior> {
+        if let Some(view) = self.browser.find(message.view_id) {
+            message.apply(view, reply);
+        }
+        Ok(())
+    }
+
+    fn request_platform_features_description(
+        &mut self,
+        message: messages::RequestPlatformFeaturesDescription,
+        reply: Reply<messages::RequestPlatformFeaturesDescriptionResponse>,
+    ) -> Result<(), Misbehavior> {
+        message.apply(reply);
         Ok(())
     }
 
@@ -388,6 +372,22 @@ impl Handler for Rc<Service> {
         Ok(messages::ViewNeedsBeforeunloadCheckResponse { needs_check })
     }
 
+    fn view_close_preflight_state(
+        &mut self,
+        message: messages::ViewClosePreflightState,
+    ) -> Result<messages::ViewClosePreflightStateResponse, Misbehavior> {
+        let view = self.browser.with_traversable(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_confirm_extension_close(
+        &mut self,
+        message: messages::ViewConfirmExtensionClose,
+    ) -> Result<messages::ViewConfirmExtensionCloseResponse, Misbehavior> {
+        let view = self.browser.with_traversable(message.view_id);
+        Ok(message.apply(view))
+    }
+
     fn view_session_history_traversal_items(
         &mut self,
         message: messages::ViewSessionHistoryTraversalItems,
@@ -396,6 +396,30 @@ impl Handler for Rc<Service> {
             -1 | 1 => self.browser.with_traversable(message.view_id),
             _ => None,
         };
+        Ok(message.apply(view))
+    }
+
+    fn view_bookmark_menu_items(
+        &mut self,
+        message: messages::ViewBookmarkMenuItems,
+    ) -> Result<messages::ViewBookmarkMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_tab_menu_items(
+        &mut self,
+        message: messages::ViewTabMenuItems,
+    ) -> Result<messages::ViewTabMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
+    fn view_tools_menu_items(
+        &mut self,
+        message: messages::ViewToolsMenuItems,
+    ) -> Result<messages::ViewToolsMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
         Ok(message.apply(view))
     }
 
@@ -422,7 +446,7 @@ impl Handler for Rc<Service> {
         let discarded_tab_state_id = self
             .browser
             .with_traversable(message.view_id)
-            .and_then(|view| view.keep_state_for_discarding());
+            .and_then(|view| view.keep_state_for_discarding(message.generation));
         Ok(messages::ViewKeepStateForDiscardingResponse { discarded_tab_state_id })
     }
 
@@ -464,6 +488,9 @@ impl Handler for Rc<Service> {
     // Extension commands and toolbar actions belong to tabs, never popups or picture-in-picture windows.
     view_commands! { tab {
         extension_command_activated => ExtensionCommandActivated,
+        view_extension_omnibox_query => ViewExtensionOmniboxQuery,
+        view_delete_extension_suggestion => ViewDeleteExtensionSuggestion,
+        view_extension_omnibox_entered => ViewExtensionOmniboxEntered,
     } }
 
     fn extension_action_clicked(&mut self, message: messages::ExtensionActionClicked) -> Result<(), Misbehavior> {
@@ -493,19 +520,19 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
-    replies! {
-        answer_download_path => AnswerDownloadPath,
-        answer_clipboard_text => AnswerClipboardText,
-        answer_clipboard_item => AnswerClipboardItem,
-        external_url_handler_resolved => ExternalUrlHandlerResolved,
-        external_url_launched => ExternalUrlLaunched,
-        translator_language_detected => TranslatorLanguageDetected,
-        translator_target_languages_ready => TranslatorTargetLanguagesReady,
-        translator_translation_finished => TranslatorTranslationFinished,
-        spell_checker_checked => SpellCheckerChecked,
-        spell_checker_guessed => SpellCheckerGuessed,
-        spell_checker_suggested => SpellCheckerSuggested,
-        spell_checker_found_text_replacement => SpellCheckerFoundTextReplacement,
+    fn extension_keep_session_values(
+        &mut self,
+        message: messages::ExtensionKeepSessionValues,
+    ) -> Result<(), Misbehavior> {
+        let tab = if message.is_window {
+            None
+        } else {
+            self.browser.tab_for_closed_session(message.source)
+        };
+        let view = tab.as_ref().map_or(std::ptr::null(), |tab| tab.as_ptr().cast_const());
+        // SAFETY: We retain the optional tab for the duration of the call.
+        unsafe { hub_keep_extension_session_values(message.source, message.is_window, view) };
+        Ok(())
     }
 
     application_commands! {
@@ -514,6 +541,7 @@ impl Handler for Rc<Service> {
         toggle_devtools_enabled => ToggleDevtoolsEnabled,
         check_for_updates => CheckForUpdates,
         skip_update_version => SkipUpdateVersion,
+        download_update => DownloadUpdate,
         set_preferred_contrast => SetPreferredContrast,
         set_preferred_motion => SetPreferredMotion,
         set_user_agent_string => SetUserAgentString,
@@ -529,15 +557,12 @@ impl Handler for Rc<Service> {
         reset_private_browsing_session => ResetPrivateBrowsingSession,
         ui_info_changed => UiInfoChanged,
         forget_state_of_discarded_tab => ForgetStateOfDiscardedTab,
-        release_held_source_of_navigation => ReleaseHeldSourceOfNavigation,
-        request_platform_features_description => RequestPlatformFeaturesDescription,
+        release_held_navigation => ReleaseHeldNavigation,
         extension_sidebar_opened => ExtensionSidebarOpened,
         set_extension_pinned => SetExtensionPinned,
         extension_popup_did_show => ExtensionPopupDidShow,
         extension_popup_dismissed => ExtensionPopupDismissed,
         install_extension_from_file => InstallExtensionFromFile,
-        answer_extension_install => AnswerExtensionInstall,
-        answer_extension_permission_prompt => AnswerExtensionPermissionPrompt,
         notification_shown => NotificationShown,
         notification_failed => NotificationFailed,
         notification_clicked => NotificationClicked,
@@ -559,14 +584,12 @@ impl Handler for Rc<Service> {
         pause_active_downloads => PauseActiveDownloads,
         cancel_unresumable_downloads => CancelUnresumableDownloads,
         window_did_report => WindowDidReport,
-        window_request_done => WindowRequestDone,
-        extension_history_search_done => ExtensionHistorySearchDone,
+        bookmark_changed => BookmarkChanged,
         history_page_visited => HistoryPageVisited,
+        history_title_changed => HistoryTitleChanged,
         history_pages_removed => HistoryPagesRemoved,
-        extension_bookmarks_read => ExtensionBookmarksRead,
-        extension_closed_tabs_read => ExtensionClosedTabsRead,
-        extension_closed_tab_restored => ExtensionClosedTabRestored,
-        closed_tabs_changed => ClosedTabsChanged,
+        closed_sessions_changed => ClosedSessionsChanged,
+        extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
         destroy_view => DestroyView,
@@ -582,15 +605,13 @@ impl Handler for Rc<Service> {
         view_unload_by_user => ViewUnloadByUser,
         view_did_show_permission_prompt => ViewDidShowPermissionPrompt,
         view_did_choose_permission_prompt_device => ViewDidChoosePermissionPromptDevice,
-        view_open_navigation_in_new_tab => ViewOpenNavigationInNewTab,
-        view_open_navigation_in_new_window => ViewOpenNavigationInNewWindow,
         view_traverse_the_history_to_step => ViewTraverseTheHistoryToStep,
         view_traverse_the_history_by_delta => ViewTraverseTheHistoryByDelta,
-        view_download_url => ViewDownloadUrl,
-        view_check_single_word_search => ViewCheckSingleWordSearch,
         view_inspect_context_menu_element => ViewInspectContextMenuElement,
         view_ignore_misspelling => ViewIgnoreMisspelling,
         view_learn_misspelling => ViewLearnMisspelling,
+        view_do_context_menu_navigation_action => ViewDoContextMenuNavigationAction,
+        view_hide_extension_menu => ViewHideExtensionMenu,
         view_set_reports_session_history => ViewSetReportsSessionHistory,
         view_set_compositor_layer_hidden => ViewSetCompositorLayerHidden,
         view_set_selected_compositor_layers => ViewSetSelectedCompositorLayers,
@@ -598,13 +619,11 @@ impl Handler for Rc<Service> {
         view_show_only_compositor_layers => ViewShowOnlyCompositorLayers,
         view_show_all_compositor_layers => ViewShowAllCompositorLayers,
         view_reset_compositor_layer_raster_counts => ViewResetCompositorLayerRasterCounts,
-        view_file_picker_closed => ViewFilePickerClosed,
         view_save_screenshot => ViewSaveScreenshot,
-        view_answer_passkey_choice => ViewAnswerPasskeyChoice,
-        view_answer_pin => ViewAnswerPin,
         view_set_viewport => ViewSetViewport,
         view_set_system_theme => ViewSetSystemTheme,
         view_set_screen_rects => ViewSetScreenRects,
+        view_allow_scripts_to_close => ViewAllowScriptsToClose,
         view_set_pinned => ViewSetPinned,
         view_set_current_tab_of_window => ViewSetCurrentTabOfWindow,
         view_get_source => ViewGetSource,
@@ -613,15 +632,13 @@ impl Handler for Rc<Service> {
         view_deny_fullscreen_window => ViewDenyFullscreenWindow,
         view_exit_pointer_lock => ViewExitPointerLock,
         view_did_capture_pointer => ViewDidCapturePointer,
+        view_stop_sharing_display => ViewStopSharingDisplay,
     }}
 
     view_commands! { find, push_state {
         view_set_site_permission => ViewSetSitePermission,
-        view_answer => ViewAnswer,
-        view_answer_permission_request => ViewAnswerPermissionRequest,
         view_set_page_background_color_to_system_canvas => ViewSetPageBackgroundColorToSystemCanvas,
         view_load => ViewLoad,
-        view_load_html => ViewLoadHtml,
         view_find_in_page => ViewFindInPage,
         view_set_window_position => ViewSetWindowPosition,
         view_set_window_size => ViewSetWindowSize,
@@ -650,13 +667,7 @@ impl Handler for Rc<Service> {
         view_node_picker_pick => ViewNodePickerPick,
         view_node_picker_preview => ViewNodePickerPreview,
         view_node_picker_cancel => ViewNodePickerCancel,
-        view_alert_closed => ViewAlertClosed,
-        view_confirm_closed => ViewConfirmClosed,
-        view_prompt_closed => ViewPromptClosed,
-        view_authentication_closed => ViewAuthenticationClosed,
         view_color_picker_update => ViewColorPickerUpdate,
-        view_date_picker_closed => ViewDatePickerClosed,
-        view_select_dropdown_closed => ViewSelectDropdownClosed,
         view_toggle_page_mute_state => ViewTogglePageMuteState,
         view_take_and_save_screenshot => ViewTakeAndSaveScreenshot,
         view_request_close => ViewRequestClose,

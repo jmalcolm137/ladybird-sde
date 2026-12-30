@@ -4,54 +4,60 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::client::{Client, HeldPicture};
+use crate::client::Client;
 use crate::ipc_types::media_server::messages;
-use ak::time::MonotonicTime;
-use libcore_rust::anonymous_buffer::AnonymousBuffer;
-use libmedia_rust::video_frame_metadata::VideoFrameMetadata;
+use libipc_rust::ChannelEnd;
+use libmedia_rust::gfx::IntSize;
+use libmedia_rust::ipc_types::picture_feed_client;
 use std::rc::Rc;
 
 pub struct RemoteLivePictureSource {
     pub(crate) client: Rc<Client>,
     pub(crate) id: u64,
+    on_connection_lost: Box<dyn Fn()>,
 }
 
 impl RemoteLivePictureSource {
-    pub fn create(client: Rc<Client>) -> Rc<Self> {
+    pub fn create(client: Rc<Client>, on_connection_lost: Box<dyn Fn()>) -> Rc<Self> {
         let id = client.allocate_id();
-        client.register_live_picture_source();
-        client.post(messages::CreateLivePictureSource { picture_source_id: id });
-        Rc::new(Self { client, id })
+        let source = Rc::new(Self {
+            client,
+            id,
+            on_connection_lost,
+        });
+        source.client.register_live_picture_source(&source);
+        source
+            .client
+            .post(messages::CreateLivePictureSource { picture_source_id: id });
+        source
+    }
+
+    pub(crate) fn connection_lost(&self) {
+        (self.on_connection_lost)();
     }
 
     pub fn has_lost_connection(&self) -> bool {
         !self.client.is_open()
     }
 
-    pub fn add_picture(
-        &self,
-        captured_at: MonotonicTime,
-        metadata: VideoFrameMetadata,
-        pixels: AnonymousBuffer,
-        held_picture: HeldPicture,
-    ) {
-        if self.has_lost_connection() {
-            return;
-        }
-        self.client
-            .post_held_picture(held_picture, |picture_id| messages::AddPictureToLivePictureSource {
-                picture_source_id: self.id,
-                picture_id,
-                captured_at,
-                metadata,
-                pixels,
-            });
+    pub fn set_feed(&self, pictures: ChannelEnd<{ picture_feed_client::ENDPOINT_MAGIC }>) {
+        self.client.post(messages::SetLivePictureSourceFeed {
+            picture_source_id: self.id,
+            pictures,
+        });
+    }
+
+    pub fn add_black_picture(&self, size: IntSize) {
+        self.client.post(messages::AddBlackPictureToLivePictureSource {
+            picture_source_id: self.id,
+            size,
+        });
     }
 }
 
 impl Drop for RemoteLivePictureSource {
     fn drop(&mut self) {
-        self.client.unregister_live_picture_source();
+        self.client.unregister_live_picture_source(self.id);
         if self.client.is_open() {
             self.client.post(messages::DestroyLivePictureSource {
                 picture_source_id: self.id,

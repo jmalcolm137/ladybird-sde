@@ -45,7 +45,7 @@ GC::Ref<RemoteNavigable> RemoteNavigable::create(GC::Ref<Page> page, CrossProces
 }
 
 RemoteNavigable::RemoteNavigable(GC::Ref<Page> page, CrossProcessId id, GC::Ptr<Navigable> parent, ReplicatedNavigableState replicated_state)
-    : Navigable(page)
+    : Navigable(page, IsLocal::No)
     , m_replicated_state(move(replicated_state))
 {
     set_id(id);
@@ -139,22 +139,6 @@ Vector<GC::Root<Navigable>> RemoteNavigable::document_tree_child_navigables()
     return navigables;
 }
 
-Vector<GC::Root<Navigable>> RemoteNavigable::active_document_inclusive_descendant_navigables()
-{
-    // The navigable's subtree as the UI process replicates it: itself, then each child's inclusive descendants.
-    Vector<GC::Root<Navigable>> navigables;
-    navigables.append(*this);
-    for (auto& child : m_children)
-        navigables.extend(child->active_document_inclusive_descendant_navigables());
-    return navigables;
-}
-
-void RemoteNavigable::set_has_been_destroyed()
-{
-    m_has_been_destroyed = true;
-    DOM::Document::invalidate_full_activity();
-}
-
 void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
 {
     auto was_delaying_the_load_event_of_its_container = m_replicated_state.delays_the_load_event_of_its_container;
@@ -176,10 +160,8 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
     auto container = this->container();
     if (!container)
         return;
-    if (previous_compositor_context_id != m_replicated_state.compositor_context_id) {
-        container->publish_dom_paint_facts();
-        container->set_needs_repaint();
-    }
+    if (previous_compositor_context_id != m_replicated_state.compositor_context_id)
+        DOM::RustFFI::rust_html_content_navigable_changed(container.ptr());
     if (was_delaying_the_load_event_of_its_container != m_replicated_state.delays_the_load_event_of_its_container)
         container->document().schedule_html_parser_end_check();
     if (previous_natural_size != m_replicated_state.natural_size_of_active_document)
@@ -189,13 +171,13 @@ void RemoteNavigable::set_replicated_state(ReplicatedNavigableState state)
 void RemoteNavigable::give_natural_size_to_container()
 {
     if (auto container = this->container())
-        container->set_natural_size_of_content_document(m_replicated_state.natural_size_of_active_document);
+        set_natural_size_of_content_document(*container, m_replicated_state.natural_size_of_active_document);
 }
 
 ReplicatedContainerState RemoteNavigable::container_state() const
 {
     if (auto container = this->container())
-        return container->replicated_container_state();
+        return replicated_container_state(*container);
     return m_replicated_state.container;
 }
 
@@ -233,7 +215,7 @@ GC::Ptr<DOM::Node> RemoteNavigable::currently_focused_area()
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
-WebIDL::ExceptionOr<void> RemoteNavigable::continue_navigation_in_active_document_agent(PreparedNavigation navigation)
+void RemoteNavigable::continue_navigation_in_active_document_agent(PreparedNavigation navigation)
 {
     // 9. If the surrounding agent is equal to navigable's active document's relevant agent, then continue these
     //    steps. Otherwise, queue a global task on the navigation and traversal task source given navigable's active
@@ -242,13 +224,12 @@ WebIDL::ExceptionOr<void> RemoteNavigable::continue_navigation_in_active_documen
     //     process, which forwards it to that process.
     auto fetch_client = settings_object_of_fetch_client(navigation.source_snapshot_params->fetch_client);
     if (!fetch_client)
-        return {};
+        return;
     auto& source_document = as_if<HTML::Window>(fetch_client->global_object_impl())->associated_document();
     auto source_navigable = source_document.navigable();
     if (!source_navigable)
-        return {};
+        return;
     page().client().request_navigation_of_navigable(*this, *source_navigable, source_document, create_prepared_navigation_descriptor(navigation));
-    return {};
 }
 
 }

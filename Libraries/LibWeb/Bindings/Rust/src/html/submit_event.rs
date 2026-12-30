@@ -8,21 +8,19 @@
 
 //! SubmitEvent, https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submitevent
 
-use core::ffi::c_void;
-use core::mem::offset_of;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
+use libweb_rust::dom::event::EventRef;
+use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
-use crate::dom::event::{Event, EventInit};
+use crate::dom::event::inherits_event;
+use crate::dom::event::{AnyEvent, Event, EventInit};
 
 /// The dictionary SubmitEventInit of HTML/SubmitEvent.idl.
 pub(crate) struct SubmitEventInit {
@@ -38,25 +36,18 @@ pub(crate) struct SubmitEvent {
     submitter: Option<CppCell>,
 }
 
-impl Inherits<Event> for SubmitEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(SubmitEvent, Event, event);
 
 impl Wrappable for SubmitEvent {}
 
 impl SubmitEvent {
     fn create(
         vm: &Vm,
-        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         submitter: Option<CppCell>,
     ) -> Ref<SubmitEvent> {
-        let event = Event::new_at::<SubmitEvent>(time_stamp, event_name, event_init);
+        let event = Event::new::<SubmitEvent>(event_name, event_init);
         allocate(vm, |_| SubmitEvent { event, submitter })
     }
 
@@ -66,13 +57,7 @@ impl SubmitEvent {
         event_init_dict: SubmitEventInit,
     ) -> WebIdlResult<Ref<SubmitEvent>> {
         let submitter = event_init_dict.submitter.map(CppInterface::cell);
-        Ok(Self::create(
-            cx.vm(),
-            current_high_resolution_time(cx.realm()),
-            &r#type,
-            &event_init_dict.parent,
-            submitter,
-        ))
+        Ok(Self::create(cx.vm(), &r#type, &event_init_dict.parent, submitter))
     }
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-submitevent-submitter
@@ -81,23 +66,18 @@ impl SubmitEvent {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_submit_event_create(
-    time_stamp: f64,
-    r#type: LentUtf16FlyString<'_>,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
-    submitter: Option<&LentCppCell<cpp_class::Element>>,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
+/// See [`libweb_rust::dom::dispatch::EventHooks`].
+pub(crate) fn create_submit_event(submitter: Option<&NodeCell>) -> EventRef {
     let event_init = EventInit {
-        bubbles,
-        cancelable,
-        composed,
+        bubbles: true,
+        cancelable: true,
+        composed: false,
     };
-    let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let submitter = submitter.map(CppCell::from_lent);
-    let event = SubmitEvent::create(vm, time_stamp, &r#type, &event_init, submitter);
-    cell_into_abi(event)
+    let event = SubmitEvent::create(
+        Vm::of_this_thread(),
+        &ak::fly_string!("submit").into(),
+        &event_init,
+        submitter.map(CppCell::of_node),
+    );
+    AnyEvent::from(event).event_ref()
 }

@@ -8,7 +8,6 @@ add_executable(LadybirdEngine
     EngineServerInput.cpp
     EngineServerReports.cpp
     main.cpp
-    ../Qt/BookmarkStore.cpp
     ../Qt/SessionHistorySnapshotStorage.cpp
     ../Qt/SessionStore.cpp
 )

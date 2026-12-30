@@ -21,12 +21,12 @@ use ak::Utf16StringUnits;
 use libgc_api::Trace;
 
 use crate::dom::element_core::ELEMENT_EXTRA_HAS_SVG_REFLECTED_OBJECTS;
-use crate::dom::hooks::TokenListAttribute;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
+use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::stage::MainThread;
 
 /// The steps that an object runs after a change to the content attribute it reflects, given the start of its cell.
@@ -52,6 +52,8 @@ pub enum KeptObject {
     /// The DOMImplementation of a document.
     /// https://dom.spec.whatwg.org/#dom-document-implementation
     Implementation,
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#doc-history
+    History,
     /// The FragmentDirective of a document.
     /// https://wicg.github.io/scroll-to-text-fragment/#dom-document-fragmentdirective
     FragmentDirective,
@@ -61,12 +63,20 @@ pub enum KeptObject {
     /// The map of preloaded resources of a document.
     /// https://html.spec.whatwg.org/multipage/links.html#map-of-preloaded-resources
     MapOfPreloadedResources,
+    /// The responses that the requests of a document share while it loads.
+    SharedResponses,
     /// The CustomStateSet of an element.
     /// https://html.spec.whatwg.org/multipage/custom-elements.html#states-set
     CustomStateSet,
     /// The [[computedStyleMapCache]] internal slot of an element.
     /// https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemapcache-slot
     ComputedStyleMap,
+    /// The cached attr-associated elements objects of an element, by the content attribute they are for.
+    /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#cached-attr-associated-elements-object
+    CachedAttrAssociatedElementsObjects,
+    /// The DOMStringMap of an element.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-dataset
+    Dataset,
 }
 
 /// An object that a reflecting IDL attribute of an element returned, and the key it is kept under.

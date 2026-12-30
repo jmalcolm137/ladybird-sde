@@ -11,7 +11,9 @@ use super::pipeline::compute::RootFontInputs;
 use super::*;
 use crate::css::cascaded_properties::NO_PSEUDO_ELEMENT;
 use crate::css::computed_longhand_table::IN_DISPLAY_NONE_SUBTREE;
+use crate::css::computed_value_types::{AnimationValues, ComputedStyleValueHandle};
 use crate::css::computed_value_views::QuoteTransfer;
+use crate::css::table_group_builder::group_index::ANIMATION;
 use animations::DeclarationScope;
 pub(crate) use demand::{PendingDemandInput, RecordDemand, RecordDemandAnswer};
 
@@ -225,31 +227,7 @@ impl RetainedState {
     /// in the animation group, beside the `transition-*` ones: a group that moved with only
     /// transitions in it decides a plan that changes nothing.
     fn animation_declarations_moved(&self, old: u64, new: u64) -> bool {
-        use crate::css::computed_value_types::{AnimationValues, ComputedStyleValueHandle};
-        use crate::css::table_group_builder::group_index::ANIMATION;
-        if old == new {
-            return false;
-        }
-        let animation_group = |record| {
-            self.computed_group_sets
-                .style_record_payloads(record)
-                .map(|payloads| payloads[ANIMATION].as_ptr())
-        };
-        let (old_group, new_group) = (animation_group(old), animation_group(new));
-        if old_group == new_group {
-            return false;
-        }
-        let (Some(old_group), Some(new_group)) = (old_group, new_group) else {
-            return true;
-        };
-        // SAFETY: A live record's animation group payload is an `AnimationValues`.
-        let (old_values, new_values) = unsafe {
-            (
-                &*old_group.cast::<AnimationValues>(),
-                &*new_group.cast::<AnimationValues>(),
-            )
-        };
-        fn declarations(values: &AnimationValues) -> [&ComputedStyleValueHandle; 16] {
+        self.animation_group_declarations_moved(old, new, |values| {
             [
                 &values.animation_name,
                 &values.animation_composition,
@@ -268,15 +246,31 @@ impl RetainedState {
                 &values.view_timeline_axis,
                 &values.view_timeline_inset,
             ]
-        }
-        declarations(old_values) != declarations(new_values)
+        })
     }
 
     /// Whether moving an element from the `old` record to the `new` one moves the `transition-*`
     /// longhands declaring its transitions.
     pub(super) fn transition_declarations_moved(&self, old: u64, new: u64) -> bool {
-        use crate::css::computed_value_types::{AnimationValues, ComputedStyleValueHandle};
-        use crate::css::table_group_builder::group_index::ANIMATION;
+        self.animation_group_declarations_moved(old, new, |values| {
+            [
+                &values.transition_property,
+                &values.transition_duration,
+                &values.transition_timing_function,
+                &values.transition_delay,
+                &values.transition_behavior,
+            ]
+        })
+    }
+
+    /// Whether moving an element from the `old` record to the `new` one moves the longhands of the
+    /// animation group that `declarations` names.
+    fn animation_group_declarations_moved<const N: usize>(
+        &self,
+        old: u64,
+        new: u64,
+        declarations: impl Fn(&AnimationValues) -> [&ComputedStyleValueHandle; N],
+    ) -> bool {
         if old == new {
             return false;
         }
@@ -299,15 +293,6 @@ impl RetainedState {
                 &*new_group.cast::<AnimationValues>(),
             )
         };
-        fn declarations(values: &AnimationValues) -> [&ComputedStyleValueHandle; 5] {
-            [
-                &values.transition_property,
-                &values.transition_duration,
-                &values.transition_timing_function,
-                &values.transition_delay,
-                &values.transition_behavior,
-            ]
-        }
         declarations(old_values) != declarations(new_values)
     }
 
@@ -356,7 +341,7 @@ impl RetainedState {
         let Some(root_inputs) = self.root_font_inputs_from_record(record) else {
             return;
         };
-        root_inputs.apply_to(&mut self.document_style_computation_inputs);
+        self.document_fonts.root = root_inputs;
     }
 
     /// Whether no record the style engine holds may change a counter or the quote depth, which no element then does.
@@ -486,6 +471,24 @@ impl RetainedState {
     #[must_use]
     pub(crate) fn has_published_first_letter_style(&self, node: StyleNodeID) -> bool {
         self.published_pseudo_record(node, pseudo_kind::FIRST_LETTER).is_some()
+    }
+
+    /// Whether the element holding `style_record` matches rules for `::first-line`.
+    pub(crate) fn style_record_matches_first_line_rules(&self, style_record: u64) -> bool {
+        self.host_record(style_record)
+            .is_some_and(|record| record.matches_first_line_rules())
+    }
+
+    /// Whether `style_record` takes the value of a property that is not inherited by default from its parent.
+    pub(crate) fn style_record_reads_parent_reset_values(&self, style_record: u64) -> bool {
+        self.host_record(style_record)
+            .is_some_and(|record| record.rare().reads.parent_reset_groups != 0)
+    }
+
+    /// Whether `style_record` is a sample of the animations of what holds it.
+    pub(crate) fn style_record_shows_animations(&self, style_record: u64) -> bool {
+        self.style_record_view(style_record)
+            .is_some_and(|view| view.animated_overlay.is_some())
     }
 
     /// Whether publishing sampled custom properties requires another style computation.
@@ -1023,7 +1026,7 @@ impl StyleEngine {
 impl RetainedState {
     /// The resolution of `request`: the one the cache holds, or, on a thread of a pass that resolves as it goes, one of
     /// the pass.
-    pub(super) fn resolved_font(&self, request: bridge::FfiFontResolutionRequest) -> Option<bridge::FfiResolvedFont> {
+    pub(super) fn resolved_font(&self, request: bridge::FontResolutionRequest) -> Option<bridge::ResolvedFont> {
         self.font_resolution
             .as_ref()
             .and_then(|resolutions| resolutions.lookup(request))

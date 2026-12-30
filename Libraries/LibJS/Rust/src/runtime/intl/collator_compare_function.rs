@@ -4,14 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-use core::ops::Deref;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::common_property_names::NAMES;
@@ -31,7 +29,7 @@ use crate::utf16::Utf16View;
 #[derive(Trace)]
 pub struct CollatorCompareFunction {
     base: NativeFunction,
-    collator: Cell<Gc<Collator>>, // [[Collator]]
+    collator: RecordedCell<Gc<Collator>>, // [[Collator]]
 }
 
 static COLLATOR_COMPARE_FUNCTION_VIRTUAL_METHODS: NativeFunctionMethods = NativeFunctionMethods {
@@ -52,30 +50,17 @@ define_cell!(
     methods: COLLATOR_COMPARE_FUNCTION_METHODS
 );
 
-impl Deref for CollatorCompareFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 impl CollatorCompareFunction {
     pub fn create(vm: &Vm, realm: Gc<Realm>, collator: Gc<Collator>) -> Gc<CollatorCompareFunction> {
         realm.create_object(vm, |_| CollatorCompareFunction {
             base: NativeFunction::new_with_prototype(vm, Self::CLASS, realm, realm.function_prototype(), None),
-            collator: Cell::new(collator),
+            collator: RecordedCell::new(collator),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         (NATIVE_FUNCTION_METHODS.initialize)(object, vm, realm);
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 2);
         object.define_direct_property(
             vm,
             &NAMES.name,

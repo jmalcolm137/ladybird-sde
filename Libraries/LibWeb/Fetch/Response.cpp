@@ -5,11 +5,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibFetch/ServiceWorker/FetchEventTypes.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Response.h>
 #include <LibWeb/Fetch/RustFFI.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 // The responses of Bindings/Rust/src/fetch/response.rs are records of libfetch_rust. These build the responses of the
 // C++ fetch engine from them, and read them back from those responses.
@@ -28,13 +31,17 @@ ResponseView* web_fetch_response_materialize(FFI::FfiResponse const*, Infrastruc
 void web_fetch_response_describe(ResponseView*, void* response, void (*on_response)(void*, FFI::FfiResponse const*, Infrastructure::Body*));
 Infrastructure::Body* web_fetch_response_body(ResponseView*);
 bool web_fetch_response_body_length(ResponseView*, u64* out_length);
+bool web_fetch_response_is_blocked_by_cross_origin_resource_policy(ResponseView const*, HTML::EnvironmentSettingsObject const*);
 bool web_fetch_response_body_source(ResponseView*, void* bytes, void (*on_bytes)(void* bytes, ReadonlyBytes));
 
 // Declared in Bindings/Rust/src/fetch/infrastructure/http/responses.rs.
 Infrastructure::Response* web_fetch_response_record_clone(ResponseView const*);
+Infrastructure::Response* web_fetch_response_record_clone_record(Infrastructure::Response const*);
 Infrastructure::Response* web_fetch_response_record_create_network_error(FlatPtr message);
 void web_fetch_response_record_set_unsafe_body(Infrastructure::Response*, Core::ImmutableBytes const*);
 void web_fetch_immutable_bytes(Core::ImmutableBytes const&, ReadonlyBytes& out_bytes);
+Core::ImmutableBytes* web_fetch_immutable_bytes_create(Core::ImmutableBytes const&);
+void web_fetch_immutable_bytes_destroy(Core::ImmutableBytes*);
 bool web_fetch_response_record_is_network_error(Infrastructure::Response const*);
 void web_fetch_response_record_ref(Infrastructure::Response const*);
 void web_fetch_response_record_unref(Infrastructure::Response const*);
@@ -197,9 +204,20 @@ bool web_fetch_response_body_source(ResponseView* response, void* bytes, void (*
     return true;
 }
 
+// https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check
+bool web_fetch_response_is_blocked_by_cross_origin_resource_policy(ResponseView const* response, HTML::EnvironmentSettingsObject const* settings_object)
+{
+    return Fetching::cross_origin_resource_policy_check(settings_object->origin(), settings_object->policy_container()->embedder_policy, *response->record()) == Infrastructure::RequestOrResponseBlocking::Blocked;
+}
+
 Infrastructure::Response* web_fetch_response_record_clone(ResponseView const* response)
 {
     return &response->record()->clone().leak_ref();
+}
+
+Infrastructure::Response* web_fetch_response_record_clone_record(Infrastructure::Response const* response)
+{
+    return &response->clone().leak_ref();
 }
 
 Infrastructure::Response* web_fetch_response_record_create_network_error(FlatPtr message)
@@ -215,6 +233,16 @@ void web_fetch_response_record_set_unsafe_body(Infrastructure::Response* respons
 void web_fetch_immutable_bytes(Core::ImmutableBytes const& immutable_bytes, ReadonlyBytes& out_bytes)
 {
     out_bytes = immutable_bytes.bytes();
+}
+
+Core::ImmutableBytes* web_fetch_immutable_bytes_create(Core::ImmutableBytes const& immutable_bytes)
+{
+    return new Core::ImmutableBytes(immutable_bytes);
+}
+
+void web_fetch_immutable_bytes_destroy(Core::ImmutableBytes* immutable_bytes)
+{
+    delete immutable_bytes;
 }
 
 bool web_fetch_response_record_is_network_error(Infrastructure::Response const* response)

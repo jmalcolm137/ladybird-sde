@@ -321,6 +321,7 @@ fn initialize_or_set_dynamic_binding(
         let index = cache.get().get().index as usize;
         match initialization_mode {
             BindingInitializationMode::Initialize => {
+                cached_environment.note_layout_binding_assignment(vm, index);
                 cached_environment.initialize_binding_direct(vm, index, value, InitializeBindingHint::Normal)?;
             }
             BindingInitializationMode::Set => {
@@ -635,7 +636,7 @@ pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op
                 PropertyLookupPhase::OwnProperty,
             )
         );
-        if !success && strict == Strict::Yes {
+        if !success.succeeded() && strict == Strict::Yes {
             let property_or_error = binding_object.internal_get_own_property(vm, &identifier_key);
             if let Ok(property) = property_or_error
                 && let Some(property) = property

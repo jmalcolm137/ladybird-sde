@@ -4,10 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use ak::Utf16FlyString;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -19,24 +15,11 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::iterator::create_iterator_result_object;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::promise_capability::{IntrinsicPromiseCapability, try_or_reject};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 
-/// %AsyncGeneratorPrototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct AsyncGeneratorPrototype {
-    base: Object,
-}
-
-define_object_class!(AsyncGeneratorPrototype, extends: [Object], methods: {
-    initialize: AsyncGeneratorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(AsyncGeneratorPrototype, prototype: |_, realm| realm.intrinsics().async_iterator_prototype());
 
 // 27.6.3.3 AsyncGeneratorValidate ( generator, generatorBrand ), https://tc39.es/ecma262/#sec-asyncgeneratorvalidate
 fn async_generator_validate(
@@ -73,58 +56,19 @@ fn async_generator_validate(
 
 impl AsyncGeneratorPrototype {
     // 27.6.1 Properties of the AsyncGenerator Prototype Object, https://tc39.es/ecma262/#sec-properties-of-asyncgenerator-prototype
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<AsyncGeneratorPrototype> {
-        realm.create_prototype_object(vm, |_| AsyncGeneratorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.intrinsics().async_iterator_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &NAMES.next,
-            raw_native!(AsyncGeneratorPrototype::next),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &NAMES.return_,
-            raw_native!(AsyncGeneratorPrototype::return_),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &NAMES.throw_,
-            raw_native!(AsyncGeneratorPrototype::throw_),
-            1,
-            attr,
-            None,
+            &[
+                (&NAMES.next, raw_native!(AsyncGeneratorPrototype::next), 1),
+                (&NAMES.return_, raw_native!(AsyncGeneratorPrototype::return_), 1),
+                (&NAMES.throw_, raw_native!(AsyncGeneratorPrototype::throw_), 1),
+            ],
         );
 
         // 27.6.1.5 AsyncGenerator.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-asyncgenerator-prototype-tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("AsyncGenerator"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "AsyncGenerator");
     }
 
     // 27.6.1.2 AsyncGenerator.prototype.next ( value ), https://tc39.es/ecma262/#sec-asyncgenerator-prototype-next

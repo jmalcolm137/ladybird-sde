@@ -114,7 +114,7 @@ void Detail::rendering_pending_document_changed(DOM::Document const& document)
     auto& page_stats = pages.ensure(page);
     stats.pending_page = page;
     page_stats.documents.set(document);
-    stats.displayed = navigable->is_local_root() || (navigable->container() && navigable->container()->stats_displayed());
+    stats.displayed = navigable->is_local_root() || (navigable->container() && DOM::RustFFI::rust_html_navigable_container_stats_displayed(navigable->container().ptr()));
     pending_changed(page);
     Detail::set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
     Detail::set_rendering_pending(document, RenderingPendingReason::DocumentLoads, document.readiness() != HTML::DocumentReadyState::Complete);
@@ -308,6 +308,22 @@ void Detail::end_rendering_pending_task()
     VERIFY(s_pending_stats && s_pending_stats->task_depth);
     --s_pending_stats->task_depth;
     flush_rendering_pending();
+}
+
+// Called by Bindings/Rust/src/html/shared_resource_request.rs, whose requests are the tokens.
+extern "C" {
+void web_page_begin_rendering_pending_image_decode(GC::Cell const* request, DOM::Document const& document);
+void web_page_end_rendering_pending_operation(GC::Cell const* request);
+}
+
+void web_page_begin_rendering_pending_image_decode(GC::Cell const* request, DOM::Document const& document)
+{
+    begin_rendering_pending_operation(request, document, RenderingPendingReason::ImageDecodes);
+}
+
+void web_page_end_rendering_pending_operation(GC::Cell const* request)
+{
+    end_rendering_pending_operation(request);
 }
 
 }

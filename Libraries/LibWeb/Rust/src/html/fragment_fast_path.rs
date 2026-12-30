@@ -12,9 +12,10 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use ak::Utf16StringUnits;
 use ak::Utf16View;
-use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
+use libweb_html_tokenizer::fragment::FragmentStringKind;
 use libweb_html_tokenizer::fragment::RustFfiHtmlFragmentOperationKind;
 use libweb_html_tokenizer::fragment::ScannedFragment;
+use libweb_html_tokenizer::tokenizer::decode_character_references_in_view;
 
 use crate::dom::attributes::ParserAttribute;
 use crate::dom::attributes::RepeatedAttributes;
@@ -24,17 +25,17 @@ use crate::dom::element_factory::ElementRegistry;
 use crate::dom::element_factory::create_an_uncustomized_element;
 use crate::dom::element_factory::create_element_in_html_namespace;
 use crate::dom::element_interface::html_element_interface;
+use crate::dom::element_objects::ElementConstructor;
 use crate::dom::insert::insert;
 use crate::dom::insert::parser_insert;
 use crate::dom::links::append_new_child_for_parser;
 use crate::dom::links::append_new_text_for_parser;
 use crate::dom::links::finish_element_for_parser;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_HAS_MUTATION_LISTENER;
-use crate::dom::node_core::DOCUMENT_IS_HTML_DOCUMENT;
+use crate::dom::node_objects::ParserAllocations;
 use crate::dom::node_objects::create_document_fragment;
-use crate::dom::node_objects::create_text;
+use crate::dom::node_objects::create_text_for_parser;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name;
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -47,19 +48,13 @@ use crate::dom::strings::units_contain_ascii;
 use crate::html::form_controls::is_resettable_html_element_class;
 use crate::html::form_controls::run_reset_algorithm_of_new_element;
 use crate::html::parser::insert_node_for_parser;
-use crate::html::parser::utf16_view_from_ffi;
+use crate::html::parser::{set_document_encoding, set_document_mode};
 use crate::html::text_control::INPUT_PARSER_IS_APPENDING_ATTRIBUTES;
 use crate::html::text_control::text_control_core;
 use crate::html::the_end::run_the_end_without_an_html_parser;
 use crate::namespace;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
-
-unsafe extern "C" {
-    /// Sets the encoding of `document` to UTF-8, its source to `source`, and its mode to "quirks".
-    fn web_html_fragment_fast_path_begin_document(document: &NodeCell, source: RustFfiHtmlUtf16View);
-}
+use libweb_html_tokenizer::parser::RustFfiHtmlQuirksMode;
 
 /// The interned string with the code units of `input` in `start..start + length`, which are lowercase ASCII letters,
 /// digits and hyphens.
@@ -198,9 +193,10 @@ fn make_string(input: Utf16View<'_>, start: u32, length: u32, is_ascii: bool) ->
 }
 
 /// What making the elements of a tag name of the fragment takes.
-struct TagInterface {
+struct TagInterface<'a> {
     qualified_name: NonNull<QualifiedNameImpl>,
-    interface: NodeClassId,
+    constructor: ElementConstructor<'a>,
+    is_input: bool,
     resettable: bool,
     repeated_attributes: Option<RepeatedAttributes>,
 }
@@ -236,14 +232,32 @@ fn build(
     // NB: The list keeps every open element alive, directly or through an ancestor. The parent links
     //     we set as we go are also the stack of open elements.
     let mut parent = initial_parent;
+    let allocations = ParserAllocations::new(&document);
 
     let mut recent_long_strings = RecentLongStrings::default();
-    let mut find_or_make_string = |start: u32, length: u32, is_ascii: bool| match input {
-        Utf16View::Latin1(units) => recent_long_strings
-            .find_or_make(&units[start as usize..(start + length) as usize], || {
-                make_string(input, start, length, is_ascii)
-            }),
-        Utf16View::Utf16(_) => make_string(input, start, length, is_ascii),
+    let mut find_or_make_string = |start: u32, length: u32, kind: FragmentStringKind| {
+        let is_ascii = match kind {
+            FragmentStringKind::WithCharacterReferences(context) => {
+                let source = input.slice(start as usize..(start + length) as usize);
+                let decoded = decode_character_references_in_view(source, context)
+                    .expect("the scanner found an ampersand in this string");
+                return Utf16String::from_utf16(&decoded);
+            }
+            FragmentStringKind::NewlineThenSpaces
+                if length > 1 && (length as usize) < NEWLINE_THEN_SPACES_TABLE_SIZE =>
+            {
+                return newline_then_spaces_string(length as usize);
+            }
+            FragmentStringKind::Ascii | FragmentStringKind::NewlineThenSpaces => true,
+            FragmentStringKind::NonAscii => false,
+        };
+        match input {
+            Utf16View::Latin1(units) => recent_long_strings
+                .find_or_make(&units[start as usize..(start + length) as usize], || {
+                    make_string(input, start, length, is_ascii)
+                }),
+            Utf16View::Utf16(_) => make_string(input, start, length, is_ascii),
+        }
     };
 
     // OPTIMIZATION: Markup repeats a few attribute names, so the qualified name of each one is found once.
@@ -269,7 +283,8 @@ fn build(
         let interface = html_element_interface(local_name);
         tag_interfaces.push(TagInterface {
             qualified_name,
-            interface,
+            constructor: ElementConstructor::for_parser(interface, &allocations),
+            is_input: interface == NodeClassId::HTMLInputElement,
             resettable: is_resettable_html_element_class(interface),
             repeated_attributes: None,
         });
@@ -283,11 +298,11 @@ fn build(
                 // SAFETY: The name is held.
                 let name = unsafe { tag_interface.qualified_name.as_ref() };
                 let element =
-                    create_an_uncustomized_element(main_thread, document, tag_interface.interface, name, registry);
+                    create_an_uncustomized_element(main_thread, document, tag_interface.constructor, name, registry);
                 if operation.length > 0 {
                     // OPTIMIZATION: An input element leaves the steps for its checked and value attributes to the reset
                     //               algorithm, which runs below. The scanner only takes the Text and Checkbox states.
-                    let is_input = tag_interface.interface == NodeClassId::HTMLInputElement;
+                    let is_input = tag_interface.is_input;
                     if is_input {
                         text_control_core(&element).set(INPUT_PARSER_IS_APPENDING_ATTRIBUTES, true);
                     }
@@ -304,7 +319,7 @@ fn build(
                             let value = find_or_make_string(
                                 attribute.value_start,
                                 attribute.value_length,
-                                attribute.value_is_ascii,
+                                attribute.value_kind,
                             );
                             let name = (attribute.name_start, attribute.name_length);
                             let known = known_attribute_names
@@ -378,23 +393,12 @@ fn build(
                 parent = Some(element);
                 close_count += usize::from(is_void);
             }
-            RustFfiHtmlFragmentOperationKind::AppendText {
-                is_ascii,
-                is_newline_then_spaces,
-            } => {
-                // NB: The scanner marks a run of a newline followed by spaces, so the text is not compared with one here.
-                let data = if is_newline_then_spaces
-                    && operation.length > 1
-                    && (operation.length as usize) < NEWLINE_THEN_SPACES_TABLE_SIZE
-                {
-                    newline_then_spaces_string(operation.length as usize)
-                } else {
-                    find_or_make_string(operation.start, operation.length, is_ascii)
-                };
+            RustFfiHtmlFragmentOperationKind::AppendText(kind) => {
+                let data = find_or_make_string(operation.start, operation.length, kind);
                 // OPTIMIZATION: Text in an element is made and appended to it in one step.
                 match parent {
-                    None => top_level_nodes.push(create_text(main_thread, document, data)),
-                    Some(parent) => append_new_text_for_parser(main_thread, parent, data),
+                    None => top_level_nodes.push(create_text_for_parser(main_thread, &allocations, data)),
+                    Some(parent) => append_new_text_for_parser(main_thread, &allocations, parent, data),
                 }
             }
         }
@@ -412,6 +416,7 @@ fn build(
     for known in known_attribute_names {
         release_qualified_name(main_thread, known.qualified_name);
     }
+    allocations.finish(main_thread);
 }
 
 fn can_parse_in_context(context: NodeRef) -> bool {
@@ -420,7 +425,7 @@ fn can_parse_in_context(context: NodeRef) -> bool {
     };
     let name = element.qualified_name();
     if name.namespace().map(FlyStringField::raw_identity) != Some(namespace::HTML.raw_identity())
-        || context.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT == 0
+        || !context.document_core().is_html_document()
     {
         return false;
     }
@@ -519,7 +524,9 @@ fn without_leading_whitespace(input: Utf16View<'_>) -> Utf16View<'_> {
     }
 }
 
-fn try_parse_document(main_thread: &mut MainThread<'_>, document: NodeRef, input: Utf16View<'_>) -> bool {
+/// Parses `document` from `input`, whose content must be in the subset of in-body markup that the fragment fast path
+/// takes, without a parser, then runs "the end". Gives false, having changed nothing, for other markup.
+pub(crate) fn try_parse_document(main_thread: &mut MainThread<'_>, document: NodeRef, input: Utf16View<'_>) -> bool {
     // OPTIMIZATION: Markup without a doctype whose content is in the fragment fast path's subset of in-body markup,
     //               such as a template given to DOMParser, gets the same document as from the tree builder: the
     //               document is in quirks mode, leading whitespace is dropped, and an html element holds an empty head
@@ -528,7 +535,7 @@ fn try_parse_document(main_thread: &mut MainThread<'_>, document: NodeRef, input
     //               No parser is created, so the input is not copied into a tokenizer that would keep it for as
     //               long as the document keeps its parser.
     //               Nothing can observe the difference, since no script runs while the document is parsed.
-    if document.first_child().is_some() || document.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT == 0 {
+    if document.first_child().is_some() || !document.document_core().is_html_document() {
         return false;
     }
 
@@ -540,13 +547,17 @@ fn try_parse_document(main_thread: &mut MainThread<'_>, document: NodeRef, input
     // NB: The tree builder drops whitespace before the html element, and leaves carriage returns to the scanner,
     //     which rejects them.
     let content = without_leading_whitespace(input);
+    // NB: A leading character reference could itself produce whitespace that the tree builder would drop.
+    if content.starts_with(Utf16View::Latin1(b"&")) {
+        return false;
+    }
     let Some(fragment) = ScannedFragment::scan(content) else {
         return false;
     };
 
     // NB: These are what creating the parser for a decoded string and running it would have set.
-    // SAFETY: The document is live, and the input lives for the call.
-    unsafe { web_html_fragment_fast_path_begin_document(document.cell(), input.into()) };
+    set_document_encoding(document, "UTF-8");
+    set_document_mode(main_thread, document, RustFfiHtmlQuirksMode::Yes);
 
     let insert_html_element = |main_thread: &mut MainThread<'_>, parent: NodeRef, local_name: &str| {
         let local_name = ak::Utf16FlyString::from_utf8(local_name);
@@ -571,19 +582,4 @@ fn try_parse_document(main_thread: &mut MainThread<'_>, document: NodeRef, input
 
     run_the_end_without_an_html_parser(document.cell());
     true
-}
-
-/// Parses `document` from `input`, whose content must be in the subset of in-body markup that the fragment fast path
-/// takes, without a parser, then runs "the end". Gives false, having changed nothing, for other markup.
-///
-/// # Safety
-///
-/// `document` must be a live document, `input` must name as many live code units as its length says, and the call must
-/// be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_try_parse_document_fast(document: &NodeCell, input: RustFfiHtmlUtf16View) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    // SAFETY: Guaranteed by the caller.
-    try_parse_document(&mut main_thread, document, unsafe { utf16_view_from_ffi(input) })
 }

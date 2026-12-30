@@ -10,12 +10,12 @@
 use crate::host::WebContentClientId;
 use crate::surfaces::painting_surface::PaintingSurface;
 use ak::time::MonotonicTime;
+use libcompositing_rust::display_list::IntoBytes;
 use libcompositing_rust::display_list::builder::{DisplayListBuilder, HEADER_SIZE, PendingInlineClip};
 use libcompositing_rust::display_list::commands::{
-    ContextRef, DisplayListCommand, DisplayListDataSpan, DisplayListGlyph, DisplayListPaintStyle, DrawGlyphRun,
-    FillPath, FillRect, FontResourceId, OptionalFloatRect, PathPaintKind, ReplayLayer, StrokePath,
+    ContextRef, DisplayListCommand, DisplayListDataSpan, DisplayListGlyph, DrawGlyphRun, FillPath, FillRect,
+    FontResourceId, FontSmoothing, OptionalFloatRect, PathPaint, ReplayLayer, StrokePath,
 };
-use libcompositing_rust::display_list::ffi_bytes::FfiBytes;
 use libcompositing_rust::display_list::replay::{
     RecordsContext, ReplayCanvas, ReplayFrame, ReplayPainter, replay_records,
 };
@@ -32,11 +32,11 @@ use libcompositing_rust::overlays::{
     scaled_overlay_length,
 };
 use libcompositing_rust::scrolling::overlay_fade::OverlayFade;
-use libcompositing_rust::visual_context::{TransformData, TransformDataRole, VisualContextTree};
+use libcompositing_rust::visual_context::VisualContextTree;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
-    CapStyle, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize,
-    GlyphRunOrientation, IntRect, IntSize, JoinStyle, ShouldAntiAlias, WindingRule, enclosing_int_rect,
+    CapStyle, Color, CompositingAndBlendingOperator, FloatPoint, FloatRect, FloatSize, GlyphRunOrientation, IntRect,
+    IntSize, JoinStyle, ShouldAntiAlias, WindingRule, enclosing_int_rect,
 };
 use libipc_rust::wire::Utf8String;
 use std::borrow::Cow;
@@ -316,16 +316,7 @@ pub struct OverlayPicture {
 
 thread_local! {
     // The overlays are recorded in the space of the viewport, which no node of a tree transforms.
-    static OVERLAY_TREE: VisualContextTree = VisualContextTree::create(TransformData {
-        matrix: FloatMatrix4x4::identity(),
-        origin: FloatPoint::default(),
-        sorting_context_root_index: None,
-        flattens_inherited_transform: false,
-        role: TransformDataRole::CssTransform,
-        synthetic_plane: false,
-        establishes_sorting_context: false,
-        bounds: FloatRect::default(),
-    });
+    static OVERLAY_TREE: VisualContextTree = VisualContextTree::create_identity();
 }
 
 /// Records drawn over a frame in the space of the viewport, as the overlays of the browser are.
@@ -536,9 +527,7 @@ impl OverlayRecorder<'_> {
                 path_bounding_rect,
                 path_data,
                 opacity: 1.0,
-                paint_kind: PathPaintKind::Color,
-                color,
-                paint_style: DisplayListPaintStyle::default(),
+                paint: PathPaint::with_color(color),
                 winding_rule: WindingRule::Nonzero,
                 should_anti_alias: ShouldAntiAlias::Yes,
             },
@@ -563,9 +552,7 @@ impl OverlayRecorder<'_> {
                 path_bounding_rect,
                 path_data,
                 opacity: 1.0,
-                paint_kind: PathPaintKind::Color,
-                color,
-                paint_style: DisplayListPaintStyle::default(),
+                paint: PathPaint::with_color(color),
                 thickness,
                 should_anti_alias: ShouldAntiAlias::Yes,
             },
@@ -589,13 +576,8 @@ impl OverlayRecorder<'_> {
                 glyph_id: *glyph_id,
             })
             .collect();
-        let mut glyph_bytes = vec![0u8; glyphs.len() * std::mem::size_of::<DisplayListGlyph>()];
-        for (index, glyph) in glyphs.iter().enumerate() {
-            let start = index * std::mem::size_of::<DisplayListGlyph>();
-            glyph.write_ffi_bytes(&mut glyph_bytes[start..start + std::mem::size_of::<DisplayListGlyph>()]);
-        }
         let (glyph_span, inline_data) =
-            self.data_after_command::<DrawGlyphRun>(&glyph_bytes, std::mem::align_of::<DisplayListGlyph>());
+            self.data_after_command::<DrawGlyphRun>(glyphs.as_bytes(), std::mem::align_of::<DisplayListGlyph>());
         let rect = enclosing_int_rect(FloatRect::new(
             baseline_origin.x,
             baseline_origin.y + label.ascent,
@@ -612,9 +594,10 @@ impl OverlayRecorder<'_> {
                 glyph_bounding_rect: rect,
                 translation: FloatPoint::default(),
                 scale,
+                horizontal_scale: 1.0,
                 color,
                 orientation: GlyphRunOrientation::Horizontal,
-                font_smoothing: 0,
+                font_smoothing: FontSmoothing::Auto,
             },
             &inline_data,
         );

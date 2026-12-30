@@ -17,18 +17,15 @@ use super::mutation_observers::queue_a_tree_mutation_record;
 use super::node::NodeCell;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
-use super::node_ref::RawNullableNodeRef;
 use super::pre_insert::ChildrenToExclude;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::ensure_pre_insert_validity_of;
 use super::remove::DescendantRemoval;
 use super::remove::remove;
 use super::remove::remove_all_children_with_steps;
-use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
+use crate::dom::entry_node::EntryNode;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// https://dom.spec.whatwg.org/#concept-node-replace
 ///
@@ -205,36 +202,14 @@ pub(crate) fn replace_all_with_nodes(
 
 /// Replaces `child` with `node` within `parent`, for DOM::Node, and answers which DOMException to throw if it throws
 /// one.
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_replace(parent: &NodeCell, node: &NodeCell, child: &NodeCell) -> PreInsertValidity {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let reference = |cell| unsafe { NodeRef::from_cell(cell, &main_thread) };
-    let (parent, node, child) = (reference(parent), reference(node), reference(child));
+pub extern "C" fn rust_dom_replace(parent: EntryNode<'_>, node: &NodeCell, child: &NodeCell) -> PreInsertValidity {
+    let (mut main_thread, parent) = parent.enter();
+    let node = NodeRef::from_cell(node, &main_thread);
+    let child = NodeRef::from_cell(child, &main_thread);
     // 8. Let nodes be node’s children if node is a DocumentFragment node; otherwise « node ».
     // NB: Collected before step 1, see replace().
     with_nodes_to_insert(&mut main_thread, node, None, |main_thread, nodes| {
         replace(main_thread, child, node, parent, nodes)
     })
-}
-
-/// Replaces all of `parent`'s children with `node`, or with nothing where it is null, for DOM::Node. `list` holds the
-/// lists of steps 1 to 4.
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, `list` the core of an empty DOM::RootedNodeList that lives for the
-/// call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_replace_all(parent: &NodeCell, node: RawNullableNodeRef, list: &RootedNodeListCore) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, parent) = unsafe { main_thread_and_node(parent) };
-    // SAFETY: The list lives for the call, and only this code uses it.
-    let mut list = unsafe { RootedNodes::from_core(list) };
-    replace_all_collecting(&mut main_thread, node.into(), parent, &mut list);
 }

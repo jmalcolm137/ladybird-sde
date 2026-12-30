@@ -14,7 +14,7 @@ use libjs_rust::api::{MarkedVec, Trace, Vm};
 
 use super::speech_synthesis_voice::SpeechSynthesisVoice;
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 
@@ -30,12 +30,6 @@ pub(crate) struct SpeechSynthesis {
 impl Wrappable for SpeechSynthesis {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for SpeechSynthesis {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

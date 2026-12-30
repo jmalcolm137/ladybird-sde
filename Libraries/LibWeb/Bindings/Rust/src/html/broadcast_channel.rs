@@ -19,7 +19,7 @@ use libjs_rust::api::{
 use liburl_rust::origin::Origin;
 
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, EventListenerListChanged};
 use crate::bindings::global_object::{
     relevant_global_object, window_from_global_object, worker_global_scope_from_global_object,
 };
@@ -89,12 +89,6 @@ impl Wrappable for BroadcastChannel {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for BroadcastChannel {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -225,9 +219,9 @@ impl BroadcastChannel {
 
         // 2. If this's closed flag is true, then throw an "InvalidStateError" DOMException.
         if this.closed_flag.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"BroadcastChannel.postMessage() on a closed channel"),
+                "BroadcastChannel.postMessage() on a closed channel",
             ));
         }
 
@@ -319,7 +313,6 @@ impl BroadcastChannel {
                 //    origin initialized to sourceOrigin, and then abort these steps.
                 let event = MessageEvent::create(
                     vm,
-                    target_realm,
                     &Utf16String::from_utf8("messageerror"),
                     MessageEventInit::new(vm),
                     Some(message.source_origin.clone()),
@@ -334,7 +327,6 @@ impl BroadcastChannel {
             event_init.data = data.into();
             let event = MessageEvent::create(
                 vm,
-                target_realm,
                 &Utf16String::from_utf8("message"),
                 event_init,
                 Some(message.source_origin.clone()),

@@ -35,7 +35,7 @@ impl Metric {
 }
 
 unsafe extern "C" {
-    fn replay_usable_size(pointer: *const c_void) -> usize;
+    fn replay_usable_size(pointer: *const c_void, requested_size: usize) -> usize;
 }
 
 // Count references to each page spanned by a live allocation. Pages can
@@ -80,19 +80,19 @@ pub(super) fn fragmentation(requests: &[Request], end_ns: u64, slots: &mut Slots
     let mut slack = Metric::default();
     for (index, &request) in requests.iter().enumerate() {
         let slot = request.slot as usize;
-        if request.operation != Operation::Collect {
+        if !matches!(request.operation, Operation::Collect { .. }) {
             let old = slots.0[slot];
             if !old.is_null() {
                 // SAFETY: Look up the old capacity before realloc or free can invalidate this slot.
-                let capacity = unsafe { replay_usable_size(old) };
+                let capacity = unsafe { replay_usable_size(old, sizes[slot]) };
                 coverage.update(old.addr(), sizes[slot], capacity, page_size, false);
             }
         }
         slots.perform(request, page_size)?;
-        if !matches!(request.operation, Operation::Free | Operation::Collect) {
+        if !matches!(request.operation, Operation::Free | Operation::Collect { .. }) {
             let pointer = slots.0[slot];
             // SAFETY: The successful request just installed a live pointer.
-            let capacity = unsafe { replay_usable_size(pointer) };
+            let capacity = unsafe { replay_usable_size(pointer, request.size) };
             if capacity < request.size {
                 return Err(io::Error::other("allocation smaller than request"));
             }
@@ -168,6 +168,40 @@ pub(super) fn footprint(requests: &[Request], end_ns: u64, slots: &mut Slots, pa
     let duration = end_ns - requests[0].time_ns;
     effective.print("RSS minus LazyFree, change from baseline", duration);
     raw.print("RSS, change from baseline", duration);
+    Ok(())
+}
+
+// phys_footprint is the figure macOS limits and reports for a process.
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> io::Result<i64> {
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut u64) -> libc::c_int;
+    }
+    const RUSAGE_INFO_V4: libc::c_int = 4;
+    // ri_phys_footprint follows a 16-byte UUID and seven counters.
+    const PHYS_FOOTPRINT: usize = 9;
+    let mut info = [0u64; 64];
+    // SAFETY: The buffer is larger than struct rusage_info_v4.
+    if unsafe { proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V4, info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info[PHYS_FOOTPRINT] as i64)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn footprint(requests: &[Request], end_ns: u64, slots: &mut Slots, page_size: usize) -> io::Result<()> {
+    let base = phys_footprint()?;
+    let mut metric = Metric::default();
+    let mut last_time = requests[0].time_ns;
+    for (index, &request) in requests.iter().enumerate() {
+        slots.perform(request, page_size)?;
+        let next = requests.get(index + 1).map_or(end_ns, |r| r.time_ns);
+        if next - last_time >= 100_000_000 || index + 1 == requests.len() {
+            metric.observe(phys_footprint()? - base, next - last_time);
+            last_time = next;
+        }
+    }
+    metric.print("Physical footprint, change from baseline", end_ns - requests[0].time_ns);
     Ok(())
 }
 

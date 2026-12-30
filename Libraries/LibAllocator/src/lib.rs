@@ -11,9 +11,16 @@
 mod domain;
 pub use domain::{Domain, PARTITIONS};
 
-#[cfg(feature = "std")]
+#[cfg(ladybird_native_heap)]
+mod heap;
+#[cfg(ladybird_native_heap)]
+pub use heap::{Allocator, Local, Statistics};
+
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
+#[cfg(all(feature = "std", ladybird_native_heap))]
+pub mod process;
 #[cfg(feature = "std")]
 mod runtime;
 #[cfg(feature = "std")]

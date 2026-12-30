@@ -15,6 +15,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use ak::thread_qos::ThreadQoS;
+
 use crate::jit_compile_pool::{CompilePool, CompilePoolClient};
 use libjs_jit::CompileFailure;
 use libjs_jit::code::CompiledCode;
@@ -26,10 +28,10 @@ pub type CompileResult = Result<Compiled, CompileFailure>;
 /// How many results of compiles that nothing uses now keep their memory for the next compiles.
 const SPARE_RESULTS: usize = 32;
 
-/// How many snapshots that nothing uses now keep their memory for the next compiles. Nearly always, fewer snapshots
-/// than this wait for a compile at one time, so the memory of a snapshot seldom comes from the system or goes back
-/// there while compiles run.
-const SPARE_SNAPSHOTS: usize = 16;
+/// How many snapshots that nothing uses now keep their memory for the next compiles. Even while a large page loads,
+/// fewer snapshots than this wait for a compile at one time, so the memory of a snapshot seldom comes from the system
+/// or goes back there while compiles run.
+const SPARE_SNAPSHOTS: usize = 64;
 
 /// How many bytes of code and words of tables such a result keeps the memory for when a compile takes it: the first
 /// step a column grows by. The thread that compiles gives the rest back to the system, so that the thread of a VM,
@@ -49,7 +51,7 @@ const SPARE_OPEN_LISTS: usize = 2;
 struct Spare {
     snapshots: [Option<Box<Snapshot>>; SPARE_SNAPSHOTS],
     open_lists: [Option<OpenLists>; SPARE_OPEN_LISTS],
-    results: [Option<CompiledCode>; SPARE_RESULTS],
+    results: [Option<Box<CompiledCode>>; SPARE_RESULTS],
     /// How many compile threads had a task since they last were idle. The last of them to go idle gives the memory
     /// of the snapshots and of the results back to the system.
     active_thread_count: usize,
@@ -164,8 +166,9 @@ pub fn give_back_snapshot(mut snapshot: Box<Snapshot>) {
 /// The code of a finished compile, on its way to where it is installed. The code and its tables are in memory that is
 /// no block of the heap (see `CompiledCode`), which serves a later compile once this is dropped.
 pub struct Compiled {
-    // NB: Only drop() takes the code.
-    code: Option<CompiledCode>,
+    // NB: Only drop() takes the code. The box keeps the lists of finished compiles small, as each result has many
+    //     fields.
+    code: Option<Box<CompiledCode>>,
 }
 
 impl Compiled {
@@ -176,7 +179,7 @@ impl Compiled {
                 code.trim(SPARE_CODE_BYTES, SPARE_TABLE_WORDS);
                 code
             }
-            None => CompiledCode::default(),
+            None => Box::default(),
         };
         Self { code: Some(code) }
     }
@@ -224,13 +227,21 @@ static POOL: OnceLock<Arc<CompilePool>> = OnceLock::new();
 /// The compile threads of the process. The first VM to compile decides how many there can be.
 fn compile_pool(thread_count: usize) -> &'static Arc<CompilePool> {
     POOL.get_or_init(|| {
-        CompilePool::new(thread_count, "LibJS JIT", IDLE_MEMORY_RELEASE_DELAY, || {
-            SCRATCH.with_borrow_mut(Scratch::release_memory);
-            note_thread_is_idle();
-            // NB: A compile can allocate a lot for a while, and the allocator keeps the memory a thread freed until
-            //     the thread allocates again, which an idle thread may never do.
-            ak::release_unused_allocator_memory();
-        })
+        // NB: Until its code is there, a hot function runs in the interpreter, so the compile should not wait behind the
+        //     threads of other processes. It stays below the threads that a frame waits for.
+        CompilePool::new(
+            thread_count,
+            "LibJS JIT",
+            ThreadQoS::UserInitiated,
+            IDLE_MEMORY_RELEASE_DELAY,
+            || {
+                SCRATCH.with_borrow_mut(Scratch::release_memory);
+                note_thread_is_idle();
+                // NB: A compile can allocate a lot for a while, and the allocator keeps the memory a thread freed until
+                //     the thread allocates again, which an idle thread may never do.
+                ak::release_unused_allocator_memory();
+            },
+        )
     })
 }
 
@@ -278,11 +289,17 @@ impl CompileQueue {
         finished
     }
 
+    /// Whether a job may have finished since the last call of `take_finished()`.
+    #[inline]
+    pub fn may_have_finished(&self) -> bool {
+        self.results_pending.load(Ordering::Relaxed)
+    }
+
     /// The results of the jobs that finished since the last call.
     pub fn take_finished(&self) -> Vec<(u64, CompileResult)> {
         // NB: A result sent after the flag is cleared sets it again, so it is taken here or by the next call. The load
         //     keeps the swap, which is a full barrier, out of the calls that find nothing.
-        if !self.results_pending.load(Ordering::Relaxed) || !self.results_pending.swap(false, Ordering::Acquire) {
+        if !self.may_have_finished() || !self.results_pending.swap(false, Ordering::Acquire) {
             return Vec::new();
         }
         self.results.try_iter().collect()

@@ -8,26 +8,21 @@
 
 //! DOMImplementation, https://dom.spec.whatwg.org/#interface-domimplementation
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Utf16View, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node_class::NodeClassId;
+use libweb_rust::html::navigable_container::about_blank;
 
 use super::document::{CppDocument, DOMStringOrElementCreationOptions, ElementCreationOptions, create_element_ns};
 use super::node::node_of;
+use crate::bindings::Exception;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, HTMLElementLocalName, check_validity, create_an_html_element, dom_exception};
+use crate::bindings::dom_node::{DomNode, HTMLElementLocalName, check_validity, create_an_html_element};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{MustNotThrow, WebIdlResult};
 use crate::trusted_types::trusted_type_policy_factory::{HTML_NAMESPACE, SVG_NAMESPACE};
-
-unsafe extern "C" {
-    fn web_dom_implementation_new_xml_document(associated_document: *mut c_void) -> *mut c_void;
-    fn web_dom_implementation_new_html_document(associated_document: *mut c_void) -> *mut c_void;
-}
 
 // https://dom.spec.whatwg.org/#interface-domimplementation
 #[derive(Trace)]
@@ -57,11 +52,9 @@ impl DOMImplementation {
         system_id: Utf16String,
     ) -> WebIdlResult<DomNode> {
         let associated_document = self.associated_document.node();
-        // SAFETY: The node is wrapped before anything calls into C++.
-        match unsafe { dom_bindings::create_document_type(cx, associated_document.cell(), &name, public_id, system_id) }
-        {
+        match dom_bindings::create_document_type(cx, associated_document.cell(), &name, public_id, system_id) {
             Some(doctype) => Ok(node_of(doctype)),
-            None => Err(dom_exception("InvalidCharacterError", "Invalid doctype name")),
+            None => Err(Exception::dom("InvalidCharacterError", "Invalid doctype name")),
         }
     }
 
@@ -74,12 +67,8 @@ impl DOMImplementation {
         doctype: Option<CppInterface>,
     ) -> WebIdlResult<DomNode> {
         // 1. Let document be a new XMLDocument.
-        // SAFETY: The associated document is live, and LibWeb returns a live XMLDocument.
-        let document = unsafe {
-            CppDocument::from_raw(web_dom_implementation_new_xml_document(
-                self.associated_document.as_ptr(),
-            ))
-        };
+        let document = CppDocument::create(&self.associated_document, NodeClassId::XMLDocument, &about_blank());
+        dom_bindings::set_document_ready_for_post_load_tasks(cx, document.cell());
 
         // 2. Let element be null.
         let mut element = None;
@@ -112,7 +101,7 @@ impl DOMImplementation {
         }
 
         // 6. document’s origin is this’s associated document’s origin.
-        document.set_origin(&self.associated_document.origin());
+        document.set_origin(self.associated_document.origin());
 
         // 7. document’s content type is determined by namespace:
         let namespace = namespace.as_ref().map(Utf16View::of_string);
@@ -139,28 +128,22 @@ impl DOMImplementation {
         title: Option<Utf16String>,
     ) -> WebIdlResult<DomNode> {
         // 1. Let doc be a new document that is an HTML document.
-        // SAFETY: The associated document is live, and LibWeb returns a live HTMLDocument.
-        let doc = unsafe {
-            CppDocument::from_raw(web_dom_implementation_new_html_document(
-                self.associated_document.as_ptr(),
-            ))
-        };
+        let doc = CppDocument::create(&self.associated_document, NodeClassId::HTMLDocument, &about_blank());
+        dom_bindings::make_html_document(cx, doc.cell());
+        dom_bindings::set_document_ready_for_post_load_tasks(cx, doc.cell());
 
         // 2. Set doc’s content type to "text/html".
         doc.set_content_type("text/html");
 
         // 3. Append a new doctype, with "html" as its name and with its node document set to doc, to doc.
-        // SAFETY: The node is wrapped before anything calls into C++.
-        let doctype = unsafe {
-            dom_bindings::create_document_type(
-                cx,
-                doc.node().cell(),
-                &Utf16String::from_utf8("html"),
-                Utf16String::default(),
-                Utf16String::default(),
-            )
-            .map(node_of)
-        }
+        let doctype = dom_bindings::create_document_type(
+            cx,
+            doc.node().cell(),
+            &Utf16String::from_utf8("html"),
+            Utf16String::default(),
+            Utf16String::default(),
+        )
+        .map(node_of)
         .expect("html is a valid doctype name");
         append(cx, doctype, doc.node()).must();
 
@@ -179,8 +162,7 @@ impl DOMImplementation {
             append(cx, title_element, head_element).must();
 
             // 2. Append a new Text node, with its data set to title (which could be the empty string) and its node document set to doc, to the title element created earlier.
-            // SAFETY: The node is wrapped before anything calls into C++.
-            let text_node = unsafe { node_of(dom_bindings::create_text_node(cx, doc.node().cell(), title)) };
+            let text_node = node_of(dom_bindings::create_text_node(cx, doc.node().cell(), title));
             append(cx, text_node, title_element).must();
         }
 
@@ -189,7 +171,7 @@ impl DOMImplementation {
         append(cx, body_element, html_element).must();
 
         // 8. doc’s origin is this’s associated document’s origin.
-        doc.set_origin(&self.associated_document.origin());
+        doc.set_origin(self.associated_document.origin());
 
         // 9. Return doc.
         Ok(doc.node())

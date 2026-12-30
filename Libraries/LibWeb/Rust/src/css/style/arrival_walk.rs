@@ -7,13 +7,21 @@
 //! The take-in of the subtrees waiting to arrive: every node in them takes its style node identity, every element
 //! records its arrival, and a publication writes the features an element arrives with in the same row.
 
+use crate::css::style::presentational_hints::publish_presentational_hints;
+use crate::dom::attributes::synchronize_attribute;
+use crate::dom::cssom_view::host_of;
+use crate::dom::element::as_element;
+use crate::dom::element::inline_style_declarations;
+use crate::fast_hash::{FastMap, FastSet};
+use crate::html::body::has_link_color_hints;
+use crate::html::navigable_container::container_of_node_navigable;
+use crate::html::presentational_hints::has_attribute;
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 
 use super::arrivals;
-use super::boundary::{self, StyleChange};
+use super::boundary::StyleChange;
 use super::bridge::FfiElementArrival;
 use super::dom_inputs::{self, ElementArrivals};
 use super::element_facts;
@@ -26,14 +34,22 @@ use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::prefetch;
 use crate::css::element_states;
 use crate::css::ffi_support::{FfiUtf16View, ascii_lowercase};
-use crate::dom::element_core::{ELEMENT_EXTRA_IN_TOP_LAYER, ELEMENT_INITIAL_STYLE_FEATURES_PENDING};
+use crate::dom::element;
+use crate::dom::element_core::{
+    ELEMENT_EXTRA_IN_TOP_LAYER, ELEMENT_INITIAL_STYLE_FEATURES_PENDING, ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY,
+    ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER, ElementCore,
+};
 use crate::dom::hooks::DIRECTIONALITY_RTL;
+use crate::dom::inline_style::publish_inline_style;
 use crate::dom::language;
-use crate::dom::node::NodeCell;
+use crate::dom::layout_invalidation::{
+    LayoutTreeUpdateReason, dom_paint_facts, may_have_layout_box, record_dom_paint_facts, set_needs_layout_tree_update,
+};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{
     CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_STYLE_ARRIVAL_PENDING, CPP_NODE_STYLE_ARRIVAL_PENDING,
-    NodePointer, NodeType,
+    DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE, DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE,
+    DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE, NodePointer, NodeType,
 };
 use crate::dom::node_directory;
 use crate::dom::node_ref::NodeRef;
@@ -41,55 +57,42 @@ use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::tree::shadow_including_inclusive_descendants;
 use crate::dom::{slots, top_layer};
 use crate::html::custom_states::with_custom_states;
-use crate::html::{directionality, frameset, html_element, input_shadow_tree, table};
+use crate::html::focus::publish_is_in_focused_text_control;
+use crate::html::style_element::is_style_element_class;
+use crate::html::text_control::is_text_control;
+use crate::html::{
+    directionality, frameset, html_element, html_image_element, input_shadow_tree, select, select_rendering, table,
+};
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
-unsafe extern "C" {
-    /// Answers the element the hover is on or inside of, or null.
-    fn web_css_begin_subtree_arrivals(document: &NodeCell) -> *const NodeCell;
-    /// Gives `node`, an element or text node, the style node identity `style_node`, or none where it is zero, and
-    /// answers an element's `SIZE_CONTAINER_*` facts.
-    fn web_css_set_style_node_id(node: &NodeCell, style_node: u32) -> u8;
-    /// Answers the facts of `element` that live in its C++ state, as `asks` asks for them, adding the states C++ keeps the
-    /// input of to those `facts` holds.
-    fn web_css_element_arrival_facts(element: &NodeCell, asks: u8, facts: &mut FfiElementArrivalFacts);
-    /// Publishes what is published of `element` beside its row: its inline style, and the hints and replaced content
-    /// input `publishes` names.
-    fn web_css_publish_element_beside_row(element: &NodeCell, publishes: u8);
-    /// Publishes the DOM paint facts of each of `nodes`, which arrived in tree order.
-    fn web_css_publish_dom_paint_facts_of_arrivals(document: &NodeCell, nodes: *const NodeRef, count: usize);
-    /// Marks each of `roots` for the layout tree build, and where `took_in`, has the highlights updated.
-    fn web_css_finish_subtree_arrivals(document: &NodeCell, roots: *const NodeRef, root_count: usize, took_in: bool);
-}
+const BESIDE_ROW_REPLACED_CONTENT: u8 = 1 << 0;
+const BESIDE_ROW_PARTS: u8 = 1 << 1;
+const BESIDE_ROW_INLINE_STYLE: u8 = 1 << 2;
+const BESIDE_ROW_HINTS: u8 = 1 << 3;
 
-pub const SIZE_CONTAINER_IS_QUERIED: u8 = 1 << 0;
-pub const SIZE_CONTAINER_DEPENDENT: u8 = 1 << 1;
-
-pub const ARRIVAL_ASKS_NEEDS_PREPARATION_ONLY: u8 = 1 << 0;
-pub const ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES: u8 = 1 << 1;
-pub const ARRIVAL_ASKS_LOCAL_LINK: u8 = 1 << 2;
-pub const ARRIVAL_ASKS_FOCUS_VISIBLE: u8 = 1 << 3;
-pub const ARRIVAL_ASKS_MEDIA_STATES: u8 = 1 << 4;
-pub const ARRIVAL_ASKS_NOTE_LOCAL_LINK_WITHHELD: u8 = 1 << 5;
-pub const ARRIVAL_ASKS_NOTE_VALIDITY_WITHHELD: u8 = 1 << 6;
-
-pub const ARRIVAL_ANSWERS_NEEDS_PREPARATION: u16 = 1 << 0;
-pub const ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX: u16 = 1 << 1;
-pub const ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT: u16 = 1 << 2;
-pub const ARRIVAL_ANSWERS_HAS_INLINE_STYLE: u16 = 1 << 3;
-
-pub const BESIDE_ROW_HINTS: u8 = 1 << 0;
-pub const BESIDE_ROW_REPLACED_CONTENT: u8 = 1 << 1;
-pub const BESIDE_ROW_PARTS_AND_INLINE_STYLE: u8 = 1 << 2;
-
-/// The facts of an arriving element that C++ answers.
-#[repr(C)]
-#[derive(Default)]
-pub struct FfiElementArrivalFacts {
-    pub states: u64,
-    pub associated_pseudo_kind_plus_one: u8,
-    pub answers: u16,
+/// Whether `element` has hints to publish that come from beside its own presentational attributes.
+fn has_presentational_hints_from_context(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    let class = element.class_id();
+    // A table cell can take hints from its table's border and cellpadding, and an image from its <picture>'s <source>,
+    // without a presentational attribute of its own.
+    if class.is_a(NodeClassId::SVGElement)
+        || class == NodeClassId::HTMLTableCellElement
+        || class == NodeClassId::HTMLImageElement
+    {
+        return true;
+    }
+    // A body takes its margins from its frame's marginwidth and marginheight.
+    if class == NodeClassId::HTMLBodyElement
+        && let Some(container) = container_of_node_navigable(element.document())
+    {
+        let container = as_element(main_thread, container);
+        return has_attribute(container, ak::fly_string_raw!("marginwidth"))
+            || has_attribute(container, ak::fly_string_raw!("marginheight"));
+    }
+    // A body's link, vlink and alink attributes are presentational hints on every link, by the link's :link, :visited
+    // and :active state.
+    has_link_color_hints(main_thread, element)
 }
 
 /// The elements whose initial features wait for the next submit, and those waiting to be prepared for their style
@@ -99,10 +102,12 @@ pub(crate) struct InitialFeatures {
     deferred: RefCell<Vec<StyleNodeID>>,
     /// The queue of those waiting to be prepared, in the order noted, with the slot of a canceled one cleared.
     awaiting_preparation: RefCell<Vec<Option<StyleNodeID>>>,
-    awaiting_preparation_slots: RefCell<HashMap<StyleNodeID, usize>>,
+    awaiting_preparation_slots: RefCell<FastMap<StyleNodeID, usize>>,
     /// Preparation also holds changes to elements with installed styles. Reads of
     /// those styles must wait for them even if the host's selector state did not move.
     pub(super) pending_placeholder_styles: Cell<bool>,
+    /// Whether the rows of a list box wait to be built again, which can move layout.
+    pending_list_box_updates: Cell<bool>,
     /// The language tag last interned, its atom and the atom generation it was interned in.
     last_language: RefCell<(Vec<u16>, StyleAtomID, u64)>,
 }
@@ -159,15 +164,35 @@ fn mint_elements(host: &DocumentHost, count: usize) -> MintedElements {
     nodes
 }
 
-fn set_element_style_node_id(element: NodeRef, style_node: StyleNodeID) -> u8 {
-    // SAFETY: The element is live.
-    unsafe { web_css_set_style_node_id(element.cell(), style_node.raw()) }
+fn set_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef, style_node: Option<StyleNodeID>) {
+    let old_style_node = element.style_node_id();
+    if old_style_node == style_node {
+        return;
+    }
+    // An element gives its identity up as it leaves the document, before it can take another one.
+    assert!(old_style_node.is_none() || style_node.is_none());
+    if let Some(animations) = element.element_animations_pointer() {
+        // SAFETY: The element is live, and nothing else holds a reference to its lists.
+        unsafe { &mut *animations.as_ptr() }.forget_published_effect_descriptions();
+    }
+    // NB: A newly minted identity holds no style on the render side, whatever the element and its pseudo-elements
+    //     still hold: the render side styles the element as it arrives, and swaps in what it computed.
+    element.set_style_node_id(style_node);
+    element::style_node_changed(main_thread, element, old_style_node);
 }
 
-/// Takes the identity off `node`, an element or text node that held one.
-pub(super) fn clear_style_node_id(node: NodeRef) {
-    // SAFETY: The node is live.
-    unsafe { web_css_set_style_node_id(node.cell(), 0) };
+/// Takes the identity off `element`, if it has one.
+pub(super) fn clear_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    set_element_style_node_id(main_thread, element, None);
+    // NB: The arena tells a node about its boxes through its identity, so it cannot name this one anymore.
+    element.cpp_flags().set_box_presence(false, false);
+}
+
+/// Takes the identity off `text`, a text node.
+pub(super) fn clear_text_style_node_id(text: NodeRef) {
+    text.set_style_node_id(None);
+    // NB: As for an element.
+    text.cpp_flags().set_box_presence(false, false);
 }
 
 fn register(host: &DocumentHost, style_node: StyleNodeID, node: NodeRef) {
@@ -245,13 +270,6 @@ pub(super) fn assigned_slot_identity_of(element: NodeRef) -> u32 {
     style_node_of(element.assigned_slot())
 }
 
-pub(super) fn assign_slottables_if_needed(main_thread: &mut MainThread<'_>, slot: NodeRef) {
-    let root = slot.root();
-    if root.is_shadow_root() {
-        slots::assign_slottables_if_needed(main_thread, root);
-    }
-}
-
 /// The elements and shadow roots taking their identities, and the elements
 /// and text nodes in tree order, which is the order their places in the DOM child sequence can be taken in.
 struct Collected<'r, 'a, 'b, 'c> {
@@ -280,7 +298,7 @@ impl Collected<'_, '_, '_, '_> {
             self.dom_order.push(node);
             self.element_count += 1;
             if node.class_id().is_a(NodeClassId::HTMLSlotElement) {
-                assign_slottables_if_needed(main_thread, node);
+                slots::assign_slottables_of_slot_if_needed(main_thread, node);
                 for index in 0..slots::assigned_node_count(node) {
                     let assigned = slots::assigned_node(node, index);
                     if assigned.is_element() && assigned.style_node_id().is_some() {
@@ -320,6 +338,47 @@ fn prefetch_publication_ahead(index: usize, count: usize, node_at: impl Fn(usize
         && let Some(core) = ahead.element_core()
     {
         prefetch(core.attributes().as_ptr());
+    }
+}
+
+/// Publishes what the boxes of `nodes`, which arrived in `document`, paint that the DOM decides.
+fn publish_painting_facts_of_arrivals(
+    main_thread: &MainThread<'_>,
+    host: &DocumentHost,
+    document: NodeRef,
+    nodes: &[NodeRef],
+) {
+    let focused_text_control = document.document_core().focused_area().filter(is_text_control);
+    for (index, &node) in nodes.iter().enumerate() {
+        if let Some(&ahead) = nodes.get(index + NODES_AHEAD) {
+            prefetch_node(ahead);
+        }
+        // A node arriving with a fresh identity has no paint facts yet and no box to mark. Publish
+        // only non-default facts for the layout tree builder to pick up when it creates a box.
+        let facts = dom_paint_facts(main_thread, node);
+        if facts != 0
+            && let Some(style_node) = node.style_node_id()
+        {
+            record_dom_paint_facts(host, style_node, facts);
+        }
+        // The node may also be in the shadow tree of the focused text control.
+        if focused_text_control.is_some_and(|control| node.root().host() == Some(control)) {
+            publish_is_in_focused_text_control(main_thread, node, true);
+        }
+    }
+}
+
+/// Marks `roots`, which arrived, for the layout tree build. The insertion that connected them had no identity to mark
+/// them under yet.
+fn mark_arrived_roots_for_layout(main_thread: &mut MainThread<'_>, roots: &[NodeRef]) {
+    for &root in roots {
+        if root
+            .parent()
+            .is_some_and(|parent| is_style_element_class(parent.class_id()) && !may_have_layout_box(parent))
+        {
+            continue;
+        }
+        set_needs_layout_tree_update(main_thread, root, LayoutTreeUpdateReason::NodeInsertBefore);
     }
 }
 
@@ -429,11 +488,7 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
             element_states::elements_that_have_the_focus(crate::html::focus::focused_area(self.document))
                 .map(NodeRef::pointer)
                 .collect();
-        // SAFETY: The document is live.
-        let hovered = unsafe { web_css_begin_subtree_arrivals(self.document.cell()) };
-        // SAFETY: The document holds the hovered node.
-        self.hovered_element =
-            core::ptr::NonNull::new(hovered.cast_mut()).map(|cell| unsafe { NodeRef::from_cell_unchecked(cell) });
+        self.hovered_element = self.document.document_core().hovered_element();
     }
 
     /// The entry of the element's parent on the stack of the elements just published, which a parent that is not on
@@ -491,13 +546,13 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         let parent_or_host = element.parent_or_shadow_host().filter(|parent| parent.is_element());
         let asks_parent = self.pop_to_parent(parent_or_host);
 
-        let mut asks = 0;
-        if self.engine_reads_style_attribute {
-            asks |= ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES;
-        }
+        // OPTIMIZATION: A style attribute whose declarations script changed is written only where something of the
+        //               engine reads the attribute, so that the engine reads it as it is. Where nothing does, the
+        //               engine leaves the attribute out of the row, and the document writes it for the first style
+        //               update that something reads it at (see document_style::synchronize_dirty_style_attributes()).
+        synchronize_attribute(main_thread, element, || self.engine_reads_style_attribute);
         let focused = self.focused_elements.contains(&element.pointer());
-        let (states, state_asks) = element_states::arrival_states(main_thread, element, self.host, focused);
-        asks |= state_asks;
+        let states = element_states::arrival_states(main_thread, element, self.host, focused);
         self.custom_states.clear();
         with_custom_states(element, |states| {
             for state in states {
@@ -506,12 +561,6 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
                     .push(unsafe { host_atoms::intern(self.host, state.raw_identity()) }.0);
             }
         });
-        let mut facts = FfiElementArrivalFacts {
-            states,
-            ..Default::default()
-        };
-        // SAFETY: The element is live, and the caller roots it.
-        unsafe { web_css_element_arrival_facts(element.cell(), asks, &mut facts) };
 
         // NB: The tag is computed afresh. One cached where the element used to be says nothing about where it arrives, as
         //     a subtree that moves while detached is never reached by the walk a `lang` change runs.
@@ -562,17 +611,14 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         } else {
             0
         };
-        let box_kind = if facts.answers & ARRIVAL_ANSWERS_NOSCRIPT_WITHOUT_BOX != 0 {
-            super::bridge::ElementBoxKind::NoBox
-        } else {
-            crate::dom::element_steps::element_box_kind(main_thread, element)
-        };
+        let box_kind = element_facts::box_kind_for_layout(main_thread, element);
+        let associated_pseudo_kind_plus_one = element_facts::associated_pseudo_kind_plus_one(element);
         let adjustment_facts =
-            element_facts::open_style_adjustment_facts(main_thread, element, facts.associated_pseudo_kind_plus_one);
+            element_facts::open_style_adjustment_facts(main_thread, element, associated_pseudo_kind_plus_one);
         let construction_facts = element_facts::open_construction_facts(main_thread, element);
 
         let mut beside_row = 0;
-        if facts.answers & ARRIVAL_ANSWERS_HINTS_FROM_CONTEXT != 0
+        if has_presentational_hints_from_context(main_thread, element)
             || crate::dom::element_steps::has_presentational_hint_attribute(main_thread, element)
         {
             beside_row |= BESIDE_ROW_HINTS;
@@ -580,10 +626,11 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         if element_facts::needs_replaced_content_input(element, box_kind) {
             beside_row |= BESIDE_ROW_REPLACED_CONTENT;
         }
-        if facts.answers & ARRIVAL_ANSWERS_HAS_INLINE_STYLE != 0
-            || !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty)
-        {
-            beside_row |= BESIDE_ROW_PARTS_AND_INLINE_STYLE;
+        if !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty) {
+            beside_row |= BESIDE_ROW_PARTS;
+        }
+        if inline_style_declarations(main_thread, element).is_some_and(|declarations| !declarations.is_empty()) {
+            beside_row |= BESIDE_ROW_INLINE_STYLE;
         }
 
         if self.rows_in_block == 0 {
@@ -597,14 +644,14 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
                 .expect("an arriving element is an element"),
             node,
             FfiElementArrival {
-                states: facts.states,
+                states,
                 node: node.raw(),
                 language_atom: language_atom.0,
                 directionality_atom: self.directionality_atom(directionality).0,
                 custom_state_count: self.custom_states.len() as u32,
                 heading_level,
                 is_slot: element.class_id().is_a(NodeClassId::HTMLSlotElement),
-                associated_pseudo_kind_plus_one: facts.associated_pseudo_kind_plus_one,
+                associated_pseudo_kind_plus_one,
                 box_kind,
                 adjustment_facts,
                 construction_facts,
@@ -628,14 +675,17 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
             if Some(element) == self.hovered_element {
                 record_hover(self.host, self.document, element.style_node_id());
             }
-            if beside_row & BESIDE_ROW_PARTS_AND_INLINE_STYLE != 0
-                && !super::element_parts::with_part_names(element, <[ak::Utf16FlyString]>::is_empty)
-            {
+            if beside_row & BESIDE_ROW_PARTS != 0 {
                 super::element_parts::record_element_parts_changed(main_thread, element);
             }
-            if beside_row != 0 {
-                // SAFETY: The element is live, and the list roots it.
-                unsafe { web_css_publish_element_beside_row(element.cell(), beside_row) };
+            if beside_row & BESIDE_ROW_INLINE_STYLE != 0 {
+                publish_inline_style(main_thread, element);
+            }
+            if beside_row & BESIDE_ROW_HINTS != 0 {
+                publish_presentational_hints(main_thread, element);
+            }
+            if beside_row & BESIDE_ROW_REPLACED_CONTENT != 0 {
+                super::replaced_content::record_replaced_content_input(main_thread, element);
             }
         }
         self.beside_row.clear();
@@ -650,8 +700,8 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
     }
 }
 
-pub(super) fn record_hover(host: &DocumentHost, document: NodeRef, target: Option<StyleNodeID>) {
-    if !super::hover_lane::style_engine_request_hover(host, target.map_or(0, StyleNodeID::raw)) {
+pub(crate) fn record_hover(host: &DocumentHost, document: NodeRef, target: Option<StyleNodeID>) {
+    if !super::hover_lane::request_hover(host, target) {
         return;
     }
     host.engine_memo()
@@ -677,16 +727,26 @@ pub(crate) fn defer_placeholder_style(input: NodeRef) -> bool {
     true
 }
 
-fn needs_preparation_for_style_computation(element: NodeRef) -> bool {
+pub(crate) fn defer_list_box_update(main_thread: &MainThread<'_>, element: NodeRef) {
+    if let Some(host) = identified_host(&element) {
+        let memo = host.engine_memo();
+        memo.arrivals
+            .request_frame_for_first_recorded_input(host, element.document(), true);
+        memo.initial_features.pending_list_box_updates.set(true);
+        note_element_awaiting_preparation(main_thread, host, element);
+    }
+}
+
+fn needs_preparation_for_style_computation(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     let class = element.class_id();
+    if class.is_a(NodeClassId::HTMLSelectElement) {
+        return select::has_flag(element, select::SELECT_LIST_BOX_UPDATE_QUEUED);
+    }
     if class.is_a(NodeClassId::SVGUseElement) {
         return crate::svg::use_element::needs_preparation_for_style_computation(element);
     }
     if class.is_a(NodeClassId::HTMLImageElement) {
-        let mut facts = FfiElementArrivalFacts::default();
-        // SAFETY: The element is live.
-        unsafe { web_css_element_arrival_facts(element.cell(), ARRIVAL_ASKS_NEEDS_PREPARATION_ONLY, &mut facts) };
-        return facts.answers & ARRIVAL_ANSWERS_NEEDS_PREPARATION != 0;
+        return html_image_element::needs_preparation_for_style_computation(main_thread, element);
     }
     // Departure cancels a queued update. Check an existing placeholder again
     // when the control reconnects, including in another document.
@@ -694,20 +754,20 @@ fn needs_preparation_for_style_computation(element: NodeRef) -> bool {
         || (class.is_a(NodeClassId::HTMLInputElement) && input_shadow_tree::placeholder_element(element).is_some())
 }
 
-fn note_element_awaiting_preparation(host: &DocumentHost, element: NodeRef) {
-    if needs_preparation_for_style_computation(element)
+fn note_element_awaiting_preparation(main_thread: &MainThread<'_>, host: &DocumentHost, element: NodeRef) {
+    if needs_preparation_for_style_computation(main_thread, element)
         && let Some(node) = element.style_node_id()
     {
         host.engine_memo().initial_features.note_awaiting_preparation(node);
     }
 }
 
-fn defer_element_initial_features(host: &DocumentHost, element: NodeRef) {
+fn defer_element_initial_features(main_thread: &MainThread<'_>, host: &DocumentHost, element: NodeRef) {
     let core = element.element_core().expect("the node is an element");
     core.set_flag(ELEMENT_INITIAL_STYLE_FEATURES_PENDING, true);
     let node = element.style_node_id().expect("a deferred element has an identity");
     host.engine_memo().initial_features.deferred.borrow_mut().push(node);
-    note_element_awaiting_preparation(host, element);
+    note_element_awaiting_preparation(main_thread, host, element);
 }
 
 /// Records the arrival of `elements` in the engine's tree, each standing in no tree before.
@@ -782,10 +842,10 @@ pub(crate) fn record_top_layer_changed(document: NodeRef) {
 /// of the relation publish again on arrival: a slottable the list it became a member of, a slot the list it owns.
 fn republish_assigned_slots_of(main_thread: &mut MainThread<'_>, nodes: &[NodeRef]) {
     with_rooted_nodes(main_thread, |main_thread, slot_list| {
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         for &node in nodes {
             if let Some(slot) = node.assigned_slot() {
-                assign_slottables_if_needed(main_thread, slot);
+                slots::assign_slottables_of_slot_if_needed(main_thread, slot);
                 if seen.insert(slot.pointer()) {
                     slot_list.push(slot);
                 }
@@ -830,16 +890,16 @@ pub(super) fn record_subtree_arrivals(
                     children_wait,
                     publication.as_mut(),
                 );
-                let finished_roots = if took_in_roots { roots.as_slice() } else { &[] };
-                // SAFETY: The document is live, and the list roots the nodes.
-                unsafe {
-                    web_css_finish_subtree_arrivals(
-                        document.cell(),
-                        finished_roots.as_ptr(),
-                        finished_roots.len(),
-                        true,
-                    );
+                if took_in_roots {
+                    mark_arrived_roots_for_layout(main_thread, roots.as_slice());
                 }
+                // NB: An element shows a highlight only once it has an identity to be named by, which a hidden child can
+                //     take without the tree changing.
+                document.document_core().add_highlight_flags(
+                    DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE
+                        | DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE
+                        | DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE,
+                );
                 if publishes {
                     element_states::set_marks_on_focus_within_chain(document, false);
                 }
@@ -942,7 +1002,7 @@ fn record_subtree_arrivals_with(
                             // Clear every cached language before publishing the first arrival. Its parent
                             // may arrive later with a language cached from where the subtree stood.
                             language::invalidate(main_thread, node);
-                            let size_container_facts = set_element_style_node_id(node, style_node);
+                            set_element_style_node_id(main_thread, node, Some(style_node));
                             register(host, style_node, node);
                             let class = node.class_id();
                             if class.is_a(NodeClassId::HTMLTableCellElement)
@@ -953,16 +1013,15 @@ fn record_subtree_arrivals_with(
                             if class.is_a(NodeClassId::HTMLFrameSetElement) {
                                 frameset::publish_layout_data(main_thread, node);
                             }
-                            if size_container_facts != 0 {
-                                // SAFETY: The values are plain.
-                                unsafe {
-                                    boundary::set_element_size_container_query_facts(
-                                        host,
-                                        style_node.raw(),
-                                        size_container_facts & SIZE_CONTAINER_IS_QUERIED != 0,
-                                        size_container_facts & SIZE_CONTAINER_DEPENDENT != 0,
-                                    );
-                                }
+                            let style_flags = node.element_core().map_or(0, ElementCore::style_flags);
+                            let is_queried_container = style_flags & ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER != 0;
+                            let depends_on_container = style_flags & ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY != 0;
+                            if is_queried_container || depends_on_container {
+                                host.queue_change(ArenaChange::Style(StyleChange::SetElementSizeContainerQueryFacts {
+                                    node: style_node,
+                                    is_queried_container,
+                                    depends_on_size_container_query: depends_on_container,
+                                }));
                             }
                         } else {
                             let style_node = shadows.next().unwrap();
@@ -997,7 +1056,7 @@ fn record_subtree_arrivals_with(
                         let assigned_slot = assigned_slot_identity_of(element);
                         match publication.as_deref_mut() {
                             Some(publication) if element.is_connected() => {
-                                note_element_awaiting_preparation(host, element);
+                                note_element_awaiting_preparation(main_thread, host, element);
                                 publication.publish_arrival(
                                     main_thread,
                                     element,
@@ -1006,7 +1065,7 @@ fn record_subtree_arrivals_with(
                             }
                             _ => {
                                 arriving_elements.push((element, unique_node_id, assigned_slot));
-                                defer_element_initial_features(host, element);
+                                defer_element_initial_features(main_thread, host, element);
                             }
                         }
                     }
@@ -1027,10 +1086,7 @@ fn record_subtree_arrivals_with(
                 republish_assigned_slots_of(main_thread, dom_order);
 
                 // What the insertion steps publish about a node under its identity waited for the identity.
-                // SAFETY: The document is live, and the list roots the nodes.
-                unsafe {
-                    web_css_publish_dom_paint_facts_of_arrivals(document.cell(), dom_order.as_ptr(), dom_order.len());
-                }
+                publish_painting_facts_of_arrivals(main_thread, host, document, dom_order);
 
                 // The top layer is published whole, naming only the members that have arrived.
                 if top_layer::top_layer_len(document) != 0
@@ -1050,7 +1106,7 @@ fn record_subtree_arrivals_with(
 /// Publishes the initial features of the elements whose arrivals were submitted without them. An inserted subtree takes
 /// its identities before its insertion steps mark its nodes connected, so a step that submits the recorded input on
 /// the way finds the elements after it unconnected: their features wait for the next submit.
-fn publish_pending_element_features(
+pub(super) fn publish_pending_element_features(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     document: NodeRef,
@@ -1079,7 +1135,7 @@ fn publish_pending_element_features(
                         continue;
                     }
                     if !element.is_connected() {
-                        defer_element_initial_features(host, element);
+                        defer_element_initial_features(main_thread, host, element);
                         continue;
                     }
                     core.set_flag(ELEMENT_INITIAL_STYLE_FEATURES_PENDING, false);
@@ -1088,10 +1144,6 @@ fn publish_pending_element_features(
                     }
                 }
                 publication.finish_block(main_thread);
-                // SAFETY: The document is live.
-                unsafe {
-                    web_css_finish_subtree_arrivals(document.cell(), core::ptr::null(), 0, false);
-                }
                 element_states::set_marks_on_focus_within_chain(document, false);
                 publication.drop_languages_read(main_thread);
             });
@@ -1101,41 +1153,29 @@ fn publish_pending_element_features(
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// Publishes the initial features of the elements of `document`, the document of `host`, whose arrivals were submitted
-/// without them, under `read`.
-///
-/// # Safety
-///
-/// `host` must be the live host of `document`, on its document's thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_publish_pending_element_features(
-    host: &DocumentHost,
-    document: &NodeCell,
-    read: &BegunRead,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
-    publish_pending_element_features(&mut main_thread, host, document, read);
-}
-
 /// Whether elements of the document of `host` wait for their initial features or to be prepared for their style
 /// computation.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_elements_awaiting_initial_style_work(host: &DocumentHost) -> bool {
+pub(super) fn has_elements_awaiting_initial_style_work(host: &DocumentHost) -> bool {
     !host.engine_memo().initial_features.is_empty()
 }
 
-/// Has the element whose identity is `style_node`, which needs it, prepared for its style computation.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_note_element_awaiting_preparation(host: &DocumentHost, style_node: u32) {
-    if let Some(style_node) = StyleNodeID::from_raw(style_node) {
+/// Whether the next style update of the document of `host` builds the rows of a list box again.
+pub(crate) fn has_pending_list_box_updates(host: &DocumentHost) -> bool {
+    host.engine_memo().initial_features.pending_list_box_updates.get()
+}
+
+pub(crate) fn note_awaiting_preparation_for_style_computation(main_thread: &MainThread<'_>, element: NodeRef) {
+    // NB: An element that has not arrived in the style engine yet is prepared for style computation as it arrives.
+    if let Some(host) = host_of(main_thread, element)
+        && let Some(style_node) = element.style_node_id()
+    {
         host.engine_memo()
             .initial_features
             .note_awaiting_preparation(style_node);
     }
 }
 
-/// Prepares input placeholders and hands `append` each remaining identity awaiting preparation.
+/// Prepares input placeholders and the rows of list boxes, and hands `append` each other identity awaiting preparation.
 ///
 /// # Safety
 ///
@@ -1148,14 +1188,20 @@ pub unsafe extern "C" fn style_engine_take_elements_awaiting_preparation(
 ) {
     let memo = host.engine_memo();
     memo.initial_features.pending_placeholder_styles.set(false);
+    memo.initial_features.pending_list_box_updates.set(false);
     for node in memo.initial_features.take_awaiting_preparation() {
         if let Some(element) = memo.style_nodes.node(node)
-            && element.class_id().is_a(NodeClassId::HTMLInputElement)
+            && (element.class_id().is_a(NodeClassId::HTMLInputElement)
+                || element.class_id().is_a(NodeClassId::HTMLSelectElement))
         {
             if element.is_connected() {
                 // SAFETY: Guaranteed by the caller.
                 let mut main_thread = unsafe { main_thread() };
-                input_shadow_tree::prepare_placeholder_for_style(&mut main_thread, element);
+                if element.class_id().is_a(NodeClassId::HTMLSelectElement) {
+                    select_rendering::update_list_box_if_needed(&mut main_thread, element);
+                } else {
+                    input_shadow_tree::prepare_placeholder_for_style(&mut main_thread, element);
+                }
             }
             continue;
         }
@@ -1178,14 +1224,7 @@ pub(super) fn cancel_deferred_element_initial_features(host: &DocumentHost, elem
 /// Has `shadow_root`, which connected, retake its place: a scope's root bounds a sheet attached to the scope, and an
 /// empty shadow tree has no child whose relations would ask for it. Its host's shadow tree takes the place of the
 /// host's children in the flat tree, so children that waited below the host arrive.
-///
-/// # Safety
-///
-/// `shadow_root` must be a live shadow root.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_shadow_root_connected(shadow_root: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, shadow_root) = unsafe { main_thread_and_node(shadow_root) };
+pub(crate) fn record_shadow_root_connected(shadow_root: NodeRef) {
     if !shadow_root.is_connected() {
         return;
     }
@@ -1230,23 +1269,6 @@ fn record_node_moved_in_dom_order(main_thread: &MainThread<'_>, node: NodeRef, o
     }));
     ensure_dom_order_parent_identity(host, node.parent());
     dom_inputs::link_nodes_in_dom_order(host, main_thread, &[node]);
-}
-
-/// See [`record_element_assigned_slot_changed`].
-///
-/// # Safety
-///
-/// `element` must be a live element, and `old_slot` a live slot or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_assigned_slot_changed(
-    element: &NodeCell,
-    old_slot: Option<&NodeCell>,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (main_thread, element) = unsafe { main_thread_and_node(element) };
-    // SAFETY: Guaranteed by the caller.
-    let old_slot = old_slot.map(|slot| unsafe { NodeRef::from_cell(slot, &main_thread) });
-    record_element_assigned_slot_changed(&main_thread, element, old_slot);
 }
 
 #[cfg(test)]

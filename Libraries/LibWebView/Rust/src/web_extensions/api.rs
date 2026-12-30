@@ -9,12 +9,13 @@
 
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::action;
 use super::alarms::{self, ExtensionAlarms};
 use super::bookmarks;
-use super::browser_settings::{self, UserSettings};
+use super::browser_settings;
+use super::declarative_net_request::{self, Rules};
 use super::dns;
 use super::downloads;
 use super::history;
@@ -22,7 +23,7 @@ use super::manifest::Permissions;
 use super::menus::{self, ExtensionMenus};
 use super::native_messaging;
 use super::permissions;
-use super::registered_content_scripts::{ExtensionFileSource, RegisteredContentScripts};
+use super::registered_content_scripts::{ExtensionFileSource, RegisteredContentScripts, UserScripts};
 use super::registry::Extension;
 use super::storage::{self, AccessLevel, AreaName, ExtensionStorage, Outcome};
 use super::tabs;
@@ -41,6 +42,12 @@ const MAX_WEB_REQUEST_FILTER_LENGTH: usize = 16 * 1024 * 1024;
 /// The longest JSON of the arguments of the functions of the tabs API that take URLs.
 const MAX_TABS_URL_ARGUMENTS_LENGTH: usize = 8 * 1024 * 1024;
 
+/// The URL and title of a visit made by an extension.
+const MAX_HISTORY_ARGUMENTS_LENGTH: usize = 64 * 1024;
+
+/// The URL, title and target folder of a bookmark edit.
+const MAX_BOOKMARK_EDIT_ARGUMENTS_LENGTH: usize = 64 * 1024;
+
 /// The longest JSON of the arguments of tabs.remove() and tabs.discard(), which take many tab IDs.
 const MAX_TABS_REMOVE_ARGUMENTS_LENGTH: usize = 64 * 1024;
 
@@ -57,16 +64,36 @@ const MAX_ACTION_ARGUMENTS_LENGTH: usize = 64 * 1024;
 /// hexadecimal: room for 16 images of the largest size that it takes.
 const MAX_SET_ICON_ARGUMENTS_LENGTH: usize = 3 * 1024 * 1024;
 
+/// The options plus an icon of at most 64 by 64 pixels in hexadecimal RGBA.
+const MAX_NOTIFICATION_ARGUMENTS_LENGTH: usize = 64 * 1024 + 64 * 64 * 8;
+
 /// The longest JSON of the arguments of the functions of the cookies API: a cookie, with its URL.
 const MAX_COOKIES_ARGUMENTS_LENGTH: usize = 64 * 1024;
 
 /// The longest name of a namespace or of a function that the Hub reads.
 const MAX_NAME_LENGTH: usize = 64;
 
+/// The earliest and the latest times that a date of JavaScript can be, in milliseconds since the epoch.
+pub(super) const MAX_TIME: i64 = 8_640_000_000_000_000;
+
+pub(super) fn time_of(value: Option<&Value>, name: &str) -> Result<Option<i64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        // NB: The renderer gives a Date or a string as the number of milliseconds that it stands for.
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(time) if time.is_finite() && time.abs() <= MAX_TIME as f64 => Ok(Some(time.floor() as i64)),
+            _ => Err(format!("{name} is not a valid date")),
+        },
+        Some(_) => Err(format!("{name} is not a valid date")),
+    }
+}
+
 /// The browser, as extensions see it.
 pub struct BrowserInfo<'a> {
     pub name: &'a str,
     pub version: &'a str,
+    /// The revision shown in about:version.
+    pub build_id: &'a str,
 }
 
 /// The most languages of the operating system that extensions see.
@@ -104,7 +131,12 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo, i
         "baseURL": base_url,
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getBrowserInfo
         // NB: The browser has no build ID to give.
-        "browserInfo": { "name": browser.name, "vendor": browser.name, "version": browser.version },
+        "browserInfo": {
+            "name": browser.name,
+            "vendor": browser.name,
+            "version": browser.version,
+            "buildID": browser.build_id,
+        },
         "manifest": extension.manifest_json,
         "messages": extension.messages.bootstrap_catalog(),
         "dataCollection": {
@@ -114,6 +146,7 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo, i
         "uiLanguage": extension.messages.ui_locale(),
         "storage": storage,
         "tabQueryKeys": tabs::QUERY_KEYS,
+        "declarativeNetRequest": declarative_net_request::permitted(permissions).then(declarative_net_request::constants),
         "webRequest": permissions.has("webRequest"),
         "alarms": permissions.has("alarms"),
         "webNavigation": permissions.has("webNavigation"),
@@ -121,6 +154,7 @@ pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo, i
         "nativeMessaging": permissions.has("nativeMessaging"),
         // NB: The name of the API of the extension's toolbar button, if it has one.
         "action": action::namespace_of(&extension.manifest),
+        "pageAction": extension.manifest.page_action.is_some(),
         "sidebarAction": extension.manifest.sidebar_action.is_some(),
         "permissions": { "api": extension.manifest.permissions.api, "hosts": extension.manifest.permissions.hosts },
         // NB: The names of the settings of the privacy and browserSettings APIs that the extension may read.
@@ -158,6 +192,14 @@ pub enum Answer {
     Reload,
     /// dns.resolve(): the browser looks up the hostname, and the call resolves with dns::record() of what it finds.
     ResolveHost(String),
+    /// i18n.detectLanguage(): the browser asks the platform for the language of the text.
+    DetectLanguage(String),
+    /// Clear the requested browsing data, after validating every filter.
+    RemoveBrowsingData(String),
+    /// notifications: the browser manages notifications with the platform backend.
+    Notification(String),
+    /// The default description or a batch of suggestions for an address bar keyword.
+    Omnibox(String),
     LaunchWebAuthFlow(String),
     /// permissions.request(): the browser asks the user for the permissions, as JSON, unless permissions::needs_prompt()
     /// says it need not, and the call resolves with whether they were granted.
@@ -183,12 +225,14 @@ pub struct Context<'a> {
     /// extension in its own process, as the Hub knows from the process that sent it.
     pub is_content_script: bool,
     pub storage: Option<&'a mut ExtensionStorage>,
+    pub rules: Option<(&'a mut Rules, &'a Extension)>,
     pub web_requests: Option<&'a mut WebRequestListeners>,
     pub alarms: Option<&'a mut ExtensionAlarms>,
     pub menus: Option<&'a mut ExtensionMenus>,
     pub web_navigation: Option<&'a mut WebNavigationListeners>,
     /// The content scripts that the extension registered, and its files, if it may register any.
     pub registered_content_scripts: Option<(&'a mut RegisteredContentScripts, &'a dyn ExtensionFileSource)>,
+    pub user_scripts: Option<(&'a mut UserScripts, &'a dyn ExtensionFileSource)>,
     pub manifest_version: u64,
     /// Whether the manifest has the user_scripts key, which only Manifest V2 has.
     pub has_user_scripts_key: bool,
@@ -197,8 +241,6 @@ pub struct Context<'a> {
     pub optional_permissions: &'a Permissions,
     /// The optional permissions that the extension was granted, which are among `permissions`.
     pub granted_optional_permissions: &'a Permissions,
-    /// The settings of the browser, for a request of the privacy or browserSettings API.
-    pub user_settings: Option<&'a UserSettings<'a>>,
     /// The languages of the operating system, most preferred first, separated by commas, for a request of the i18n
     /// API. They go to no process before an extension asks, as a page cannot learn them.
     pub system_languages: &'a str,
@@ -206,6 +248,93 @@ pub struct Context<'a> {
     pub uninstall_url: Option<&'a mut Option<String>>,
     /// The directories with the manifests of native messaging hosts, for runtime.connectNative().
     pub native_messaging_directories: &'a [PathBuf],
+}
+
+// Keep the original value returned to onInputEntered distinct from what the browser can show on one line.
+fn omnibox_suggestions(arguments: &[Value]) -> Result<Answer, String> {
+    use super::ui_text::{MAX_TEXT_LENGTH, MAX_TITLE_LENGTH, sanitize_ui_text};
+
+    let [token, Value::Array(items)] = arguments else {
+        return Err("Expected a callback ID and suggestions".to_owned());
+    };
+    let token = token.as_u64().ok_or("Expected a callback ID")?;
+    let suggestions: Vec<_> = items
+        .iter()
+        .take(32)
+        .filter_map(|item| {
+            let content = item.get("content")?.as_str()?;
+            let description = item.get("description")?.as_str()?;
+            Some(json!({
+                "content": content,
+                "display": sanitize_ui_text(content, MAX_TEXT_LENGTH),
+                "description": description,
+                "label": sanitize_ui_text(description, MAX_TITLE_LENGTH),
+                "deletable": item.get("deletable").and_then(Value::as_bool).unwrap_or_default(),
+            }))
+        })
+        .collect();
+    Ok(Answer::Omnibox(
+        json!({ "token": token, "items": suggestions }).to_string(),
+    ))
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/notifications
+fn notification_request(function: &str, arguments: &[Value]) -> Result<Answer, String> {
+    use super::ui_text::{MAX_TEXT_LENGTH, MAX_TITLE_LENGTH, sanitize_ui_text};
+
+    let request = match (function, arguments) {
+        ("getAll", []) => json!({}),
+        ("clear", [Value::String(id)]) => json!({ "id": id }),
+        ("create" | "update", [id, Value::Object(options), image])
+            if id.is_string() || (function == "create" && id.is_null()) =>
+        {
+            // Only keep the known options, so updates can't indefinitely grow the set of fields retained for getAll().
+            expect_properties(
+                options,
+                &[
+                    "type",
+                    "iconUrl",
+                    "appIconMaskUrl",
+                    "title",
+                    "message",
+                    "contextMessage",
+                    "priority",
+                    "eventTime",
+                    "buttons",
+                    "imageUrl",
+                    "items",
+                    "progress",
+                    "isClickable",
+                    "requireInteraction",
+                    "silent",
+                ],
+            )?;
+            match tabs::optional_string(options, "type")? {
+                Some("basic" | "image" | "list" | "progress") => {}
+                None if function == "update" => {}
+                _ => return Err("Invalid notification type".to_owned()),
+            }
+            tabs::optional_string(options, "iconUrl")?;
+            let title = tabs::optional_string(options, "title")?;
+            let message = tabs::optional_string(options, "message")?;
+            if function == "create" {
+                title.ok_or("Missing notification title")?;
+                message.ok_or("Missing notification message")?;
+            }
+            // Keep the original options for getAll(). The notification manager checks the image dimensions and pixels.
+            json!({
+                "id": id,
+                "options": options,
+                "image": image,
+                "title": title.map(|text| sanitize_ui_text(text, MAX_TITLE_LENGTH)),
+                "message": message.map(|text| sanitize_ui_text(text, MAX_TEXT_LENGTH)),
+                "silent": tabs::optional_bool(options, "silent")?,
+                "requireInteraction": tabs::optional_bool(options, "requireInteraction")?,
+            })
+        }
+        _ => return Err(format!("Incorrect arguments for notifications.{function}")),
+    };
+    Ok(Answer::Notification(request.to_string()))
 }
 
 /// The longest URL that runtime.setUninstallURL() takes, as other browsers allow.
@@ -264,6 +393,21 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             Err(error) => Answer::Error(error),
         };
     }
+    if namespace == "declarativeNetRequest" {
+        let Some((rules, extension)) = context.rules.filter(|_| !context.is_content_script) else {
+            return Answer::Error("The extension does not have the declarativeNetRequest permission".into());
+        };
+        let result = match function {
+            "updateEnabledRulesets" | "getDisabledRuleIds" | "updateStaticRules" => {
+                rules.handle_static(extension, function, &arguments)
+            }
+            _ => rules.handle(function, &arguments),
+        };
+        return match result {
+            Ok(result) => Answer::Result(result.to_string()),
+            Err(error) => Answer::Error(error),
+        };
+    }
     if namespace == "webRequest" {
         let Some(web_requests) = context.web_requests else {
             return Answer::Error("The extension does not have the webRequest permission".to_owned());
@@ -305,6 +449,18 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             Err(error) => Answer::Error(error),
         };
     }
+    if namespace == "userScripts" && context.manifest_version == 3 {
+        let Some((scripts, files)) = context
+            .user_scripts
+            .filter(|_| !context.is_content_script && context.permissions.has("userScripts"))
+        else {
+            return Answer::Error("userScripts is not available".into());
+        };
+        return match scripts.handle(function, &arguments, files) {
+            Ok(value) => Answer::Result(value),
+            Err(error) => Answer::Error(error),
+        };
+    }
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/userScripts_legacy
     if namespace == "userScripts" {
         let Some((registered_content_scripts, files)) = context
@@ -335,7 +491,6 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             function,
             &arguments,
             context.permissions,
-            context.user_settings,
         ) {
             Ok(result) => Answer::Result(result.to_string()),
             Err(error) => Answer::Error(error),
@@ -346,6 +501,7 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
             return Answer::Error("permissions is not available to content scripts".to_owned());
         }
         return match permissions::handle(
+            context.manifest_version,
             context.permissions,
             context.optional_permissions,
             context.granted_optional_permissions,
@@ -392,6 +548,33 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
         ("runtime", "setUninstallURL") if !context.is_content_script => {
             set_uninstall_url(context.uninstall_url, &arguments)
         }
+        ("omnibox", "setDefaultSuggestion") if !context.is_content_script => {
+            use super::ui_text::{MAX_TITLE_LENGTH, sanitize_ui_text};
+
+            match &arguments[..] {
+                [Value::String(description)] if !description.is_empty() => {
+                    Ok(Answer::Omnibox(sanitize_ui_text(description, MAX_TITLE_LENGTH)))
+                }
+                _ => Err("Expected a non-empty description".to_owned()),
+            }
+        }
+        ("omnibox", "suggest") if !context.is_content_script => omnibox_suggestions(&arguments),
+        ("browsingData", "remove") => {
+            if context.is_content_script || !context.permissions.has("browsingData") {
+                return Answer::Error("The extension does not have the browsingData permission".to_owned());
+            }
+            super::browsing_data::request(&arguments)
+        }
+        ("notifications", _) => {
+            if context.is_content_script || !context.permissions.has("notifications") {
+                return Answer::Error("The extension does not have the notifications permission".to_owned());
+            }
+            notification_request(function, &arguments)
+        }
+        ("i18n", "detectLanguage") => match &arguments[..] {
+            [Value::String(text)] => Ok(Answer::DetectLanguage(text.clone())),
+            _ => Err("Expected a text to detect the language of".to_owned()),
+        },
         ("i18n", "getPreferredSystemLanguages") => expect_no_arguments(&arguments)
             .map(|()| Answer::Result(json!(system_languages(context.system_languages)).to_string())),
         ("runtime", "connectNative") if !context.is_content_script => connect_native(&context, &arguments),
@@ -416,7 +599,7 @@ pub fn handle_request(context: Context, namespace: &str, function: &str, argumen
 /// The longest JSON of the arguments of the function of the namespace, or none if the Hub has no such function.
 fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
     match (namespace, function) {
-        ("commands", "getAll" | "reset" | "update") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("commands", "getAll" | "reset" | "update" | "openShortcutSettings") => Some(SMALL_ARGUMENTS_LENGTH),
         ("runtime", "getPlatformInfo" | "openOptionsPage") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: Each character of the URL may take six bytes of JSON, as an escape.
         ("runtime", "setUninstallURL") => Some(6 * MAX_UNINSTALL_URL_LENGTH + 16),
@@ -430,12 +613,27 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ("storage.local" | "storage.sync" | "storage.session", "getKeys" | "setAccessLevel") => {
             Some(SMALL_ARGUMENTS_LENGTH)
         }
+        ("declarativeNetRequest", "getEnabledRulesets" | "getAvailableStaticRuleCount") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: The filter of a listener may have many URL patterns.
+        (
+            "declarativeNetRequest",
+            "getSessionRules"
+            | "getDynamicRules"
+            | "updateSessionRules"
+            | "updateDynamicRules"
+            | "isRegexSupported"
+            | "updateEnabledRulesets"
+            | "getDisabledRuleIds"
+            | "updateStaticRules",
+        ) => Some(MAX_ARGUMENTS_LENGTH),
         ("webRequest", "addListener") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
         ("webRequest", "removeListener") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: The filter of a listener may have many URL filters.
         ("webNavigation", "addListener") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
         ("webNavigation", "removeListener" | "getFrame" | "getAllFrames") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("idle", "queryState" | "setDetectionInterval" | "addListener" | "removeListener") => {
+            Some(SMALL_ARGUMENTS_LENGTH)
+        }
         ("management", "getSelf" | "getAll" | "get") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: The URLs of tabs, and the patterns of a query, may be long.
         ("tabs", "query" | "create" | "update") => Some(MAX_TABS_URL_ARGUMENTS_LENGTH),
@@ -450,10 +648,26 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ("permissions", "getAll") => Some(SMALL_ARGUMENTS_LENGTH),
         ("identity", "launchWebAuthFlow") => Some(MAX_TABS_URL_ARGUMENTS_LENGTH),
         ("dns", "resolve") => Some(SMALL_ARGUMENTS_LENGTH),
-        ("sessions", "getRecentlyClosed" | "restore") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("sessions", "getRecentlyClosed" | "restore" | "forgetClosedTab" | "forgetClosedWindow") => {
+            Some(SMALL_ARGUMENTS_LENGTH)
+        }
+        (
+            "sessions",
+            "getTabValue" | "setTabValue" | "removeTabValue" | "getWindowValue" | "setWindowValue"
+            | "removeWindowValue",
+        ) => Some(MAX_ARGUMENTS_LENGTH),
         // NB: JSON writes a character of the text in at most six bytes.
         ("history", "search") => Some(SMALL_ARGUMENTS_LENGTH + 6 * history::MAX_TEXT_LENGTH),
-        ("bookmarks", "getTree" | "getSubTree" | "getChildren" | "getRecent") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("history", "addUrl" | "deleteUrl") => Some(MAX_HISTORY_ARGUMENTS_LENGTH),
+        ("browsingData", "remove") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("history", "deleteAll") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("theme", "getCurrent" | "reset") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("theme", "update") => Some(64 * 1024),
+        ("topSites", "get") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("bookmarks", "create" | "update" | "move") => Some(MAX_BOOKMARK_EDIT_ARGUMENTS_LENGTH),
+        ("bookmarks", "getTree" | "getSubTree" | "getChildren" | "getRecent" | "remove" | "removeTree") => {
+            Some(SMALL_ARGUMENTS_LENGTH)
+        }
         // NB: A query has a text, a URL and a title.
         ("bookmarks", "search") => Some(SMALL_ARGUMENTS_LENGTH + 3 * 6 * bookmarks::MAX_QUERY_LENGTH),
         // NB: The IDs of the bookmarks of the browser are short.
@@ -464,7 +678,12 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         //     of a URL in at most two, as only quotes and backslashes need escaping in one.
         ("downloads", "download") => Some(SMALL_ARGUMENTS_LENGTH + 2 * downloads::MAX_URL_LENGTH),
         ("downloads", "search" | "erase") => Some(MAX_COOKIES_ARGUMENTS_LENGTH),
-        ("downloads", "cancel") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("downloads", "cancel" | "pause" | "resume") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("omnibox", "setDefaultSuggestion" | "suggest") => Some(MAX_ACTION_ARGUMENTS_LENGTH),
+        ("notifications", "create" | "update" | "clear") => Some(MAX_NOTIFICATION_ARGUMENTS_LENGTH),
+        ("notifications", "getAll") => Some(SMALL_ARGUMENTS_LENGTH),
+        // The renderer sends at most PageTranslation::MAXIMUM_LANGUAGE_SAMPLE_LENGTH UTF-16 code units.
+        ("i18n", "detectLanguage") => Some(SMALL_ARGUMENTS_LENGTH + 6 * 4096),
         ("i18n", "getPreferredSystemLanguages") => Some(SMALL_ARGUMENTS_LENGTH),
         // NB: An item may have many URL patterns.
         ("menus", "create" | "update") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
@@ -479,7 +698,8 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         ("contentScripts", "register") => Some(MAX_ARGUMENTS_LENGTH),
         ("contentScripts", "unregister") => Some(SMALL_ARGUMENTS_LENGTH),
         ("userScripts", "register") => Some(MAX_ARGUMENTS_LENGTH),
-        ("userScripts", "unregister") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("userScripts", "configureWorld") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("userScripts", "unregister" | "getScripts") => Some(MAX_WEB_REQUEST_FILTER_LENGTH),
         // NB: Registered content scripts may have many match patterns.
         (
             "scripting",
@@ -492,9 +712,11 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
         (
             "tabs",
             "duplicate" | "goBack" | "goForward" | "getZoom" | "setZoom" | "getZoomSettings" | "setZoomSettings"
-            | "warmup" | "detectLanguage",
+            | "warmup" | "detectLanguage" | "captureVisibleTab" | "captureTab",
         ) => Some(SMALL_ARGUMENTS_LENGTH),
-        ("tabs", "discard" | "move" | "highlight") => Some(MAX_TABS_REMOVE_ARGUMENTS_LENGTH),
+        ("tabs", "discard" | "move" | "moveInSuccession" | "highlight" | "ungroup" | "hide" | "show") => {
+            Some(MAX_TABS_REMOVE_ARGUMENTS_LENGTH)
+        }
         // NB: A new window may open many long URLs.
         ("windows", "create") => Some(MAX_TABS_URL_ARGUMENTS_LENGTH),
         (
@@ -527,7 +749,8 @@ fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
             | "show"
             | "hide"
             | "isShown"
-            | "getUserSettings",
+            | "getUserSettings"
+            | "openPopup",
         ) => Some(SMALL_ARGUMENTS_LENGTH),
         _ => None,
     }
@@ -555,6 +778,17 @@ pub fn read_arguments(namespace: &str, function: &str, arguments_json: &str) -> 
     match parse_json(arguments_json, "The arguments are")? {
         Value::Array(arguments) => Ok(arguments),
         _ => Err("The arguments are not a list".to_owned()),
+    }
+}
+
+/// Checks that the details have only the properties, as other browsers check them against their schema.
+pub(super) fn expect_properties(details: &Map<String, Value>, properties: &[&str]) -> Result<(), String> {
+    match details.keys().find(|key| !properties.contains(&key.as_str())) {
+        Some(key) => Err(format!(
+            "Unexpected property \"{}\"",
+            key.chars().take(64).collect::<String>()
+        )),
+        None => Ok(()),
     }
 }
 
@@ -695,7 +929,7 @@ fn connect_native(context: &Context, arguments: &[Value]) -> Result<Answer, Stri
 }
 
 fn expect_no_arguments(arguments: &[Value]) -> Result<(), String> {
-    if arguments.iter().any(|argument| !argument.is_null()) {
+    if !matches!(arguments, [] | [Value::Null]) {
         return Err("Too many arguments".to_owned());
     }
     Ok(())
@@ -748,17 +982,18 @@ mod tests {
             document: (1, 1),
             is_content_script: false,
             storage,
+            rules: None,
             web_requests: None,
             alarms: None,
             menus: None,
             web_navigation: None,
             registered_content_scripts: None,
+            user_scripts: None,
             manifest_version: 2,
             has_user_scripts_key: false,
             permissions: &NO_PERMISSIONS,
             optional_permissions: &NO_PERMISSIONS,
             granted_optional_permissions: &NO_PERMISSIONS,
-            user_settings: None,
             system_languages: "",
             uninstall_url: None,
             native_messaging_directories: &[],
@@ -1203,5 +1438,10 @@ mod tests {
         // NB: remove() takes every ID that create() takes, whose JSON may be six times as long.
         let id = "\u{1}".repeat(menus::MAX_ID_LENGTH);
         assert!(read_arguments("menus", "remove", &json!([id]).to_string()).is_ok());
+        // NB: The ID of a user script may be as long as what register() takes.
+        let ids = json!([{ "ids": ["a".repeat(SMALL_ARGUMENTS_LENGTH)] }]).to_string();
+        for function in ["getScripts", "unregister"] {
+            assert!(read_arguments("userScripts", function, &ids).is_ok());
+        }
     }
 }

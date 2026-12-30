@@ -7,8 +7,8 @@
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BookmarkStore.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/BrowserWindow.h>
@@ -41,6 +41,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
+#include <QMargins>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -56,6 +57,12 @@
 #include <QtMath>
 
 namespace Ladybird {
+
+// 30 px of the bar is shown, with its 24 px bookmarks 2 px off the top. The bottom margin includes the 1 px separator.
+// QToolBar offsets its items horizontally by its top margin and vertically by its left margin, so the two must be
+// equal. The container hides the top margin that is not needed.
+static constexpr QMargins BOOKMARKS_BAR_MARGINS { 8, 8, 8, 4 };
+static constexpr int BOOKMARKS_BAR_HIDDEN_TOP_MARGIN = 6;
 
 // Bookmarks are buttons at least 24 px tall with 6 px corners, padded as much after their title as before their
 // favicon.
@@ -537,6 +544,12 @@ void BookmarksBar::rebuild()
     }
 }
 
+static int bookmark_button_height()
+{
+    QFontMetrics title_font_metrics(ChromeStyle::chrome_title_font());
+    return max(BOOKMARK_BUTTON_HEIGHT, title_font_metrics.height() + (2 * BOOKMARK_BUTTON_VERTICAL_PADDING));
+}
+
 int BookmarksBar::set_up_bookmark_button(QToolButton& button, QString const& title)
 {
     button.setProperty(BOOKMARK_ITEM_PROPERTY, true);
@@ -546,7 +559,7 @@ int BookmarksBar::set_up_bookmark_button(QToolButton& button, QString const& tit
     auto option = bookmark_button_style_option(button);
 
     QFontMetrics title_font_metrics(ChromeStyle::chrome_title_font());
-    auto height = max(BOOKMARK_BUTTON_HEIGHT, title_font_metrics.height() + (2 * BOOKMARK_BUTTON_VERTICAL_PADDING));
+    auto height = bookmark_button_height();
     auto max_size_rect = QRect { 0, 0, BOOKMARK_BUTTON_MAX_WIDTH, height };
 
     auto layout = bookmark_button_layout(button, option, title, max_size_rect);
@@ -575,13 +588,22 @@ QPixmap BookmarksBar::bookmark_button_image(QIcon const& icon, QString const& ti
     return button.grab();
 }
 
-void BookmarksBar::show_context_menu(QPoint position, Optional<BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
+void BookmarksBar::show_context_menu(QPoint position, Optional<WebView::BookmarkItem const&> item, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id)
 {
     if (!current_view())
         return;
 
     auto type = !item.has_value() ? Bookmarks::ContextMenuType::Bar : (item->is_bookmark() ? Bookmarks::ContextMenuType::Bookmark : Bookmarks::ContextMenuType::Folder);
     auto& menu = Application::bookmarks().create_context_menu(*this, type, item.has_value() ? item->id : String {}, target_folder_id.copy(), parent_folder_id.copy());
+    execute_context_menu_later(m_context_menu, menu, position);
+}
+
+void BookmarksBar::show_context_menu_for_items(QPoint position, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete)
+{
+    if (!current_view())
+        return;
+
+    auto& menu = Application::bookmarks().create_context_menu_for_items(*this, item_ids, AK::move(on_move), AK::move(on_delete));
     execute_context_menu_later(m_context_menu, menu, position);
 }
 
@@ -1070,7 +1092,7 @@ void BookmarksBar::drop_dragged_item(QPoint global_position)
         folder_menu = nullptr;
     auto folder_id = folder_menu ? ak_string_from_qstring(folder_menu->property("id").toString()) : Optional<String> {};
 
-    auto parent_folder = folder_id.has_value() ? store.find_item_by_id(*folder_id) : Optional<BookmarkItem const&> {};
+    auto parent_folder = folder_id.has_value() ? store.find_item_by_id(*folder_id) : Optional<WebView::BookmarkItem const&> {};
     auto const& siblings = parent_folder.has_value() ? parent_folder->folder().children : store.root_items();
     auto current_index = siblings.find_first_index_if([&](auto const& item) { return item.id == id; });
 
@@ -1308,7 +1330,11 @@ void BookmarksBar::paintEvent(QPaintEvent* event)
 void BookmarksBar::changeEvent(QEvent* event)
 {
     QToolBar::changeEvent(event);
-    if (event->type() == QEvent::FontChange && m_has_been_built)
+
+    // QToolBar sets all four margins to the left padding from its style sheet whenever its style changes.
+    if (event->type() == QEvent::StyleChange)
+        layout()->setContentsMargins(BOOKMARKS_BAR_MARGINS);
+    else if (event->type() == QEvent::FontChange && m_has_been_built)
         rebuild();
 }
 
@@ -1522,7 +1548,7 @@ bool BookmarksBarContainer::shows_over_page() const
 
 bool BookmarksBarContainer::can_expand_on_hover() const
 {
-    return !m_suppressed && shows_over_page() && m_page_stack.isVisible() && m_toolbar.isVisible() && !window()->isFullScreen()
+    return !m_suppressed && shows_over_page() && m_page_stack.isVisible() && m_toolbar.isVisible()
         && !(m_tab && m_tab->is_loaded() && m_tab->location_edit().property("autocompleteOpen").toBool());
 }
 
@@ -1598,12 +1624,15 @@ void BookmarksBarContainer::update_geometry()
     auto show_bookmarks_bar = settings.appearance().show_bookmarks_bar;
     auto on_hover = show_bookmarks_bar == WebView::ShowBookmarksBar::OnHover;
 
-    auto visible = !m_suppressed && !window()->isFullScreen()
+    auto visible = !m_suppressed
         && (show_bookmarks_bar == WebView::ShowBookmarksBar::Always
             || (on_hover && m_hover_expanded)
-            || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage && m_tab && m_tab->url() == settings.new_tab_page_url()));
+            || (show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage && m_tab && m_tab->is_new_tab_page()));
 
-    auto full_height = m_bar->sizeHint().height();
+    // Without any bookmarks, the bar is as tall as it is with them.
+    auto minimum_bar_height = bookmark_button_height() + BOOKMARKS_BAR_MARGINS.top() + BOOKMARKS_BAR_MARGINS.bottom();
+    auto bar_height = max(m_bar->sizeHint().height(), minimum_bar_height);
+    auto full_height = bar_height - BOOKMARKS_BAR_HIDDEN_TOP_MARGIN;
     auto height = on_hover
         ? min(qRound(full_height * m_hover_expand_progress), m_page_stack.height())
         : full_height;
@@ -1612,9 +1641,12 @@ void BookmarksBarContainer::update_geometry()
     setFixedHeight(height);
     if (on_hover)
         setGeometry(m_page_stack.x(), m_page_stack.y(), m_page_stack.width(), height);
-    m_bar->setGeometry(0, height - full_height, width(), full_height);
+    m_bar->setGeometry(0, height - bar_height, width(), bar_height);
     set_view_overlay_height(on_hover && visible ? height : 0);
+    auto visibility_changed = visible == isHidden();
     setVisible(visible);
+    if (visibility_changed && show_bookmarks_bar == WebView::ShowBookmarksBar::OnNewTabPage)
+        parentWidget()->layout()->activate();
 
     if (on_hover && visible) {
         raise();

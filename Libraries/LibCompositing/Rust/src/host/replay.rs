@@ -5,19 +5,22 @@
  */
 
 use crate::display_list::commands::{
-    CanvasId, ClipMode, DisplayListGlyph, DisplayListGradientSpreadMethod, FontResourceId, ImageFrameResourceId,
-    OptionalAffineTransform, OptionalColor, OptionalFloatRect, Repeat, ReplayClip, ReplayLayer, VideoSinkHandle,
+    Blend, ClipMode, DisplayListGlyph, DisplayListGradientSpreadMethod, FontResourceId, FontSmoothing,
+    ImageFrameResourceId, OptionalFloatRect, Repeat, ReplayClip, ReplayLayer, VideoSinkHandle,
 };
 use crate::display_list::replay::{ImageSource, Paint, PaintRaster, PaintSource, ReplayPainter, Shape, UseImage};
 use ak::Span;
+use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
 use libgfx_rust::path::ffi::PathGeometryData;
 use libgfx_rust::{
-    AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize,
-    FloatVector3, GradientInterpolationMethod, IntRect, IntSize, JoinStyle, ScalingMode, WindingRule,
+    AffineTransform, CapStyle, Color, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, FloatVector3,
+    GradientInterpolationMethod, IntRect, IntSize, JoinStyle, ScalingMode, WindingRule,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// Pixels of a surface of the compositor, such as a tile of a layer, drawn without resampling where the two rects have
 /// one size and the painter's matrix only translates by whole pixels: those of `source_rect`, over `target_rect`.
@@ -60,7 +63,7 @@ pub struct Gradient<'a> {
     pub end_radius: f32,
     pub start_angle: f32,
     pub end_angle: f32,
-    pub transform: OptionalAffineTransform,
+    pub transform: AffineTransform,
     pub colors: Span<'a, Color>,
     pub positions: Span<'a, f32>,
     pub spread_method: DisplayListGradientSpreadMethod,
@@ -79,7 +82,7 @@ pub struct ImagePattern {
     /// Whether each tile is the whole picture at its own size, from the origin, in place of what the rects say.
     pub tiles_at_picture_size: bool,
     pub repeat: Repeat,
-    pub transform: OptionalAffineTransform,
+    pub transform: AffineTransform,
     pub scaling_mode: ScalingMode,
     pub apply_force_dark: bool,
     pub force_dark_as_fill: bool,
@@ -105,7 +108,7 @@ pub struct GlyphRunDraw<'a> {
     pub scale: f32,
     /// Condenses the glyphs and their positions towards the start of the baseline.
     pub horizontal_scale: f32,
-    pub font_smoothing: u8,
+    pub font_smoothing: FontSmoothing,
     pub lcd_antialiased: bool,
     pub stroke_width: f32,
 }
@@ -163,8 +166,7 @@ pub struct ImageDraw<'a> {
     pub src_rect: OptionalFloatRect,
     pub dst_rect: FloatRect,
     pub scaling_mode: ScalingMode,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub blend: Blend,
     pub opacity: f32,
     pub anti_aliased: bool,
     pub filter_bytes: Span<'a, u8>,
@@ -176,8 +178,7 @@ impl Default for ImageDraw<'_> {
             src_rect: OptionalFloatRect::default(),
             dst_rect: FloatRect::default(),
             scaling_mode: ScalingMode::default(),
-            compositing_and_blending_operator: CompositingAndBlendingOperator::default(),
-            isolated_backdrop_color: OptionalColor::default(),
+            blend: Blend::NORMAL,
             opacity: 1.0,
             anti_aliased: true,
             filter_bytes: Span::default(),
@@ -199,8 +200,7 @@ pub enum ImageSourceKind {
     #[default]
     ImageFrame,
     Canvas,
-    VideoSink,
-    HeldVideoFrame,
+    VideoFrame,
     Surface,
 }
 
@@ -209,9 +209,10 @@ pub enum ImageSourceKind {
 pub struct FfiImageSource {
     pub kind: ImageSourceKind,
     pub image_frame: ImageFrameSource,
-    pub canvas_id: CanvasId,
     pub video_sink_handle: VideoSinkHandle,
-    pub generation: u64,
+    /// What an `OpaqueVideoFrame` points to, lent for the call.
+    pub video_frame: Option<NonNull<c_void>>,
+    /// The surface of a canvas or of the frame of another context, lent for the call.
     pub surface: Option<NonNull<c_void>>,
 }
 
@@ -225,8 +226,7 @@ pub struct FfiPaint<'a> {
     pub raster: Option<NonNull<c_void>>,
     pub pattern: ImagePattern,
     pub opacity: f32,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
-    pub isolated_backdrop_color: OptionalColor,
+    pub blend: Blend,
     pub anti_aliased: bool,
     pub blur_sigma: f32,
     pub blur_ignores_matrix: bool,
@@ -252,6 +252,8 @@ impl Drop for FfiRaster {
 pub struct CanvasAtStart {
     pub matrix: FloatMatrix4x4,
     pub clip_bounds: IntRect,
+    /// The pixels of the target that can come to be seen, also the ones outside of the clip.
+    pub shown_rect: IntRect,
     pub allows_lcd_text: bool,
 }
 
@@ -293,6 +295,14 @@ pub struct FfiRasterPainter {
         *mut c_void,
     ) -> *mut c_void,
     pub draw_raster: unsafe extern "C" fn(*mut c_void, *mut c_void, *const RasterDraw),
+    /// Gives a `Gfx::DecodedImageFrame` allocated with `new`, or null.
+    pub paint_image_frame: unsafe extern "C" fn(
+        *mut c_void,
+        IntSize,
+        *const CanvasAtStart,
+        unsafe extern "C" fn(*mut c_void, *mut FfiRasterPainter),
+        *mut c_void,
+    ) -> *mut c_void,
     pub fill: unsafe extern "C" fn(*mut c_void, *const FfiShape, *const FfiPaint),
     pub stroke: unsafe extern "C" fn(*mut c_void, *const FfiShape, *const Stroke, *const FfiPaint),
     pub release_raster: unsafe extern "C" fn(*mut c_void),
@@ -451,6 +461,26 @@ impl ReplayPainter for FfiRasterPainter {
         unsafe { (self.draw_raster)(self.context, raster.raster.as_ptr(), draw) };
     }
 
+    fn paint_image_frame(
+        &mut self,
+        size: IntSize,
+        start: CanvasAtStart,
+        mut paint: PaintRaster<'_, Self>,
+    ) -> Option<ImageFrameHandle> {
+        // SAFETY: The C++ painter reads the canvas, and has the frame painted, before it returns, and hands the frame
+        //         over.
+        unsafe {
+            let frame = (self.paint_image_frame)(
+                self.context,
+                size,
+                &raw const start,
+                paint_raster_through_its_painter,
+                (&raw mut paint).cast(),
+            );
+            (!frame.is_null()).then(|| ImageFrameHandle::adopt(frame))
+        }
+    }
+
     fn fill(&mut self, shape: &Shape<'_>, paint: &Paint<'_, FfiRaster>) {
         let (shape, paint) = (ffi_shape(shape), ffi_paint(paint));
         // SAFETY: The raster of the paint is live, and the C++ painter reads the shape and the paint synchronously.
@@ -525,23 +555,15 @@ fn ffi_image_source(source: &ImageSource) -> FfiImageSource {
             image_frame,
             ..Default::default()
         },
-        ImageSource::Canvas(canvas_id) => FfiImageSource {
+        ImageSource::Canvas(ref surface) => FfiImageSource {
             kind: ImageSourceKind::Canvas,
-            canvas_id,
+            surface: NonNull::new(Rc::as_ptr(surface).cast_mut().cast()),
             ..Default::default()
         },
-        ImageSource::VideoSink(video_sink_handle) => FfiImageSource {
-            kind: ImageSourceKind::VideoSink,
-            video_sink_handle,
-            ..Default::default()
-        },
-        ImageSource::HeldVideoFrame {
-            sink_handle,
-            generation,
-        } => FfiImageSource {
-            kind: ImageSourceKind::HeldVideoFrame,
+        ImageSource::VideoFrame { sink_handle, ref frame } => FfiImageSource {
+            kind: ImageSourceKind::VideoFrame,
             video_sink_handle: sink_handle,
-            generation,
+            video_frame: NonNull::new(Arc::as_ptr(frame).cast_mut().cast()),
             ..Default::default()
         },
         ImageSource::Surface(surface) => FfiImageSource {
@@ -578,8 +600,7 @@ fn ffi_paint<'a>(paint: &Paint<'a, FfiRaster>) -> FfiPaint<'a> {
     };
     FfiPaint {
         opacity: paint.opacity,
-        compositing_and_blending_operator: paint.compositing_and_blending_operator,
-        isolated_backdrop_color: paint.isolated_backdrop_color,
+        blend: paint.blend,
         anti_aliased: paint.anti_aliased,
         blur_sigma: paint.blur_sigma,
         blur_ignores_matrix: paint.blur_ignores_matrix,

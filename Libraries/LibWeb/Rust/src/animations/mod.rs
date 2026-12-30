@@ -6,7 +6,10 @@
 
 //! Web Animations.
 
+pub(crate) mod animated_style_updates;
 pub(crate) mod animation;
+pub(crate) mod animation_effect;
+pub(crate) mod animation_frame;
 pub mod bindings_api;
 pub(crate) mod clock_plan;
 pub(crate) mod composite_order;

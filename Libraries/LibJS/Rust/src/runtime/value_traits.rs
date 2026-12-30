@@ -16,11 +16,18 @@ use crate::runtime::value::same_value;
 pub struct ValueTraitsKey(pub Value);
 
 impl Hash for ValueTraitsKey {
+    // OPTIMIZATION: Inlined, the state of the hasher stays in registers.
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         let value = self.0;
         assert!(!value.is_empty());
         if value.is_string() {
-            value.as_string().utf16_string_view().hash(state);
+            let string = value.as_string();
+            // OPTIMIZATION: Hash all the code units in a short string in a single write.
+            match string.short_string_word() {
+                Some(word) => state.write_u64(word),
+                None => string.utf16_string_view().hash(state),
+            }
             return;
         }
 

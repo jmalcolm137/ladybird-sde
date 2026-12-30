@@ -5,7 +5,7 @@
  */
 
 use core::cell::{Cell, OnceCell, Ref};
-use core::ops::{ControlFlow, Deref};
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -17,7 +17,7 @@ use crate::gc::class::{Extends, GcCell, cast_ref, define_cell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::environment::{Environment, PrivateEnvironment};
@@ -77,10 +77,15 @@ unsafe impl Trace for EcmascriptFunctionObjectStorage {
             unsafe { visitor.visit_owned_slots(&**class_data) };
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The class data is outside the heap, and class_data_to_add_to() dirties the function before it changes.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: EcmascriptFunctionObject::internal_get_own_property,
+    internal_get_own_property: Some(EcmascriptFunctionObject::internal_get_own_property),
     // NB: Functions answer for "length", "name" and "prototype" before creating them lazily, whatever their shape
     //     holds. They answer for other names like ordinary objects.
     is_cacheable_for_absence_of: |_, _, property_key| {
@@ -93,7 +98,7 @@ pub static ECMASCRIPT_FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
                 | ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION,
         )
     }),
-    internal_own_property_keys: EcmascriptFunctionObject::internal_own_property_keys,
+    internal_own_property_keys: Some(EcmascriptFunctionObject::internal_own_property_keys),
     internal_call: Some(EcmascriptFunctionObject::internal_call),
     internal_construct: Some(EcmascriptFunctionObject::internal_construct),
     has_constructor: |object| as_ecmascript_function(object).has_constructor(),
@@ -121,6 +126,11 @@ unsafe impl Trace for EcmascriptFunctionObject {
         self.fields().environment.trace(visitor);
         visitor.visit_member(&self.fields().shared_data);
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The environment and the shared data are members, and the rest is the FunctionObject's.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 define_cell!(
@@ -138,21 +148,13 @@ unsafe impl Trace for EcmascriptFunctionObjectWithRareData {
         self.home_object.trace(visitor);
         self.storage.trace(visitor);
     }
-}
 
-impl Deref for EcmascriptFunctionObjectWithRareData {
-    type Target = EcmascriptFunctionObject;
-
-    fn deref(&self) -> &EcmascriptFunctionObject {
-        &self.base
-    }
-}
-
-impl Deref for EcmascriptFunctionObject {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_parts([
+            EcmascriptFunctionObject::edge_stores(),
+            NullableMember::<Object>::edge_stores(),
+            EcmascriptFunctionObjectStorage::edge_stores(),
+        ])
     }
 }
 
@@ -174,13 +176,16 @@ pub fn value_as_ecmascript_function_object(value: Value) -> Option<Gc<Ecmascript
     as_ecmascript_function_object(value.as_object())
 }
 
-fn performs_prepare_for_tail_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
+/// Whether `function` is one of the builtins that forward their call to another function, whose frames the legacy
+/// `caller` property and stack traces skip: JIT code calls and constructs their targets without them.
+pub(crate) fn forwards_its_call(vm: &Vm, function: Gc<FunctionObject>) -> bool {
     let Some(function) = function.upcast::<Object>().downcast::<RawNativeFunction>() else {
         return false;
     };
     FunctionPrototype::is_call_function(vm, &function)
         || FunctionPrototype::is_apply_function(vm, &function)
         || ReflectObject::is_apply_function(vm, &function)
+        || ReflectObject::is_construct_function(vm, &function)
 }
 
 fn prototype_for_function_kind(realm: Gc<Realm>, kind: FunctionKind) -> Gc<Object> {
@@ -248,7 +253,7 @@ impl EcmascriptFunctionObject {
         if shared_data.closure_count() == ClosureCount::None {
             shared_data.script_or_module.set(vm.get_active_script_or_module());
         }
-        shared_data.note_closure_created();
+        shared_data.note_closure_created(vm);
         let is_method = home_object.is_some();
         let function = if private_environment.is_some() || is_method || shared_data.is_class_constructor() {
             let function = allocate_object(vm, |defer_gc| EcmascriptFunctionObjectWithRareData {
@@ -488,12 +493,22 @@ impl EcmascriptFunctionObject {
     }
 
     /// Whether the function has the property `property_key` without having made it yet, which looking it up makes.
-    #[cfg(feature = "jit")]
     pub(crate) fn has_lazy_property(&self, property_key: &PropertyKey) -> bool {
         (self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME)
             && (*property_key == NAMES.length || *property_key == NAMES.name))
             || (self.has_flag(ecmascript_function_flags::MAY_NEED_LAZY_PROTOTYPE_INSTANTIATION)
                 && *property_key == NAMES.prototype)
+    }
+
+    /// The values of "length" and "name" while the function has not made them yet, which are the values making them
+    /// gives them, or `None`.
+    #[inline(always)]
+    pub(crate) fn lazy_length_and_name(&self, vm: &Vm) -> Option<(Value, Value)> {
+        if !self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
+            return None;
+        }
+        let name = PrimitiveString::create_from_fly_string(vm, &self.name());
+        Some((Value::from_i32(self.function_length()), Value::from_string(name)))
     }
 
     pub(crate) fn reify_lazy_property(&self, vm: &Vm, property_key: &PropertyKey) {
@@ -644,7 +659,7 @@ impl EcmascriptFunctionObject {
     pub(crate) fn frame_info_for_executable(&self, executable: &Executable, argument_count: usize) -> StackFrameInfo {
         StackFrameInfo {
             registers_and_locals_count: executable.registers_and_locals_count(),
-            constant_count: u32::try_from(executable.constants().len()).expect("the constant count fits in u32"),
+            constant_count: executable.constant_count(),
             argument_count: u32::try_from(argument_count)
                 .expect("the argument count fits in u32")
                 .max(self.formal_parameter_count()),
@@ -891,6 +906,12 @@ impl EcmascriptFunctionObject {
         // NB: Callers skip OrdinaryCallBindThis for functions that do not use the supplied receiver, including arrows.
         debug_assert!(self.uses_this() && self.this_mode() != ThisMode::Lexical);
 
+        // OPTIMIZATION: An object is the this value in both of the other modes, and most functions have no environment
+        //               that keeps it.
+        if this_argument.is_object() && !self.shared_data().function_environment_has_this_binding() {
+            return this_argument;
+        }
+
         // 3. Let calleeRealm be F.[[Realm]].
         let callee_realm = self.realm().expect("an ECMAScript function has a realm");
 
@@ -1029,6 +1050,9 @@ impl EcmascriptFunctionObject {
     }
 
     fn class_data_to_add_to(&self) -> &GcRefCell<ClassData> {
+        // NB: The class data is outside the heap, where its own barrier records nothing.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         self.with_rare_data()
             .expect("a class constructor or a field initializer has rare data")
             .storage
@@ -1240,9 +1264,11 @@ impl EcmascriptFunctionObject {
                 return ControlFlow::Continue(());
             };
 
-            // NB: The spec has these built-ins perform PrepareForTailCall(), which discards their execution context
-            //     before they call this function. We don't implement it, so skip the frames we keep for them.
-            if performs_prepare_for_tail_call(vm, function) {
+            // NB: The spec has call, apply and Reflect.apply perform PrepareForTailCall(), which discards their
+            //     execution context before they call this function. We don't implement it, so skip the frames we keep
+            //     for them. JIT code calls and constructs the targets of these builtins and of Reflect.construct
+            //     without a frame of the builtin, so the frame of Reflect.construct is skipped too.
+            if forwards_its_call(vm, function) {
                 return ControlFlow::Continue(());
             }
 

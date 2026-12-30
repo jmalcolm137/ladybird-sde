@@ -16,8 +16,8 @@
             iframe.contentWindow.postMessage(command, "*");
             for (const line of (await nextMessage(message => message.command === command)).lines) println(line);
         };
-        const click = async () => {
-            println(`click: "${await internals.clickExtensionAction(id)}"`);
+        const click = async (button = 0, modifiers = 0) => {
+            println(`click: "${await internals.clickExtensionAction(id, button, modifiers)}"`);
             const { clicked, permission } = await nextMessage(message => message.clicked !== undefined);
             println(`onClicked: ${clicked}`);
             println(`request: ${permission}`);
@@ -32,13 +32,26 @@
         // NB: The extensions go away after the test, and so does the popup that it opens.
         let pageAction = null;
         try {
+            println(`initial toolbar state: ${JSON.parse(await internals.extensionActionState(id)).enabled}`);
             await run("values");
             await printState("state");
             println(`click while disabled: "${await internals.clickExtensionAction(id)}"`);
             await run("enable");
             await run("listen");
-            await internals.answerNextExtensionPermissionPrompt(id, "allow");
+            const pin = async pinned => println(`pin ${pinned}: "${await internals.setExtensionPinned(id, pinned)}"`);
+            const pinChange = async () => {
+                const { details, settings } = await nextMessage(message => message.settings);
+                println(`onUserSettingsChanged: ${JSON.stringify(details)}, current: ${JSON.stringify(settings)}`);
+            };
+            await pin(false);
+            await pinChange();
+            // The redundant unpin must not send a second notification.
+            await pin(false);
+            await pin(true);
+            await pinChange();
             await click();
+            await click(0, 5); // Shift and Alt
+            println(`secondary click: "${await internals.clickExtensionAction(id, 2)}"`);
             const other = document.createElement("iframe");
             other.src = `moz-extension://${uuid}/war/action-page.html?after-click`;
             document.body.appendChild(other);
@@ -50,13 +63,20 @@
             await printState("with an icon file");
             await run("svg icon");
             await printState("with an SVG icon");
+            await run("data URL icon");
+            await printState("with an inline SVG icon");
             await run("large icon");
             await printState("with a large icon");
             await run("reset icon");
             await printState("with the icon of the manifest");
             await run("badge color");
             await printState("with a transparent badge");
+            await run("window values");
+            await printState("window overrides");
+            await run("reset window");
             await run("popup");
+            // Middle click still delivers onClicked when a normal click would open a popup.
+            await click(1, 4); // Shift
             println(`click with a popup: "${await internals.clickExtensionAction(id)}"`);
             // NB: The popup is open at once, and has the URL of its document once that loads.
             let popupState = await internals.extensionPopupStateChange("null");
@@ -67,6 +87,9 @@
             await click();
             await run("other tab");
             await run("options");
+            await run("invalid changes");
+            await run("invalid queries");
+            await run("array iterator");
 
             pageAction = JSON.parse(await internals.loadTestExtension("page-action"));
             const pageActionFrame = document.createElement("iframe");
@@ -76,7 +99,6 @@
                 message => message.lines !== undefined && message.command === undefined
             );
             for (const line of pageActionReport.lines) println(line);
-            await internals.answerNextExtensionPermissionPrompt(pageAction.id, "allow");
             await internals.clickExtensionAction(pageAction.id);
             println(`page action request: ${(await nextMessage(message => message.permission)).permission}`);
             println(`page action: ${JSON.parse(await internals.extensionActionState(pageAction.id)).enabled}`);

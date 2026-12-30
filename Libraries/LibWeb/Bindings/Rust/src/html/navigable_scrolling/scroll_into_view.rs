@@ -9,7 +9,6 @@
 use libcompositing_rust::css_pixels::CssPixelPoint;
 use libjs_rust::api::{MarkedVec, Value, Vm};
 use libweb_rust::dom::cssom_view::{self, ScrollLayoutUpdate};
-use libweb_rust::dom::range::RangeCell;
 use libweb_rust::html::scroll_into_view::{
     ScrollIntoViewAlignment, ScrollIntoViewMode, ScrollIntoViewSteps, ScrollIntoViewTarget,
 };
@@ -19,10 +18,8 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{realm_of_node_document, with_temporary_execution_context};
 use crate::bindings::promise::get_promise_for_wait_for_all;
 use crate::bindings::world::{self, StoredPromise};
-
-fn cell_pointer(node: &NodeCell) -> *mut core::ffi::c_void {
-    (&raw const *node).cast_mut().cast()
-}
+use crate::dom::abstract_range::cell_of_range;
+use crate::dom::static_range::StaticRange;
 
 struct Steps<'vm> {
     behavior: ScrollBehavior,
@@ -35,17 +32,12 @@ impl ScrollIntoViewSteps for Steps<'_> {
         let active_document = scrolling
             .active_document()
             .expect("the navigable of a document has it as its active document");
-        let visual_viewport = active_document.visual_viewport();
+        let mut visual_viewport = active_document.visual_viewport();
         (
             visual_viewport.offset(),
-            visual_viewport.width_value(),
-            visual_viewport.height_value(),
+            visual_viewport.width(),
+            visual_viewport.height(),
         )
-    }
-
-    fn is_same_origin(&self, document: &NodeCell, other: &NodeCell) -> bool {
-        // SAFETY: The documents are live.
-        unsafe { crate::dom::document::web_dom_document_is_same_origin(cell_pointer(document), cell_pointer(other)) }
     }
 
     fn perform_a_scroll(&mut self, document: &NodeCell, element: Option<&NodeCell>, position: CssPixelPoint) {
@@ -53,9 +45,10 @@ impl ScrollIntoViewSteps for Steps<'_> {
             return;
         };
         let element = element.map(|element| {
-            // SAFETY: The element is live.
-            let cell = unsafe { CppCell::from_raw(cell_pointer(element)) };
-            (cell, cssom_view::unique_id_of(on_main_thread(), element))
+            (
+                CppCell::of_node(element),
+                cssom_view::unique_id_of(on_main_thread(), element),
+            )
         });
         let promise = scrolling.perform_a_scroll(element, position, self.behavior, None);
         self.ancestor_promises.push(promise);
@@ -80,7 +73,7 @@ pub(crate) fn scroll_a_target_into_view(
     //         not necessarily have a JavaScript execution context. The scrolling algorithms create
     //         promises even when their caller does not request one, so provide the target Document's
     //         relevant settings object while those promises are created and resolved.
-    with_temporary_execution_context(realm_of_node_document(cell_pointer(target_node)), || {
+    with_temporary_execution_context(realm_of_node_document(target_node), || {
         let vm = Vm::of_this_thread();
         let mut steps = Steps {
             behavior,
@@ -135,7 +128,7 @@ pub(crate) fn scroll_element_into_view(
     // 7. If the element does not have any associated box, or is not available to user-agent features, then return a
     //    resolved Promise and abort the remaining steps.
     cssom_view::update_layout_for_scroll(on_main_thread(), element, ScrollLayoutUpdate::ScrollIntoView);
-    with_temporary_execution_context(realm_of_node_document(cell_pointer(element)), || {
+    with_temporary_execution_context(realm_of_node_document(element), || {
         if !cssom_view::has_layout_box(on_main_thread(), element) {
             if let Some(promise) = promise {
                 promise.resolve(Vm::of_this_thread(), Value::UNDEFINED);
@@ -159,32 +152,56 @@ pub(crate) fn scroll_element_into_view(
     });
 }
 
-/// Scrolls `element` into view as scrollIntoView() does with `behavior`, `block` and `inline`, or where `element` is
-/// null, scrolls the target `range` into view with them.
-///
-/// # Safety
-///
-/// The element or the range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_dom_scroll_into_view(
-    element: Option<&NodeCell>,
-    range: Option<&RangeCell>,
+/// Scrolls `target` into view, an element as scrollIntoView() does with the options.
+pub(super) fn scroll_into_view(
+    target: ScrollIntoViewTarget<'_>,
     behavior: ScrollBehavior,
     block: ScrollIntoViewAlignment,
     inline: ScrollIntoViewAlignment,
     scroll_mode: ScrollIntoViewMode,
 ) {
-    match (element, range) {
-        (Some(element), _) => scroll_element_into_view(element, behavior, block, inline, false, None, scroll_mode),
-        (None, Some(range)) => scroll_a_target_into_view(
-            ScrollIntoViewTarget::Range(range),
-            behavior,
-            block,
-            inline,
-            None,
-            None,
-            scroll_mode,
-        ),
-        (None, None) => unreachable!("a target is scrolled into view"),
+    match target {
+        ScrollIntoViewTarget::Element(element) => {
+            scroll_element_into_view(element, behavior, block, inline, false, None, scroll_mode);
+        }
+        ScrollIntoViewTarget::Range(_) => {
+            scroll_a_target_into_view(target, behavior, block, inline, None, None, scroll_mode);
+        }
     }
+}
+
+/// Scrolls the caret at `offset` in `text` into view, as near as it takes, if it has a client rect.
+pub(super) fn scroll_caret_into_view(text: &NodeCell, offset: u32) {
+    // OPTIMIZATION: A live range would stay registered with the document until it is garbage collected, and every
+    //               change to the DOM would have to adjust it until then.
+    let caret = StaticRange::create(Vm::of_this_thread(), on_main_thread(), (text, offset), (text, offset));
+    let range = cell_of_range(&caret);
+    // NB: A cursor on an empty line has no client rect to bring into view, and the text control already shows it.
+    if cssom_view::range_get_client_rects(on_main_thread(), range).is_empty() {
+        return;
+    }
+    scroll_into_view(
+        ScrollIntoViewTarget::Range(range),
+        ScrollBehavior::Instant,
+        ScrollIntoViewAlignment::Nearest,
+        ScrollIntoViewAlignment::Nearest,
+        ScrollIntoViewMode::Always,
+    );
+}
+
+/// scroll_into_view(), for C++, of `element`.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_dom_scroll_into_view(
+    element: &NodeCell,
+    behavior: ScrollBehavior,
+    block: ScrollIntoViewAlignment,
+    inline: ScrollIntoViewAlignment,
+) {
+    scroll_into_view(
+        ScrollIntoViewTarget::Element(element),
+        behavior,
+        block,
+        inline,
+        ScrollIntoViewMode::Always,
+    );
 }

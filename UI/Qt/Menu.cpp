@@ -5,8 +5,8 @@
  */
 
 #include <LibURL/Parser.h>
-#include <LibWebView/Application.h>
 #include <LibWebView/HistoryStore.h>
+#include <UI/Qt/Application.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -41,6 +41,9 @@ static constexpr size_t RECENT_HISTORY_MENU_ITEM_LIMIT = 15;
 QAction* create_action(QObject& parent, StringView text, Function<void()> callback)
 {
     auto* action = new QAction(qstring_from_ak_string(text), &parent);
+    // By default, Qt guesses the role from the text, which can move an item with a page's title into the application menu
+    // on macOS.
+    action->setMenuRole(QAction::NoRole);
     action->setShortcutVisibleInContextMenu(true);
     if (callback) {
         QObject::connect(action, &QAction::triggered, action, [callback = move(callback)] {
@@ -126,6 +129,25 @@ void delete_menu_later(QMenu& menu)
 {
     remove_actions(menu);
     menu.deleteLater();
+}
+
+void dismiss_menu_on_tab_selection_change(QMenu& menu)
+{
+    QMetaObject::Connection selection_connection;
+    QMetaObject::Connection hide_connection;
+    QObject::connect(&menu, &QMenu::aboutToShow, &menu, [&menu, selection_connection, hide_connection]() mutable {
+        // A global menu can ask us to prepare the menu again without ever showing it.
+        QObject::disconnect(selection_connection);
+        QObject::disconnect(hide_connection);
+
+        // A shared menu follows the window that was active when it opened.
+        auto* window = Application::the().active_window_if_any();
+        if (!window)
+            return;
+
+        selection_connection = QObject::connect(window->tab_widget().tab_bar(), &TabBar::selection_changed, &menu, [&menu] { dismiss_context_menu(menu); });
+        hide_connection = QObject::connect(&menu, &QMenu::aboutToHide, &menu, [selection_connection] { QObject::disconnect(selection_connection); }, Qt::SingleShotConnection);
+    });
 }
 
 QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QMenu& menu)
@@ -322,6 +344,7 @@ void update_history_menu(QMenu& menu, QObject* context, Vector<WebView::HistoryE
     }
     while (entry_actions.size() < shown_entry_count) {
         auto* action = new QAction(&menu);
+        action->setMenuRole(QAction::NoRole);
         insert_dynamic_history_action(menu, separator, *action);
         entry_actions.append(action);
     }
@@ -607,6 +630,11 @@ void ActionBinding::update()
 void execute_context_menu(QMenu& menu, QPoint const& global_position)
 {
     menu.exec(global_position);
+}
+
+void dismiss_context_menu(QMenu& menu)
+{
+    menu.close();
 }
 #endif
 

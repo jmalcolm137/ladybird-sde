@@ -9,6 +9,7 @@
 #include <AK/ByteString.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
@@ -34,8 +35,8 @@ enum class IsPrivate : u8 {
     Yes,
 };
 
-// The ordinary session lives as long as the application. A private one is owned by its views and content processes,
-// and everything else holds it weakly, so nothing outliving them can bring one back.
+// A private session stops accepting new views when its last view and content process go away.
+// Downloads already in progress may still need its RequestServers and cookies to finish.
 class WEBVIEW_API BrowsingSession
     : public RefCounted<BrowsingSession>
     , public Weakable<BrowsingSession> {
@@ -44,6 +45,12 @@ public:
     ~BrowsingSession();
 
     IsPrivate is_private() const { return m_is_private; }
+
+    void add_browsing_owner() { ++m_browsing_owners; }
+    void remove_browsing_owner();
+    bool may_start_download() const;
+    bool is_known_hsts_host(StringView) const;
+    bool browsing_has_ended() const { return m_browsing_has_ended; }
 
     // No two sessions of the application share an ID.
     u64 id() const { return m_id; }
@@ -61,7 +68,6 @@ public:
     OwnPtr<ServiceWorkerCacheStore> service_worker_cache_store;
     OwnPtr<PermissionManager> permission_manager;
     RefPtr<Web::Fetch::Engine::FetchExecutor> fetch_executor;
-    HashMap<u64, NonnullRefPtr<FetchController>> pending_download_fetches;
 
     struct CertificateException {
         ByteString host;
@@ -89,8 +95,23 @@ public:
 private:
     explicit BrowsingSession(IsPrivate);
 
+    size_t m_browsing_owners { 0 };
+    bool m_browsing_has_ended { false };
     u64 m_id { 0 };
     IsPrivate m_is_private { IsPrivate::No };
+};
+
+// Settings can clear every session. An extension may include at most the private
+// session it selected, even when a reset has left processes of an older one alive.
+struct BrowsingDataScope {
+    bool all_private_sessions { false };
+    bool websites_only { false };
+    Optional<u64> private_session_id {};
+
+    bool includes(BrowsingSession const& session) const
+    {
+        return session.is_private() == IsPrivate::No || all_private_sessions || private_session_id == session.id();
+    }
 };
 
 }

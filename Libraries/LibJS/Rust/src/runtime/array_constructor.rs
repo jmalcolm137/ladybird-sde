@@ -4,10 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -17,7 +14,10 @@ use crate::runtime::abstract_operations::{
     SYMBOL_SPECIES_GETTER, call_function_object, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
-use crate::runtime::array_iterator::packed_array_iteration_is_unobservable;
+use crate::runtime::array_iterator::{
+    builtin_array_iterator_after_steps, iterated_array_like_element, iterated_array_like_length,
+    makes_builtin_array_iterator, packed_array_iteration_is_unobservable,
+};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
@@ -29,7 +29,7 @@ use crate::runtime::iterator::{
 };
 use crate::runtime::map::Map;
 use crate::runtime::map_iterator::map_iteration_is_unobservable;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::object::ShouldThrowExceptions;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -40,6 +40,8 @@ use crate::runtime::set_iterator::set_iteration_is_unobservable;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 
 pub(crate) static IS_ARRAY_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::is_array);
+/// %Array.of%, whose calls on the Array constructor JIT code makes as array literals.
+pub(crate) static OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ArrayConstructor::of);
 
 // OPTIMIZATION: Without a mapper, unobservable collection iteration can copy storage directly.
 fn array_from_array_set_or_map(
@@ -53,9 +55,8 @@ fn array_from_array_set_or_map(
             return None;
         }
 
-        let array = Array::create(vm, realm, 0, None).must();
-        array.indexed_append_packed_elements_of(&source);
-        return Some(array);
+        let count = source.indexed_array_like_size();
+        return Some(Array::create_from_packed_range(vm, realm, &source, 0, count));
     }
     if let Some(set) = items.downcast::<Set>() {
         if !set_iteration_is_unobservable(vm, realm, using_iterator) || set.set_size() >= u32::MAX as usize {
@@ -89,53 +90,17 @@ fn array_from_array_set_or_map(
     None
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ArrayConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ArrayConstructor,
-    initialize: ArrayConstructor::initialize,
-    call: ArrayConstructor::call,
-    construct: ArrayConstructor::construct
-);
+define_constructor!(ArrayConstructor, Array);
 
 impl ArrayConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayConstructor> {
-        realm.create_object(vm, |_| ArrayConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Array.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 23.1.2.4 Array.prototype, https://tc39.es/ecma262/#sec-array.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().array_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().array_prototype(vm));
 
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.from,
-            raw_native!(ArrayConstructor::from),
-            1,
-            attributes,
-            None,
-        );
+        object.define_native_functions(vm, realm, &[(&names.from, raw_native!(ArrayConstructor::from), 1)]);
         object.define_native_javascript_backed_function(
             vm,
             &names.fromAsync,
@@ -143,33 +108,16 @@ impl ArrayConstructor {
             1,
             attributes,
         );
-        object.define_native_function(vm, realm, &names.isArray, IS_ARRAY_FUNCTION, 1, attributes, None);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.of,
-            raw_native!(ArrayConstructor::of),
-            0,
-            attributes,
-            None,
+            &[(&names.isArray, IS_ARRAY_FUNCTION, 1), (&names.of, OF_FUNCTION, 0)],
         );
 
         // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
-        object.define_native_accessor(
-            vm,
-            realm,
-            &PropertyKey::from(vm.well_known_symbols().species),
-            SYMBOL_SPECIES_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_species_getter(vm, realm);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 23.1.1.1 Array ( ...values ), https://tc39.es/ecma262/#sec-array
@@ -290,12 +238,57 @@ impl ArrayConstructor {
                 Array::create(vm, realm, 0, None).must().upcast()
             };
 
-            // c. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
-            let iterator = get_iterator_from_method_impl(vm, items, using_iterator)?;
-
             // d. Let k be 0.
-            // e. Repeat,
             let mut k: u64 = 0;
+
+            // c. Let iteratorRecord be ? GetIteratorFromMethod(items, usingIterator).
+            // OPTIMIZATION: The builtin array iterator reads the length of its array-like and then one element at each
+            //               step. Nothing but that can be observed while nothing closes the iterator, so the steps
+            //               run here without an iterator, for the elements that are appended to the intrinsic array.
+            let iterator = if constructor_is_intrinsic_array
+                && items.is_object()
+                && makes_builtin_array_iterator(vm, realm, &items.as_object(), using_iterator)
+            {
+                let array_like = items.as_object();
+
+                // OPTIMIZATION: The loop that calls mapfn is written in JavaScript, where the calls need no native
+                //               frames.
+                if let Some(mapfn) = mapfn {
+                    call_function_object(
+                        vm,
+                        realm
+                            .intrinsics()
+                            .map_array_iterator_values_abstract_operation_function(vm)
+                            .upcast(),
+                        Value::UNDEFINED,
+                        &[
+                            Value::from_object(array),
+                            items,
+                            Value::from_bool(array_like.is_typed_array()),
+                            Value::from_object(mapfn),
+                            this_arg,
+                        ],
+                    )?;
+                    return Ok(Value::from_object(array));
+                }
+
+                while k < u64::from(u32::MAX) {
+                    if k >= iterated_array_like_length(vm, &array_like)? {
+                        // NB: The array has the k elements that were appended to it, so its length is k.
+                        return Ok(Value::from_object(array));
+                    }
+                    let value = iterated_array_like_element(vm, &array_like, k)?;
+                    array.indexed_append(value, DEFAULT_ATTRIBUTES);
+                    k += 1;
+                }
+
+                // NB: The steps below take over.
+                builtin_array_iterator_after_steps(vm, realm, items, k)
+            } else {
+                get_iterator_from_method_impl(vm, items, using_iterator)?
+            };
+
+            // e. Repeat,
             loop {
                 // i. If k ≥ 2^53 - 1, then
                 if k as f64 >= MAX_ARRAY_LIKE_INDEX {
@@ -317,7 +310,11 @@ impl ArrayConstructor {
                 // iv. If next is DONE, then
                 let Some(next) = next else {
                     // 1. Perform ? Set(A, "length", 𝔽(k), true).
-                    array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
+                    // OPTIMIZATION: The intrinsic result array has the k elements that were appended to it, so its
+                    //               length is k already.
+                    if !(constructor_is_intrinsic_array && k <= u64::from(u32::MAX)) {
+                        array.set(vm, &NAMES.length, Value::from_f64(k as f64), ShouldThrowExceptions::Yes)?;
+                    }
 
                     // 2. Return A.
                     return Ok(Value::from_object(array));

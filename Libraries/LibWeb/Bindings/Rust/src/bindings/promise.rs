@@ -13,12 +13,11 @@ use core::ptr::NonNull;
 use libjs_rust::api::ref_cell_for_trace;
 
 use libjs_rust::api::{
-    Array, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
+    Array, CellRoot, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
     PromiseCapability, PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call,
     new_promise_capability, safe_promise_resolve,
 };
 
-use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::{relevant_settings_object, settings_object_of_realm};
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
@@ -34,9 +33,6 @@ pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
 
 unsafe extern "C" {
     fn web_bindings_deferred_invoke(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void));
-
-    /// Performs the steps of a wait for all, a GC::Function<void()>.
-    fn web_webidl_run_wait_for_all_steps(steps: *mut c_void);
 
     /// Queues a task on the task source, an HTML::Task::Source, that calls the steps with the cell, as
     /// HTML::queue_a_task() queues one without a document. The cell lives until then.
@@ -271,6 +267,7 @@ pub(crate) type ReactionSteps<C> = fn(&BrandedCallContext<'_>, C, Value) -> WebI
 
 /// What a native function that runs steps given by a plain function captures: the state that the steps are given, and
 /// the steps, which the native function's behaviour itself cannot capture.
+#[derive(Clone)]
 pub(crate) struct NativeSteps<C, S> {
     pub(crate) captures: C,
     pub(crate) steps: S,
@@ -381,19 +378,6 @@ pub(crate) fn react_to_promise<C: Trace + Copy + 'static>(
 
     // 8. Return newCapability.
     new_capability
-}
-
-/// Performs the steps upon fulfillment of the promise, https://webidl.spec.whatwg.org/#upon-fulfillment
-pub(crate) fn upon_fulfillment<C: Trace + Copy + 'static>(
-    vm: &Vm,
-    promise: WebIdlPromise,
-    captures: C,
-    steps: ReactionSteps<C>,
-) -> WebIdlPromise {
-    // 1. Return the result of reacting to promise:
-    //    - If promise was fulfilled with value v, then:
-    //      1. Perform steps with v.
-    react_to_promise(vm, promise, captures, Some(steps), None)
 }
 
 /// Performs the steps upon rejection of the promise, https://webidl.spec.whatwg.org/#upon-rejection
@@ -561,40 +545,6 @@ pub(crate) fn wait_for_all<C: Trace + Copy + 'static>(
             failure,
         });
         WaitForAllSteps::Steps(steps)
-    });
-}
-
-/// The success and failure steps of LibWeb's C++ code, GC::Function<void()> cells, which waiting for all of some
-/// promises performs.
-#[derive(Trace)]
-struct CppWaitForAllSteps {
-    success: CppCell,
-    failure: CppCell,
-}
-
-impl WaitForAllCallbacks for CppWaitForAllSteps {
-    fn success(&self, _: &Vm) {
-        // SAFETY: The steps are a live GC::Function<void()>.
-        unsafe { web_webidl_run_wait_for_all_steps(self.success.as_ptr()) };
-    }
-
-    fn failure(&self, _: &Vm, _: Value) {
-        // SAFETY: The steps are a live GC::Function<void()>.
-        unsafe { web_webidl_run_wait_for_all_steps(self.failure.as_ptr()) };
-    }
-}
-
-/// Waits for all of the promises, https://webidl.spec.whatwg.org/#wait-for-all, then performs the success steps or the
-/// failure steps of LibWeb's C++ code, which take neither the results nor the reason.
-pub(crate) fn wait_for_all_with_cpp_steps(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    promises: &[WebIdlPromise],
-    success: CppCell,
-    failure: CppCell,
-) {
-    wait_for_all_with_steps(vm, realm, promises, |_| {
-        WaitForAllSteps::Steps(Box::new(CppWaitForAllSteps { success, failure }))
     });
 }
 
@@ -801,10 +751,23 @@ impl OnceSteps {
         }))
     }
 
+    pub(crate) fn rooted(self) -> RootedOnceSteps {
+        RootedOnceSteps(CellRoot::new(self.0))
+    }
+
     pub(crate) fn run(self, vm: &Vm) {
         // NB: The cell keeps what the steps capture alive while they run, and lets go of it once they have.
         self.0.0.borrow().as_ref().expect("deferred steps run once").run(vm);
         self.0.0.take();
+    }
+}
+
+/// Steps that something outside of the heap holds, and keeps alive until it runs them.
+pub(crate) struct RootedOnceSteps(CellRoot<EmbedderCell<PendingSteps>>);
+
+impl RootedOnceSteps {
+    pub(crate) fn run(self) {
+        OnceSteps(self.0.cell()).run(Vm::of_this_thread());
     }
 }
 

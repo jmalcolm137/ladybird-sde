@@ -4,9 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -22,26 +19,16 @@ use crate::runtime::iterator::{
     iterator_next, iterator_value,
 };
 use crate::runtime::native_function::{NativeFunction, raw_native};
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
+use crate::runtime::object::define_prototype;
 use crate::runtime::promise::{Promise, promise_resolve};
 use crate::runtime::promise_capability::{
     PromiseCapability, new_promise_capability, try_or_must_reject, try_or_reject,
 };
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 
 // 27.1.4.2 The %AsyncFromSyncIteratorPrototype% Object, https://tc39.es/ecma262/#sec-%asyncfromsynciteratorprototype%-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct AsyncFromSyncIteratorPrototype {
-    base: Object,
-}
-
-define_object_class!(AsyncFromSyncIteratorPrototype, extends: [Object], methods: {
-    initialize: AsyncFromSyncIteratorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(AsyncFromSyncIteratorPrototype, prototype: |_, realm| realm.intrinsics().async_iterator_prototype());
 
 const DISPLAY_NAME: &str = "AsyncFromSyncIterator";
 
@@ -158,46 +145,15 @@ fn async_from_sync_iterator_continuation(
 }
 
 impl AsyncFromSyncIteratorPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<AsyncFromSyncIteratorPrototype> {
-        realm.create_prototype_object(vm, |_| AsyncFromSyncIteratorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.intrinsics().async_iterator_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &NAMES.next,
-            raw_native!(AsyncFromSyncIteratorPrototype::next),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &NAMES.return_,
-            raw_native!(AsyncFromSyncIteratorPrototype::return_),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &NAMES.throw_,
-            raw_native!(AsyncFromSyncIteratorPrototype::throw_),
-            1,
-            attr,
-            None,
+            &[
+                (&NAMES.next, raw_native!(AsyncFromSyncIteratorPrototype::next), 1),
+                (&NAMES.return_, raw_native!(AsyncFromSyncIteratorPrototype::return_), 1),
+                (&NAMES.throw_, raw_native!(AsyncFromSyncIteratorPrototype::throw_), 1),
+            ],
         );
     }
 

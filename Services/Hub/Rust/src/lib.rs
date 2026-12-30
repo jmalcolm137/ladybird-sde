@@ -14,6 +14,10 @@
 //! Implement UI requests in `commands`. The build generates bindings for native operations and codecs from
 //! the IPC definitions. Operations.cpp supplies the calls that need more than a direct method invocation.
 
+// The unit tests link through it what the libraries that link the crate link it with.
+#[cfg(test)]
+use ladybird_test_links as _;
+
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
@@ -30,7 +34,6 @@ mod geolocation;
 mod ipc_types;
 mod process;
 mod prompts;
-mod replies;
 mod requests;
 mod ui;
 mod ui_exit;

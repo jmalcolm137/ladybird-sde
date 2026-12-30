@@ -39,6 +39,7 @@ use crate::bytecode::source_map::SourceOffset;
 use crate::bytecode::source_map::SourceOffsetEntry;
 use crate::bytecode::source_map::encode_source_map;
 use crate::layout::shape::MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY;
+use crate::regexp_flags::RegExpFlags;
 use crate::slice_block::SliceBlock;
 use crate::slice_block::SliceBlockBuilder;
 use crate::u32_from_usize;
@@ -48,12 +49,14 @@ use libjs_abi::ArgumentsKind;
 use libjs_parser::columns::result_use;
 
 use super::bindings::*;
+use super::builtins::BuiltinOperation;
 use super::context::Generator;
 use super::emitter::AssembledBytecode;
 use super::emitter::BlockEncoder;
 use super::emitter::FIRST_WIDE_SLOT;
 use super::emitter::FrameLayout;
 use super::emitter::OperandPosition;
+use super::generators::RESUME_VALUE;
 use super::generators::emit_dispose_resources;
 use super::generators::generate_await_of_value;
 use super::generators::generate_yield_of_value;
@@ -73,7 +76,7 @@ pub enum ValKind {
         callee: Operand,
         this_value: Operand,
     },
-    /// An object literal whose members are all plain properties.
+    /// An object literal that is getting the plain properties at its start.
     ObjectLiteral {
         object: Operand,
         shape_cache: u32,
@@ -88,7 +91,7 @@ pub enum ValKind {
     Target(Target),
     /// `this`, on its way to being what a property of `super` gets looked up for.
     SuperThis,
-    BuiltinCallee(Name),
+    BuiltinCallee(BuiltinOperation),
     /// `arguments`, about to be the base of `arguments.length` or `arguments[key]`.
     FrameArguments(ArgumentsKind),
 }
@@ -778,6 +781,8 @@ pub struct Stream {
     calls_with_rest_arguments: u32,
     /// Whether a jump goes back to code that came before it, which can run that code again.
     has_backward_jump: bool,
+    /// How many loops the code about to come up is in.
+    pub(super) loop_depth: u32,
     values: Vec<Val>,
     controls: Vec<Control>,
     first_temporary: u32,
@@ -824,6 +829,7 @@ impl Stream {
         self.rest_parameter = None;
         self.calls_with_rest_arguments = 0;
         self.has_backward_jump = false;
+        self.loop_depth = 0;
         self.values.clear();
         self.controls.clear();
         self.object_literal_keys.clear();
@@ -1094,7 +1100,7 @@ impl Generator<'_> {
     }
 
     /// Takes control out of whatever is going on around the code.
-    pub(super) fn emit_exit(&mut self, exit: Exit, value: Operand) {
+    pub(super) fn emit_exit(&mut self, exit: Exit, mut value: Operand) {
         // NB: Code that can't be reached has no exit for a `finally` clause around it to dispatch to.
         if self.is_stream_dead() {
             return;
@@ -1121,7 +1127,14 @@ impl Generator<'_> {
                 Control::Loop {
                     kind: LoopKind::ForOf(iterator),
                     ..
-                } => self.close_iterator_on_exit(iterator, None),
+                } => {
+                    // NB: Awaiting the iterator's return method overwrites the resume value.
+                    if iterator.is_async && value == RESUME_VALUE {
+                        value = self.temporary();
+                        self.emit_mov(value, RESUME_VALUE);
+                    }
+                    self.close_iterator_on_exit(iterator, None);
+                }
                 Control::PrivateEnvironment(private_environment) => {
                     if self.handler() != private_environment.outer_handler {
                         self.set_handler(private_environment.outer_handler);
@@ -2041,6 +2054,13 @@ impl Generator<'_> {
     // --- Callees ---
 
     pub(super) fn callee_of_identifier(&mut self, ident: Identifier, position: SourceOffset) {
+        if self.builtin_abstract_operations_enabled
+            && let Identifier::Global(name) = ident
+            && let Some(operation) = BuiltinOperation::from_name(self.tree.name_text(name))
+        {
+            self.push(ValKind::BuiltinCallee(operation), self.next_temporary());
+            return;
+        }
         let Identifier::Environment { name, initialized } = ident else {
             self.value_of_identifier(ident);
             return;
@@ -2059,11 +2079,6 @@ impl Generator<'_> {
             emit_dynamic_get_callee_and_this_from_environment(self, callee, this_value, identifier);
             self.push_callee(callee, this_value, first_temporary);
         }
-    }
-
-    /// A call of the abstract operation `name` comes up, whose arguments come next.
-    pub(super) fn callee_of_builtin_operation(&mut self, name: Name) {
-        self.push(ValKind::BuiltinCallee(name), self.next_temporary());
     }
 
     fn push_callee(&mut self, callee: Operand, this_value: Operand, first_temporary: u32) {
@@ -2141,11 +2156,11 @@ impl Generator<'_> {
     pub(super) fn call(&mut self, argument_count: usize) {
         let values = &self.context.stream.values;
         let callee = values[values.len() - argument_count - 1];
-        if let ValKind::BuiltinCallee(name) = callee.kind {
+        if let ValKind::BuiltinCallee(operation) = callee.kind {
             self.with_operands(argument_count, |generator, arguments| {
                 generator.pop_value();
                 generator.push_result(callee.first_temporary, |generator, dst| {
-                    generator.builtin_operation(name, arguments, dst);
+                    generator.emit_builtin_operation(operation, arguments, dst);
                 });
             });
             return;
@@ -2380,23 +2395,10 @@ impl Generator<'_> {
         let rhs = self.bitwise_constant_operand(operator, rhs);
         self.release_temporaries_from(first_temporary);
         let dst = self.temporary();
-        let is_comparison = matches!(
-            operator,
-            BinaryOp::LessThan
-                | BinaryOp::LessThanEquals
-                | BinaryOp::GreaterThan
-                | BinaryOp::GreaterThanEquals
-                | BinaryOp::LooselyEquals
-                | BinaryOp::LooselyInequals
-                | BinaryOp::StrictlyEquals
-                | BinaryOp::StrictlyInequals
-        );
         let stream = &self.context.stream;
         let start = u32_from_usize(stream.current.bytes.len());
         let operand_position_count = u32_from_usize(stream.current.operand_positions.len());
-        let arith_feedback = self.cache_counts.arith_feedback.min(UNCACHED_SITE);
-        emit_binary_op(self, operator, dst, lhs, rhs);
-        if is_comparison {
+        if let Some(arith_feedback) = emit_binary_op(self, operator, dst, lhs, rhs) {
             let stream = &mut self.context.stream;
             stream.current.last_comparison = Some(LastComparison {
                 start,
@@ -2574,10 +2576,15 @@ impl Generator<'_> {
     }
 
     /// Awaits the value on top of the stack.
-    pub(super) fn await_value(&mut self) {
+    pub(super) fn await_value(&mut self, consumed_immediately: bool) {
         let (value, first_temporary) = self.pop_operand();
         let src = generate_await_of_value(self, value);
-        self.push_result_of(first_temporary, |dst| op::Mov { dst, src });
+        if consumed_immediately {
+            self.release_temporaries_from(first_temporary);
+            self.push_value(src, first_temporary);
+        } else {
+            self.push_result_of(first_temporary, |dst| op::Mov { dst, src });
+        }
     }
 
     /// Yields the value on top of the stack if there is one, or what it iterates over if `is_yield_from`.
@@ -3222,13 +3229,13 @@ impl Generator<'_> {
         true
     }
 
-    /// An object literal starts, with the number of its members if they are all plain properties, and 0 otherwise.
-    pub(super) fn object_begin(&mut self, simple_property_count: u32) {
+    /// An object literal starts, with the number of plain properties in front of its first other member, or 0.
+    pub(super) fn object_begin(&mut self, plain_property_count: u32) {
         // NB: InitObjectLiteralProperty has one byte for the offset.
         const _: () = assert!(MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY <= u8::MAX as u32 + 1);
         let first_temporary = self.next_temporary();
         let dst = self.temporary();
-        let can_cache_shape = (1..=MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY).contains(&simple_property_count)
+        let can_cache_shape = (1..=MAX_TRANSITIONS_BEFORE_CONVERTING_TO_DICTIONARY).contains(&plain_property_count)
             && self.cache_counts.object_shape < UNCACHED_SITE;
         let (cache, kind) = if can_cache_shape {
             let shape_cache = self.next_object_shape_cache();
@@ -3236,7 +3243,7 @@ impl Generator<'_> {
                 object: dst,
                 shape_cache,
                 first_key: u32_from_usize(self.context.stream.object_literal_keys.len()),
-                properties_left: simple_property_count,
+                properties_left: plain_property_count,
             };
             (shape_cache, kind)
         } else {
@@ -3274,6 +3281,7 @@ impl Generator<'_> {
                 });
             if is_last {
                 keys.truncate(first_key);
+                object.kind = ValKind::Value(dst);
             }
             self.put(op::InitObjectLiteralProperty {
                 object: dst,
@@ -3359,15 +3367,11 @@ impl Generator<'_> {
         self.push_value(dst, first_temporary);
     }
 
-    pub(super) fn value_of_regular_expression(
-        &mut self,
-        source_index: StringTableIndex,
-        flags_index: StringTableIndex,
-    ) {
+    pub(super) fn value_of_regular_expression(&mut self, source_index: StringTableIndex, flags: RegExpFlags) {
         self.push_result_of(self.next_temporary(), |dst| op::NewRegExp {
             dst,
             source_index,
-            flags_index,
+            flags: flags.bits().into(),
         });
     }
 
@@ -3511,6 +3515,7 @@ impl Generator<'_> {
 
     pub(super) fn while_head(&mut self) {
         let head = self.new_label();
+        self.context.stream.loop_depth += 1;
         self.bind_label(head);
         // NB: The test decides where a break goes, and nothing breaks out of the test.
         self.context.stream.controls.push(Control::Loop {
@@ -3539,6 +3544,7 @@ impl Generator<'_> {
             unreachable!("a loop is what is going on")
         };
         self.jump(continue_label);
+        self.context.stream.loop_depth -= 1;
         self.bind_label(break_label);
     }
 
@@ -3546,6 +3552,7 @@ impl Generator<'_> {
         let head = self.new_label();
         let continue_label = self.new_label();
         let break_label = self.new_label();
+        self.context.stream.loop_depth += 1;
         self.bind_label(head);
         self.context.stream.controls.push(Control::Loop {
             continue_label,
@@ -3572,6 +3579,7 @@ impl Generator<'_> {
             unreachable!("a do-while loop is what is going on")
         };
         self.jump_if_test(test, head);
+        self.context.stream.loop_depth -= 1;
         self.end_of_statement();
         self.bind_label(break_label);
     }
@@ -3627,7 +3635,7 @@ impl Generator<'_> {
     pub(super) fn return_statement(&mut self, has_value: bool) {
         let value = if has_value {
             if self.is_in_async_generator_function() {
-                self.await_value();
+                self.await_value(true);
             }
             let (value, _) = self.pop_operand();
             value

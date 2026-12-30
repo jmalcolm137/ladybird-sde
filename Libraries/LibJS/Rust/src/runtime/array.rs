@@ -7,21 +7,21 @@
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::array_flags;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
-use crate::runtime::array_prototype::array_merge_sort;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::object::{
-    CacheableSetPropertyMetadata, IndexedStorageKind, MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS,
-    Object, ObjectMethods, PropertyLookupPhase, allocate_object,
+    CacheableSetPropertyMetadata, IndexedStorageKind, MayInterfereWithIndexedPropertyAccess, NewElements,
+    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
@@ -30,8 +30,6 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::Shape;
-use crate::runtime::value::{TriState, is_less_than};
-use crate::utf16::Utf16View;
 
 /// The Array exotic object. Its "length" is not a stored property: it is the size of the indexed storage, which the
 /// interpreter reads through the object's magical length flag.
@@ -57,7 +55,7 @@ const ARRAY_CELL_SIZES: [u32; ARRAY_INLINE_NAMED_CAPACITIES.len()] = {
 };
 
 pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
-    internal_get_own_property: Array::internal_get_own_property,
+    internal_get_own_property: Some(Array::internal_get_own_property),
     has_own_index: Some(|object, key| {
         // Like [[GetOwnProperty]], consult the shape only for dictionary storage.
         if object.indexed_storage_kind() == IndexedStorageKind::Dictionary {
@@ -67,11 +65,11 @@ pub static ARRAY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
         }
     }),
     is_cacheable_for_absence_of: |_, _, property_key| !property_key.is_number() && *property_key != NAMES.length,
-    internal_set: Array::internal_set,
-    internal_define_own_property: Array::internal_define_own_property,
-    internal_has_property: Array::internal_has_property,
-    internal_delete: Array::internal_delete,
-    internal_own_property_keys: Array::internal_own_property_keys,
+    internal_set: Some(Array::internal_set),
+    internal_define_own_property: Some(Array::internal_define_own_property),
+    internal_has_property: Some(Array::internal_has_property),
+    internal_delete: Some(Array::internal_delete),
+    internal_own_property_keys: Some(Array::internal_own_property_keys),
     ..ORDINARY_OBJECT_METHODS
 };
 
@@ -79,14 +77,6 @@ define_cell!(Array, Object, extends: [Object], methods: ARRAY_OBJECT_METHODS);
 
 // NB: The sweep frees dead arrays by their allocated bits alone, without reading them, see Object.
 const _: () = assert!(!core::mem::needs_drop::<Array>());
-
-impl core::ops::Deref for Array {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Object {
     pub fn is_array_exotic_object(&self) -> bool {
@@ -171,6 +161,29 @@ impl Array {
         Ok(array)
     }
 
+    /// ArrayCreate(0) and a CreateDataProperty for each of the elements that `make_elements` returns, with collections
+    /// deferred from before it runs until the array is in the heap.
+    // OPTIMIZATION: The properties are consecutive default data properties, so the array is made with its storage.
+    #[inline]
+    pub(crate) fn create_with_elements(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        make_elements: impl FnOnce(&DeferGc<'_>) -> NewElements,
+    ) -> Gc<Array> {
+        allocate_object(vm, |defer_gc| {
+            let array = match realm.intrinsics().new_array_shape_if_created() {
+                Some(shape) => Self::from_base(Object::new_with_shape(
+                    Self::CLASS,
+                    shape,
+                    MayInterfereWithIndexedPropertyAccess::No,
+                )),
+                None => Self::new_with_class(vm, Self::CLASS, realm, realm.intrinsics().array_prototype(vm)),
+            };
+            array.base.set_elements_before_allocation(make_elements(defer_gc));
+            array
+        })
+    }
+
     /// ArrayCreate(0) for an array that gets the named properties of `shape`, a shape of %Array.prototype% objects,
     /// right away, all of them undefined.
     /// OPTIMIZATION: The array has room for the properties in its cell, so they need no storage of their own.
@@ -188,10 +201,10 @@ impl Array {
         base.inline_named_capacity
             .set(ARRAY_INLINE_NAMED_CAPACITIES[size_class] as u8);
         let array = Self::from_base(base);
-        let size_class_allocator = vm.heap().size_classes(Self::CLASS, &ARRAY_CELL_SIZES)[size_class];
+        let size_class_allocator = vm.heap().size_classes(&ARRAY_CELL_SIZES)[size_class];
         let cell = vm
             .heap()
-            .allocate_with_size_class(size_class_allocator, |_| array, Value::UNDEFINED);
+            .allocate_with_size_class(size_class_allocator, array, Value::UNDEFINED);
         cell.base.named_properties.set(cell.base.inline_named_storage_pointer());
         cell
     }
@@ -199,25 +212,38 @@ impl Array {
     // 7.3.18 CreateArrayFromList ( elements ), https://tc39.es/ecma262/#sec-createarrayfromlist
     pub fn create_from(vm: &Vm, realm: Gc<Realm>, elements: &[Value]) -> Gc<Array> {
         // 1. Let array be ! ArrayCreate(0).
-        let array = Self::create(vm, realm, 0, None).must();
-
         // 2. Let n be 0.
         // 3. For each element e of elements, do
         // a. Perform ! CreateDataPropertyOrThrow(array, ! ToString(𝔽(n)), e).
         // b. Set n to n + 1.
-        // OPTIMIZATION: These are consecutive default data properties, so initialize the packed
-        //               indexed storage in one allocation instead of defining them individually.
-        array.set_indexed_property_elements(elements);
-
         // 4. Return array.
-        array
+        Self::create_with_elements(vm, realm, |defer_gc| {
+            NewElements::from_values(vm, defer_gc, elements.iter().copied())
+        })
     }
 
     /// CreateArrayFromList for a list that is kept alive while the array is allocated.
     pub fn create_from_list(vm: &Vm, realm: Gc<Realm>, elements: &MarkedVec<'_, Value>) -> Gc<Array> {
-        let array = Self::create(vm, realm, 0, None).must();
-        array.set_indexed_property_elements(&elements.values());
-        array
+        Self::create_from(vm, realm, &elements.values())
+    }
+
+    /// CreateArrayFromList for the `count` elements from index `start` of `source`, which is packed or has none.
+    pub(crate) fn create_from_packed_range(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        source: &Object,
+        start: u32,
+        count: u32,
+    ) -> Gc<Array> {
+        Self::create_with_elements(vm, realm, |defer_gc| {
+            // SAFETY: Only the elements of the new array are written.
+            unsafe {
+                source.with_packed_or_no_elements(|elements| {
+                    let range = start as usize..(start + count) as usize;
+                    NewElements::packed(vm, defer_gc, &[&elements[range]])
+                })
+            }
+        })
     }
 
     pub fn length_is_writable(&self) -> bool {
@@ -389,7 +415,7 @@ impl Array {
         array.ordinary_get_own_property(vm, property_key)
     }
 
-    fn internal_set(
+    pub(crate) fn internal_set(
         object: &Object,
         vm: &Vm,
         property_key: &PropertyKey,
@@ -397,7 +423,7 @@ impl Array {
         receiver: Value,
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         let array = as_array(object);
 
         // Fast path for arrays with intact prototype chain
@@ -412,20 +438,20 @@ impl Array {
                 match property_descriptor {
                     None => {
                         if !array.is_extensible(vm)? {
-                            return Ok(false);
+                            return Ok(SetResult::RefusedForNonExtensibleObject);
                         }
                         if index >= array.indexed_array_like_size() && !array.length_is_writable() {
-                            return Ok(false);
+                            return Ok(SetResult::Refused);
                         }
                         array.indexed_put(index, value, DEFAULT_ATTRIBUTES);
-                        return Ok(true);
+                        return Ok(SetResult::Succeeded);
                     }
                     Some(property_descriptor) if property_descriptor.is_data_descriptor() => {
                         if property_descriptor.writable == Some(false) {
-                            return Ok(false);
+                            return Ok(SetResult::RefusedForReadOnlyProperty);
                         }
                         array.indexed_put(index, value, DEFAULT_ATTRIBUTES);
-                        return Ok(true);
+                        return Ok(SetResult::Succeeded);
                     }
                     Some(_) => {}
                 }
@@ -434,10 +460,10 @@ impl Array {
                     .internal_get_own_property(vm, property_key)?
                     .expect("an array has a length");
                 if property_descriptor.writable == Some(false) {
-                    return Ok(false);
+                    return Ok(SetResult::RefusedForReadOnlyProperty);
                 }
                 property_descriptor.value = Some(value);
-                return array.set_length(vm, &property_descriptor);
+                return array.set_length(vm, &property_descriptor).map(SetResult::from);
             }
         }
 
@@ -445,7 +471,7 @@ impl Array {
     }
 
     // 10.4.2.1 [[DefineOwnProperty]] ( P, Desc ), https://tc39.es/ecma262/#sec-array-exotic-objects-defineownproperty-p-desc
-    fn internal_define_own_property(
+    pub(crate) fn internal_define_own_property(
         object: &Object,
         vm: &Vm,
         property_key: &PropertyKey,
@@ -529,7 +555,7 @@ impl Array {
     }
 
     // NON-STANDARD: Used to reject deletes to ephemeral (non-configurable) length property
-    fn internal_delete(object: &Object, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<bool> {
+    pub(crate) fn internal_delete(object: &Object, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<bool> {
         let array = as_array(object);
         if property_key.is_string() && property_key.as_string() == NAMES.length.as_string() {
             return Ok(false);
@@ -557,11 +583,12 @@ pub enum Holes {
 }
 
 // 23.1.3.30.1 SortIndexedProperties ( obj, len, SortCompare, holes ), https://tc39.es/ecma262/#sec-sortindexedproperties
+// NB: SortCompare is CompareArrayElements with `comparator`.
 pub fn sort_indexed_properties<'vm>(
     vm: &'vm Vm,
     object: &Object,
     length: u64,
-    sort_compare: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
+    comparator: Option<Gc<FunctionObject>>,
     holes: Holes,
 ) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
     // 1. Let items be a new empty List.
@@ -572,8 +599,7 @@ pub fn sort_indexed_properties<'vm>(
         && u64::from(object.indexed_packed_elements_span_size()) == length
     {
         let items = object.indexed_packed_elements(vm);
-        array_merge_sort(vm, sort_compare, &items)?;
-        return Ok(items);
+        return sort_array_elements(vm, items, comparator);
     }
 
     let items = MarkedVec::new(vm);
@@ -611,108 +637,113 @@ pub fn sort_indexed_properties<'vm>(
     }
 
     // 4. Sort items using an implementation-defined sequence of calls to SortCompare. If any such call returns an abrupt completion, stop before performing any further calls to SortCompare or steps in this algorithm and return that Completion Record.
-
-    // Perform sorting by merge sort. This isn't as efficient compared to quick sort, but
-    // quicksort can't be used in all cases because the spec requires Array.prototype.sort()
-    // to be stable. FIXME: when initially scanning through the array, maintain a flag
-    // for if an unstable sort would be indistinguishable from a stable sort (such as just
-    // just strings or numbers), and in that case use quick sort instead for better performance.
-    array_merge_sort(vm, sort_compare, &items)?;
-
     // 5. Return items.
+    sort_array_elements(vm, items, comparator)
+}
+
+/// Sorts `items`, stable, in the order of CompareArrayElements ( x, y, comparator ),
+/// https://tc39.es/ecma262/#sec-comparearrayelements
+fn sort_array_elements<'vm>(
+    vm: &'vm Vm,
+    items: MarkedVec<'vm, Value>,
+    comparator: Option<Gc<FunctionObject>>,
+) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
+    // 1. If x and y are both undefined, return +0𝔽.
+    // 2. If x is undefined, return 1𝔽.
+    // 3. If y is undefined, return -1𝔽.
+    // NB: So undefined goes last, and the comparator never sees it.
+    let length = items.len();
+    let defined_count = {
+        let mut values = items.values_mut();
+        let mut defined_count = 0;
+        for index in 0..length {
+            if !values[index].is_undefined() {
+                values[defined_count] = values[index];
+                defined_count += 1;
+            }
+        }
+        defined_count
+    };
+    items.resize(defined_count, Value::UNDEFINED);
+
+    // 4. If comparator is not undefined, then
+    //    a. Let v be ? ToNumber(? Call(comparator, undefined, « x, y »)).
+    //    b. If v is NaN, return +0𝔽.
+    //    c. Return v.
+    // 5-11. Compare the strings of x and y.
+    let items = match comparator {
+        Some(comparator) => sort_items_with_comparator(vm, items, comparator)?,
+        None => {
+            sort_items_by_string(vm, &items)?;
+            items
+        }
+    };
+
+    items.resize(length, Value::UNDEFINED);
     Ok(items)
 }
 
-/// AK::Utf16View::operator<=>: the code units in order, then the lengths.
-fn compare_code_units(lhs: Utf16View<'_>, rhs: Utf16View<'_>) -> f64 {
-    let common_length = lhs.length_in_code_units().min(rhs.length_in_code_units());
-    for index in 0..common_length {
-        let lhs_code_unit = lhs.code_unit_at(index);
-        let rhs_code_unit = rhs.code_unit_at(index);
-        if lhs_code_unit != rhs_code_unit {
-            return if lhs_code_unit < rhs_code_unit { -1.0 } else { 1.0 };
-        }
+/// Sorts `items`, stable, with a comparator, whose results below zero put x before y.
+// NB: The sort is written in JavaScript, so that the comparator is an ordinary call from bytecode.
+pub(crate) fn sort_items_with_comparator<'vm>(
+    vm: &'vm Vm,
+    items: MarkedVec<'vm, Value>,
+    comparator: Gc<FunctionObject>,
+) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
+    if items.len() < 2 {
+        return Ok(items);
     }
-    match lhs.length_in_code_units().cmp(&rhs.length_in_code_units()) {
-        core::cmp::Ordering::Less => -1.0,
-        core::cmp::Ordering::Equal => 0.0,
-        core::cmp::Ordering::Greater => 1.0,
-    }
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let array = Array::create_from_list(vm, realm, &items);
+    // NB: The array takes the place of the list while the comparator runs.
+    drop(items);
+    let sorted = call_function_object(
+        vm,
+        realm.intrinsics().sort_items_abstract_operation_function(vm).upcast(),
+        Value::UNDEFINED,
+        &[Value::from_object(array), Value::from_object(comparator)],
+    )?;
+    Ok(sorted.as_object().indexed_packed_elements(vm))
 }
 
-// 23.1.3.30.2 CompareArrayElements ( x, y, comparefn ), https://tc39.es/ecma262/#sec-comparearrayelements
-pub fn compare_array_elements(
-    vm: &Vm,
-    x: Value,
-    y: Value,
-    comparefn: Option<Gc<FunctionObject>>,
-) -> ThrowCompletionOr<f64> {
-    // 1. If x and y are both undefined, return +0𝔽.
-    if x.is_undefined() && y.is_undefined() {
-        return Ok(0.0);
+/// CopyPackedArray ( array ), for builtin files.
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+pub(crate) fn copy_packed_array_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let array = vm.argument(0).as_object();
+    Ok(Value::from_object(Array::create_from_packed_range(
+        vm,
+        realm,
+        &array,
+        0,
+        array.indexed_array_like_size(),
+    )))
+}
+
+/// Sorts `items` in place, stable, by the code units of their strings.
+fn sort_items_by_string(vm: &Vm, items: &MarkedVec<'_, Value>) -> ThrowCompletionOr<()> {
+    if items.len() < 2 {
+        return Ok(());
     }
-
-    // 2. If x is undefined, return 1𝔽.
-    if x.is_undefined() {
-        return Ok(1.0);
+    if items.values().iter().all(|value| value.is_string()) {
+        items
+            .values_mut()
+            .sort_by(|x, y| x.as_string().compare_code_units(&y.as_string()));
+        return Ok(());
     }
-
-    // 3. If y is undefined, return -1𝔽.
-    if y.is_undefined() {
-        return Ok(-1.0);
+    // OPTIMIZATION: Convert each element once. Keep the sort key with
+    //               the item to avoid a separate permutation and copy.
+    let strings = MarkedVec::with_capacity(vm, items.len());
+    for index in 0..items.len() {
+        let item = items.get(index).expect("the index is in bounds");
+        strings.push((item.to_primitive_string(vm)?, item));
     }
-
-    // 4. If comparefn is not undefined, then
-    if let Some(comparefn) = comparefn {
-        // a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
-        let value = call_function_object(vm, comparefn, Value::UNDEFINED, &[x, y])?;
-        let value_number = value.to_number(vm)?;
-
-        // b. If v is NaN, return +0𝔽.
-        if value_number.is_nan() {
-            return Ok(0.0);
-        }
-
-        // c. Return v.
-        return Ok(value_number.as_f64());
+    let mut strings = strings.values_mut();
+    strings.sort_by(|(x, _), (y, _)| x.compare_code_units(y));
+    for (item, &(_, value)) in items.values_mut().iter_mut().zip(strings.iter()) {
+        *item = value;
     }
-
-    // OPTIMIZATION: When both operands are already Strings, ToString is the identity, so we can compare their
-    //               UTF-16 views directly. This preserves any cached UTF-16 on the original PrimitiveStrings
-    //               across sort comparisons and skips the ToPrimitive + IsLessThan detour.
-    if x.is_string() && y.is_string() {
-        let x_primitive_string = x.as_string();
-        let y_primitive_string = y.as_string();
-        return Ok(compare_code_units(
-            x_primitive_string.utf16_string_view(),
-            y_primitive_string.utf16_string_view(),
-        ));
-    }
-
-    // 5. Let xString be ? ToString(x).
-    let x_string = PrimitiveString::create(vm, x.to_utf16_string(vm)?);
-
-    // 6. Let yString be ? ToString(y).
-    let y_string = PrimitiveString::create(vm, y.to_utf16_string(vm)?);
-
-    // 7. Let xSmaller be ! IsLessThan(xString, yString, true).
-    let x_smaller = is_less_than(vm, Value::from_string(x_string), Value::from_string(y_string), true).must();
-
-    // 8. If xSmaller is true, return -1𝔽.
-    if x_smaller == TriState::True {
-        return Ok(-1.0);
-    }
-
-    // 9. Let ySmaller be ! IsLessThan(yString, xString, true).
-    let y_smaller = is_less_than(vm, Value::from_string(y_string), Value::from_string(x_string), true).must();
-
-    // 10. If ySmaller is true, return 1𝔽.
-    if y_smaller == TriState::True {
-        return Ok(1.0);
-    }
-
-    // 11. Return +0𝔽.
-    Ok(0.0)
+    Ok(())
 }
 
 // The class tables point at code that uses the heap, so this links only against LibGC.

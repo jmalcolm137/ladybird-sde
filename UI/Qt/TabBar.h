@@ -18,6 +18,7 @@
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/Settings.h>
 #include <UI/Qt/BookmarksBar.h>
 #include <UI/Qt/NotificationBar.h>
@@ -116,6 +117,7 @@ public:
     void set_tab_close_button(int index, TabBarButton*);
     TabBarButton* tab_audio_button(int index) const;
     void set_tab_audio_button(int index, TabBarButton*);
+    bool tab_has_button(int index, QObject const&) const;
 
     void update_loading_ring_animation();
     void update_capture_indicators();
@@ -130,6 +132,10 @@ public:
     int drop_index_at(QPoint const&) const;
     void update_drop_preview(QPoint const&);
     void hide_drop_preview();
+
+signals:
+    // The active tab changed, even if the index stayed the same.
+    void selection_changed();
 
 private:
     virtual QSize sizeHint() const override;
@@ -172,7 +178,7 @@ private:
 
     Optional<int> dragged_tab_index() const;
     bool dragging_pinned_tab() const;
-    QRect incoming_drop_layout_rect(int position, int slot) const;
+    QRect incoming_drop_layout_rect(int position) const;
     int drop_slot_at(QPoint const&) const;
     void set_drop_slot(Optional<int>);
     void clear_drop_preview();
@@ -182,12 +188,11 @@ private:
     qreal current_strip_growth() const;
     qreal current_pinned_region_growth() const;
     QRect shifted_tab_rect(int index) const;
-    qreal selection_of(int index) const;
     bool is_growing_horizontal_tab(int index, QRect const& tab_rect) const;
     QRectF horizontal_tab_contents_rect(int index, QRect const& tab_rect) const;
     QRect tab_drag_card_rect(int index) const;
     qreal tab_drag_card_radius() const;
-    QPixmap render_tab_drag_pixmap(int index) const;
+    QPixmap render_tab_drag_pixmap(int index);
     void toggle_window_maximized();
     bool start_window_move();
     void start_tab_drag(int index);
@@ -244,11 +249,11 @@ private:
     };
     void set_tab_button(int index, TabBarButton* TabButtons::*, TabBarButton*);
     void update_tab_button_geometry();
-    TabCaptureIndicator* microphone_indicator(int index) const;
-    TabCaptureIndicator* camera_indicator(int index) const;
+    TabCaptureIndicator* capture_indicator(int index, WebView::CaptureDevice) const;
+    TabCaptureIndicator* microphone_indicator(int index) const { return capture_indicator(index, WebView::CaptureDevice::Microphone); }
+    TabCaptureIndicator* camera_indicator(int index) const { return capture_indicator(index, WebView::CaptureDevice::Camera); }
     int capture_indicator_count(int index) const;
     int horizontal_tab_min_width(int index) const;
-    int horizontal_pinned_tab_width(int index) const;
     int horizontal_tab_share() const;
     int horizontal_tab_min_width_from_preset(int available_width) const;
 
@@ -302,8 +307,7 @@ private:
     int m_settled_tab_count { 0 };
 
     QVariantAnimation* m_loading_ring_animation { nullptr };
-    HashMap<Tab const*, TabCaptureIndicator*> m_microphone_indicators;
-    HashMap<Tab const*, TabCaptureIndicator*> m_camera_indicators;
+    HashMap<WebView::CaptureDevice, HashMap<Tab const*, TabCaptureIndicator*>> m_capture_indicators;
     QIcon m_fallback_tab_icon;
     QHash<QString, QStaticText> m_tab_title_texts;
     // The tabs whose titles were too long to show in full when last painted.
@@ -339,6 +343,7 @@ public:
 
     void add_tab(Tab* widget, QString const& label);
     void insert_tab(int index, Tab* widget, QString const& label);
+    void prepare_hidden_tab_for(Tab&, URL::URL const& destination);
     ScopeGuard<Function<void()>> defer_tab_updates();
     bool tab_updates_deferred() const { return m_tab_updates_deferred; }
     void remove_tab(int index);
@@ -410,6 +415,7 @@ public:
 signals:
     void current_tab_changed(int index);
     void tab_close_requested(int index);
+    void tab_replaced(Tab& old_tab, Tab& new_tab);
     // A tab was added to the tab strip or taken out of it.
     void tabs_changed();
 
@@ -445,6 +451,7 @@ private:
     bool bookmarks_are_in_sidebar() const;
     void place_all_tabs_and_sidebar_toggle();
     void place_sidebar_toggle_in_corner();
+    void place_window_controls_in_sidebar();
     int sidebar_first_footer_button_x() const;
     void place_toolbar_sidebar_buttons();
     void float_sidebar_buttons_while_toggling();
@@ -466,6 +473,7 @@ private:
     void add_page_to_page_column();
     void place_toolbar_over_page_column();
     void update_vertical_tabs_column_margins();
+    void update_sidebar_header_background(QWidget&) const;
     void paint_vertical_tabs_column();
     void update_toolbar_window_controls_visibility();
     int current_vertical_tabs_width() const;
@@ -494,7 +502,9 @@ private:
     void accept_tab_drop(QDropEvent*, int index);
 
     TabBar* m_tab_bar { nullptr };
-    void size_hidden_pages_like_the_current_one();
+    QSize page_size_without_new_tab_bookmarks() const;
+    void size_hidden_page_of(Tab&, URL::URL const& destination);
+    QSize m_page_size_before_fullscreen;
 
     QStackedWidget* m_stacked_widget { nullptr };
     QHBoxLayout* m_page_row { nullptr };
@@ -505,7 +515,7 @@ private:
     void forget_view_of(Tab&);
     QToolButton* m_new_tab_button { nullptr };
     QToolButton* m_all_tabs_button { nullptr };
-    bool m_show_all_tabs_button { true };
+    bool m_show_all_tabs_button { false };
     ChromeHeaderButton* m_bookmarks_menu_button { nullptr };
     QMenu* m_bookmarks_menu { nullptr };
     AllTabsPopover* m_all_tabs_popover { nullptr };
@@ -627,8 +637,8 @@ private:
     QVariantAnimation* m_reveal_animation { nullptr };
 };
 
-// Shows that a tab's page is using the microphone or the camera. It is not a control, so a press on it goes to the tab
-// beneath.
+// Shows that a tab's page is capturing from a device, such as the microphone. It is not a control, so a press on it goes
+// to the tab beneath.
 // NB: It is a label so that assistive technology reads it as text.
 class TabCaptureIndicator final : public QLabel {
     Q_OBJECT
@@ -636,18 +646,13 @@ class TabCaptureIndicator final : public QLabel {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    enum class Device : u8 {
-        Microphone,
-        Camera,
-    };
-
-    TabCaptureIndicator(Device, QWidget* parent);
+    TabCaptureIndicator(WebView::CaptureDevice, QWidget* parent);
     void set_placement(TabBarButton::Placement);
 
 private:
     virtual void paintEvent(QPaintEvent*) override;
 
-    Device m_device;
+    ChromeIcon m_icon;
     TabBarButton::Placement m_placement { TabBarButton::Placement::Tab };
 };
 

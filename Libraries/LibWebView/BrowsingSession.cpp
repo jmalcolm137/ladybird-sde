@@ -5,17 +5,17 @@
  */
 
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
+#include <LibHTTP/HSTSPreloadData.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
-#include <LibWebView/ExtensionDownloads.h>
-#include <LibWebView/FetchController.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ServiceWorkerCacheStore.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ServiceWorkerStore.h>
@@ -32,13 +32,35 @@ BrowsingSession::BrowsingSession(IsPrivate is_private)
 {
 }
 
+bool BrowsingSession::is_known_hsts_host(StringView host) const
+{
+    if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(HTTP::HSTS::canonicalize_domain_name(host)))
+        return true;
+    return hsts_store && hsts_store->is_known_hsts_host(host);
+}
+
+bool BrowsingSession::may_start_download() const
+{
+    // A reset can replace the session before the old windows finish closing.
+    return m_is_private == IsPrivate::No || Application::private_session_if_open().ptr() == this;
+}
+
+void BrowsingSession::remove_browsing_owner()
+{
+    VERIFY(m_browsing_owners);
+    if (--m_browsing_owners || m_is_private == IsPrivate::No || !Application::is_initialized())
+        return;
+
+    m_browsing_has_ended = true;
+    Application::the().private_browsing_did_end(*this);
+}
+
 BrowsingSession::~BrowsingSession()
 {
-    // A session that a reset replaced outlives it until its views are gone, and the overrides by then are the new one's.
     if (m_is_private == IsPrivate::Yes && Application::is_initialized()) {
-        if (!Application::the().another_private_session_is_current(*this))
-            Application::settings().forget_private_host_settings();
-        ExtensionDownloads::private_session_did_end(m_id);
+        RequestServerManager::the().retire_session(*this);
+        if (!m_browsing_has_ended)
+            Application::the().private_browsing_did_end(*this);
     }
     if (fetch_executor)
         fetch_executor->shutdown();
@@ -50,7 +72,9 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
     auto session = adopt_ref(*new BrowsingSession(is_private));
 
     if (is_private == IsPrivate::Yes) {
-        session->cookie_jar = CookieJar::create(IsPrivate::Yes);
+        session->cookie_jar = CookieJar::create();
+        if (Application::is_initialized())
+            session->cookie_jar->set_lax_allowing_unsafe(Application::browser_options().lax_allowing_unsafe_cookies);
         session->storage_jar = StorageJar::create();
         session->blob_url_store = make<BlobURLStore>();
         if (auto store = FileSystemStore::create_temporary(); store.is_error())

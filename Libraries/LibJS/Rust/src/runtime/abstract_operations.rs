@@ -18,7 +18,7 @@ use num_traits::{Signed, Zero};
 
 use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::{Executable, PropertyLookupCache, StaticPropertyLookupCacheSite};
-use crate::bytecode::property_access::cached_property_slot;
+use crate::bytecode::property_access::cached_named_property_slot;
 use crate::compile::{CompiledEval, EvalContext};
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::defer_gc::DeferGc;
@@ -166,13 +166,7 @@ fn with_callee_context<T>(
     // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
     let callee_context = unsafe { callee_context.as_ref() };
     // NB: The frame has a slot for every parameter, and for every argument past those.
-    let (passed, missing) = callee_context.arguments().split_at(arguments_list.len());
-    for (slot, argument) in passed.iter().zip(arguments_list) {
-        slot.set(*argument);
-    }
-    for slot in missing {
-        slot.set(Value::UNDEFINED);
-    }
+    callee_context.set_arguments(arguments_list);
     callee_context.passed_argument_count.set(arguments_list.len() as u32);
 
     body(callee_context)
@@ -188,6 +182,23 @@ pub(crate) fn call_getter(vm: &Vm, getter: Gc<FunctionObject>, receiver: Value) 
         });
     }
     call_function_object(vm, getter, receiver, &[])
+}
+
+/// Call(F, V, argumentsList) of the raw native function `function`, with `steps` in place of the steps of the function:
+/// they run in the frame Call gives it, with its realm, as part of it. For a builtin that goes on with the steps of
+/// another builtin that it would otherwise call, where it has taken the first of them itself.
+pub(crate) fn call_native_function_with_steps(
+    vm: &Vm,
+    function: Gc<RawNativeFunction>,
+    this_value: Value,
+    arguments_list: &[Value],
+    steps: impl FnOnce(&Vm) -> ThrowCompletionOr<Value>,
+) -> ThrowCompletionOr<Value> {
+    let object: Gc<Object> = function.upcast();
+    let info = frame_info_for_call(vm, &object, arguments_list)?;
+    with_callee_context(vm, &object, arguments_list, info, |context| {
+        function.call_with_steps(vm, context, this_value, steps)
+    })
 }
 
 // 7.3.14 Call ( F, V [ , argumentsList ] ), https://tc39.es/ecma262/#sec-call
@@ -220,17 +231,21 @@ pub fn call_function_object(
     // OPTIMIZATION: For an already compiled ordinary function that needs neither a new environment nor a
     //               this binding, the same executable sizes the frame and runs it. Nothing between those
     //               steps can collect and flush its code. Keep the native caller's execution context boundary.
-    let direct = function
-        .downcast::<EcmascriptFunctionObject>()
-        .filter(|callee| callee.can_inline_call() && !callee.function_environment_needed() && !callee.uses_this())
-        .map(|callee| (callee, callee.inline_call_executable()));
+    let direct = function.downcast::<EcmascriptFunctionObject>().and_then(|callee| {
+        let executable = callee.shared_data().direct_call_executable()?;
+        Some((callee, executable))
+    });
     let info = match direct {
         Some((callee, executable)) => callee.frame_info_for_executable(&executable, arguments_list.len()),
         None => frame_info_for_call(vm, &function, arguments_list)?,
     };
     with_callee_context(vm, &function, arguments_list, info, |context| {
         if let Some((callee, executable)) = direct {
-            callee.prepare_for_ordinary_call(vm, context, None);
+            // NB: The fresh frame already has undefined as new.target. With no new function
+            //     environment, the context gets its variable environment from the function.
+            context.function.set(Some(callee.upcast()));
+            context.lexical_environment.set(callee.environment());
+            vm.push_execution_context_in_realm(NonNull::from(context), Some(callee.shape().realm()));
             let result = vm.run_executable(NonNull::from(context), executable, 0);
             vm.pop_execution_context();
             return result.map_err(Throw::new);
@@ -282,6 +297,20 @@ pub fn length_of_array_like(vm: &Vm, object: &Object) -> ThrowCompletionOr<u64> 
         .to_length(vm)
 }
 
+/// The index that `relative_index`, an integer or an infinity, stands for in a list of `length` elements, where a
+/// negative one counts from the end. The builtins with a start and an end, such as slice(), find both this way.
+#[inline]
+pub(crate) fn clamp_relative_index(relative_index: f64, length: f64) -> f64 {
+    // NB: This gives 0 for -∞ as well, which the specification handles in a step of its own.
+    if relative_index < 0.0 {
+        (length + relative_index).max(0.0)
+    } else if relative_index < length {
+        relative_index
+    } else {
+        length
+    }
+}
+
 // 7.3.20 CreateListFromArrayLike ( obj [ , elementTypes ] ), https://tc39.es/ecma262/#sec-createlistfromarraylike
 pub fn create_list_from_array_like<'vm>(
     vm: &'vm Vm,
@@ -300,36 +329,6 @@ pub fn create_list_from_array_like<'vm>(
     // 3. Let len be ? LengthOfArrayLike(obj).
     let length = length_of_array_like(vm, &array_like)?;
 
-    list_from_array_like(vm, &array_like, length, check_value)
-}
-
-/// CreateListFromArrayLike ( obj ), for the arguments of a call: An array-like longer than any call can take throws
-/// before any of its elements are read.
-pub fn create_argument_list_from_array_like(vm: &Vm, value: Value) -> ThrowCompletionOr<MarkedVec<'_, Value>> {
-    if !value.is_object() {
-        return vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObject, &[&value]);
-    }
-    let array_like = value.as_object();
-    let length = length_of_array_like(vm, &array_like)?;
-    throw_if_too_many_arguments(vm, length)?;
-    list_from_array_like(vm, &array_like, length, None)
-}
-
-/// Throws where `argument_count` is more arguments than any call can pass.
-pub fn throw_if_too_many_arguments(vm: &Vm, argument_count: u64) -> ThrowCompletionOr<()> {
-    if argument_count > crate::interpreter::interpreter_stack::MAXIMUM_ARGUMENT_COUNT {
-        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
-    }
-    Ok(())
-}
-
-/// Steps 4 through 7 of CreateListFromArrayLike.
-fn list_from_array_like<'vm>(
-    vm: &'vm Vm,
-    array_like: &Object,
-    length: u64,
-    check_value: Option<&dyn Fn(Value) -> ThrowCompletionOr<()>>,
-) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
     // 4. Let list be a new empty List.
     // NB: The list grows as its elements are read, past what it reserves: A length no list could hold, such as an
     //     ownKeys trap's, then fails on the elements it reads rather than on the reservation.
@@ -360,6 +359,15 @@ fn list_from_array_like<'vm>(
     Ok(list)
 }
 
+/// Throws where `argument_count` is more arguments than any call can pass.
+pub fn throw_if_too_many_arguments(vm: &Vm, argument_count: u64) -> ThrowCompletionOr<()> {
+    if argument_count > crate::interpreter::interpreter_stack::MAXIMUM_ARGUMENT_COUNT {
+        return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
+    }
+    Ok(())
+}
+
+/// The @@species getter of the constructors below, which JIT code computes inline: it returns its `this` value.
 pub(crate) static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(symbol_species_getter);
 
 // 22.2.5.3 get RegExp [ %Symbol.species% ], https://tc39.es/ecma262/#sec-get-regexp-@@species
@@ -376,11 +384,12 @@ fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(vm.this_value())
 }
 
-fn cached_species_getter_is_builtin(vm: &Vm, constructor: Gc<Object>, cache: &PropertyLookupCache) -> bool {
+pub(crate) fn cached_species_getter_is_builtin(vm: &Vm, constructor: Gc<Object>, cache: &PropertyLookupCache) -> bool {
     if constructor.is_proxy_object() {
         return false;
     }
-    let Some(species) = cached_property_slot(constructor, cache, 0) else {
+    let key = PropertyKey::from(vm.well_known_symbols().species);
+    let Some(species) = cached_named_property_slot(vm, constructor, &key, cache) else {
         return false;
     };
     species.is_accessor()
@@ -865,6 +874,7 @@ pub fn ordinary_create_from_constructor(
 // 10.1.13 OrdinaryCreateFromConstructor ( constructor, intrinsicDefaultProto [ , internalSlotsList ] ), https://tc39.es/ecma262/#sec-ordinarycreatefromconstructor
 /// The form of OrdinaryCreateFromConstructor that creates an object with the internal slots of a T, which `create`
 /// builds from the prototype, as Heap::allocate() does.
+#[inline]
 pub fn ordinary_create_from_constructor_of<T: GcCell + Extends<Object>>(
     vm: &Vm,
     realm: Gc<Realm>,
@@ -1324,7 +1334,7 @@ pub fn perform_eval(vm: &Vm, x: Value, strict_caller: CallerMode, direct: EvalMo
     // 22. Let evalContext be a new ECMAScript code execution context.
     let stack = vm.interpreter_stack();
     let stack_mark = stack.top.get();
-    let constant_count = u32::try_from(executable.constants().len()).expect("the constant count fits in u32");
+    let constant_count = executable.constant_count();
     let Some(eval_context_pointer) = stack.allocate(executable.registers_and_locals_count(), constant_count, 0) else {
         return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
     };
@@ -1411,7 +1421,6 @@ fn compile_eval(
     in_derived_constructor: bool,
     in_class_field_initializer: bool,
 ) -> Result<EvalResult<'_>, String> {
-    let source_code = SourceCode::create(Utf16String::default(), code);
     let context = EvalContext {
         starts_in_strict_mode: strict_caller == CallerMode::Strict,
         in_eval_function_context: in_function,
@@ -1424,13 +1433,16 @@ fn compile_eval(
         declarations,
         is_strict,
         private_names,
-    } = crate::compile::compile_eval(&source_code.code(), context).map_err(|errors| {
+        source_url,
+    } = crate::compile::compile_eval(&code, context).map_err(|errors| {
         errors
             .first()
             .map(|error| format!("{} (line: {}, column: {})", error.message, error.line, error.column))
             .unwrap_or_default()
     })?;
 
+    let source_code = SourceCode::create_for_dynamic_code(source_url, &code);
+    source_code.set_has_muted_errors(vm.is_running_code_with_muted_errors());
     let executable = Executable::create_with_source_code(vm, executable, Some(&source_code));
     executable.set_name(Utf16FlyString::from_utf8("eval"));
 
@@ -2043,8 +2055,8 @@ pub fn replace_with_template<'a>(
         })?;
         length
     } else {
-        // A template can replace the entire input with a single character.
-        0
+        // NB: Most results are about as long as the input.
+        input_length
     };
 
     let mut result = Utf16StringBuilder::with_capacity(capacity);
@@ -2052,7 +2064,7 @@ pub fn replace_with_template<'a>(
         result.append(part);
         Ok(())
     })?;
-    Ok(result.to_utf16_string())
+    Ok(result.into_utf16_string())
 }
 
 fn for_each_replacement_part<'a>(
@@ -2171,11 +2183,11 @@ pub(super) fn append_substitution_with_captures(
     let pending = pending.as_view();
     let mut start = 0;
     for (end, part) in deferred {
-        result.append(pending.substring_view(start, end - start));
+        result.append(pending.slice(start..end));
         result.append(part.view());
         start = end;
     }
-    result.append(pending.substring_view(start, pending.length_in_code_units() - start));
+    result.append(pending.slice(start..pending.len()));
     Ok(())
 }
 
@@ -2203,6 +2215,10 @@ fn get_substitution<'a>(
 
     // 4. Let templateRemainder be replacementTemplate.
     let mut template_remainder = replacement_template;
+
+    // OPTIMIZATION: A "$<" is literal text without named captures, and once no ">" is left. So from then on, step 5.g.i
+    //               doesn't search the rest of the template for one.
+    let mut should_search_for_greater_than = !named_captures.is_undefined();
 
     // 5. Repeat, while templateRemainder is not the empty String,
     while !template_remainder.is_empty() {
@@ -2315,10 +2331,13 @@ fn get_substitution<'a>(
         else if template_remainder.starts_with(Utf16View::Ascii(b"$<")) {
             // i. Let gtPos be StringIndexOf(templateRemainder, ">", 0).
             // NOTE: We can actually start at index 2 because we know the string starts with "$<".
-            let greater_than_position = string_index_of(template_remainder, Utf16View::Ascii(b">"), 2);
+            let greater_than_position = should_search_for_greater_than
+                .then(|| string_index_of(template_remainder, Utf16View::Ascii(b">"), 2))
+                .flatten();
+            should_search_for_greater_than = greater_than_position.is_some();
 
             // ii. If gtPos = -1 or namedCaptures is undefined, then
-            match greater_than_position.filter(|_| !named_captures.is_undefined()) {
+            match greater_than_position {
                 None => {
                     // 1. Let ref be "$<".
                     ref_length = 2;
@@ -3002,7 +3021,7 @@ pub fn get_option(
             }
         }
 
-        value = Value::from_string(PrimitiveString::create(vm, value_string));
+        value = Value::from_utf16_string(vm, value_string);
     }
 
     // 6. Return value.

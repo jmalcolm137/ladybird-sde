@@ -11,23 +11,38 @@
 use ak::Utf16FlyString;
 use libjs_runtime_macros::jit_abi;
 
-use crate::bytecode::executable::{KeyedPropertyLookup, KeyedPropertyLookupCache, PropertyLookupCacheEntryType};
+use crate::bytecode::executable::{KeyedPropertyLookup, PropertyLookupCacheEntryType};
 use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
-use crate::runtime::completion::Must;
+use crate::runtime::array_prototype::has_unobservable_element_writes;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
-use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
+use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::property_key::PropertyKey;
 use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::ShapeKey;
 use crate::runtime::string_object::StringObject;
 use crate::runtime::typed_array::{ContentType, TypedArrayBase};
-use crate::utf16::{has_fly_string_storage, to_utf16_fly_string};
+
+/// The primitive string for an already mapped ASCII word.
+///
+/// # Safety
+///
+/// `word` must hold an AK short ASCII string with a valid tag, length
+/// and zeroed unused bytes.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_short_string_cache_miss(vm: &Vm, word: u64) -> u64 {
+    debug_assert!(ak::has_short_ascii_storage(word as usize));
+    // SAFETY: A short ASCII word is already a fly string. Its storage
+    // needs no reference count.
+    let string = unsafe { Utf16FlyString::from_raw_owned(word as usize) };
+    Value::from_string(PrimitiveString::create_after_short_string_cache_miss(vm, &string)).0
+}
 
 /// The key snapshot of a for-in loop, where the receiver's shape already has one.
 #[jit_abi]
@@ -43,14 +58,50 @@ pub extern "C" fn libjs_jit_open_property_iteration(_vm: &Vm, receiver: u64) -> 
 }
 
 /// The packed-array path of Array.prototype.splice, without coercions or
-/// calls of species constructors. All checks precede its observable work.
+/// calls of species constructors, for calls whose result is used.
+///
+/// # Safety
+///
+/// Like `splice_packed_array()`.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_array_splice(
+    vm: &Vm,
+    receiver: u64,
+    start: i32,
+    delete_count: i32,
+    items: *const Value,
+    item_count: u32,
+) -> u64 {
+    // SAFETY: The caller promises the same.
+    unsafe { splice_packed_array::<true>(vm, receiver, start, delete_count, items, item_count) }
+}
+
+/// Like `libjs_jit_array_splice()`, for calls whose result is unused.
+///
+/// # Safety
+///
+/// Like `splice_packed_array()`.
+#[jit_abi]
+pub unsafe extern "C" fn libjs_jit_array_splice_without_result(
+    vm: &Vm,
+    receiver: u64,
+    start: i32,
+    delete_count: i32,
+    items: *const Value,
+    item_count: u32,
+) -> u64 {
+    // SAFETY: The caller promises the same.
+    unsafe { splice_packed_array::<false>(vm, receiver, start, delete_count, items, item_count) }
+}
+
+/// Splices a packed array, and returns the array of the removed elements with `RETURNS_REMOVED` or undefined without,
+/// or returns the empty value for other receivers. All checks precede the observable work.
 ///
 /// # Safety
 ///
 /// `items` points to `item_count` live, aligned values on the caller's native
 /// stack, outside any object's element storage, for the duration of the call.
-#[jit_abi]
-pub unsafe extern "C" fn libjs_jit_array_splice(
+unsafe fn splice_packed_array<const RETURNS_REMOVED: bool>(
     vm: &Vm,
     receiver: u64,
     start: i32,
@@ -67,11 +118,8 @@ pub unsafe extern "C" fn libjs_jit_array_splice(
     };
     let realm = vm.current_realm().expect("JIT code runs in a realm");
     if array.realm() != realm
-        || !array.is_simple_packed_array()
-        || !array.extensible()
-        || !array.length_is_writable()
+        || !has_unobservable_element_writes(&array)
         || array.shape().property_count() != 0
-        || !array.default_prototype_chain_intact()
         || !realm_watchpoints::array_species_is_unchanged(vm, realm)
     {
         return Value::EMPTY.0;
@@ -86,20 +134,16 @@ pub unsafe extern "C" fn libjs_jit_array_splice(
     if u64::from(length - delete_count) + u64::from(item_count) > u64::from(u32::MAX) {
         return Value::EMPTY.0;
     }
-    let removed = Array::create(vm, realm, 0, None).must();
-    removed.set_indexed_property_elements_to_undefined(delete_count);
-    for index in 0..delete_count {
-        let value = array
-            .indexed_get(start + index)
-            .expect("packed arrays have every element")
-            .value;
-        removed.set_packed_indexed_element(index, value);
-    }
+    let result = if RETURNS_REMOVED {
+        Value::from_object(Array::create_from_packed_range(vm, realm, &array, start, delete_count))
+    } else {
+        Value::UNDEFINED
+    };
     // SAFETY: The caller keeps these values on its native stack, which GC
     // scans while allocating the result. Element storage growth does not collect.
     let items = unsafe { ak::slice_from_raw_parts(items, item_count as usize) };
-    array.splice_packed_indexed_elements(start, delete_count, items);
-    Value::from_object(removed).0
+    array.splice_packed_indexed_elements(start, delete_count, items.iter().copied());
+    result.0
 }
 
 /// The property key of a string or symbol, which converting runs no code for.
@@ -151,28 +195,18 @@ fn prototype_chain_lookup_creates_nothing(object: Gc<Object>, key: &PropertyKey)
     true
 }
 
-/// The fly string of a string key, if the string is stored as one already.
-fn fly_string_key(key: Value) -> Option<Utf16FlyString> {
-    if !key.is_string() {
-        return None;
-    }
-    let string = key.as_string().utf16_string();
-    has_fly_string_storage(&string).then(|| to_utf16_fly_string(&string))
-}
-
-/// Whether an object whose own string-keyed properties are those of its shape has the own property `name`, from the
-/// VM's keyed property lookup cache, whose entries for an own property or its absence this remembers too, or from its
-/// shape. Returns `None` for other objects and for array indices.
-fn has_own_string_property(vm: &Vm, object: Gc<Object>, name: &Utf16FlyString) -> Option<bool> {
-    if !object.own_string_keyed_properties_are_in_shape() {
+/// Whether the shape of the object has the own named property `key`. Remember hits and misses in the VM's
+/// keyed property lookup cache. Array indices and objects with other properties need a full lookup.
+fn has_own_named_property(vm: &Vm, object: Gc<Object>, key: &PropertyKey) -> Option<bool> {
+    if !crate::bytecode::property_access::can_cache_keyed_property(&object, key)
+        || !object.own_string_keyed_properties_are_in_shape()
+        || (key.is_symbol() && !object.has_ordinary_get_own_property_for(key))
+    {
         return None;
     }
     let shape = object.shape();
     let cache = vm.keyed_property_lookup_cache();
-    let index = KeyedPropertyLookupCache::entry_index_for(shape, name);
-    if let Some(entry) = cache.lookup(index, shape, name)
-        && entry.shape_key() == Some(ShapeKey::of(shape))
-    {
+    if let Some(entry) = cache.lookup(shape, key) {
         // NB: Only names that are no array indices have entries, since the shape does not hold indexed properties.
         match entry.entry_type {
             PropertyLookupCacheEntryType::GetOwnProperty => return Some(true),
@@ -182,14 +216,8 @@ fn has_own_string_property(vm: &Vm, object: Gc<Object>, name: &Utf16FlyString) -
             _ => {}
         }
     }
-    // NB: Array indices are indexed properties, which the shape does not hold.
-    let key = PropertyKey::from_fly_string(name.clone(), StringMayBeNumber::Yes);
-    if key.is_number() {
-        return None;
-    }
-    let metadata = shape.lookup(&key);
+    let metadata = shape.lookup(key);
     cache.set_entry(
-        index,
         KeyedPropertyLookup {
             entry_type: if metadata.is_some() {
                 PropertyLookupCacheEntryType::GetOwnProperty
@@ -199,7 +227,7 @@ fn has_own_string_property(vm: &Vm, object: Gc<Object>, name: &Utf16FlyString) -
             property_offset: metadata.map_or(0, |metadata| metadata.offset),
             ..KeyedPropertyLookup::for_shape(ShapeKey::of(shape))
         },
-        name,
+        key,
     );
     Some(metadata.is_some())
 }
@@ -213,15 +241,18 @@ pub extern "C" fn libjs_jit_has_own_property(vm: &Vm, object: u64, key: u64) -> 
     if !object.is_object() || !has_ordinary_lookups(object.as_object()) {
         return Value::EMPTY.0;
     }
-    if let Some(name) = fly_string_key(key)
-        && let Some(result) = has_own_string_property(vm, object.as_object(), &name)
-    {
-        return Value::from_bool(result).0;
-    }
-    let Some(key) = string_or_symbol_key(vm, key) else {
-        return Value::EMPTY.0;
-    };
     let object = object.as_object();
+    let key = if key.is_int32() && key.as_i32() >= 0 {
+        PropertyKey::from(key.as_i32().cast_unsigned())
+    } else {
+        let Some(key) = string_or_symbol_key(vm, key) else {
+            return Value::EMPTY.0;
+        };
+        if let Some(result) = has_own_named_property(vm, object, &key) {
+            return Value::from_bool(result).0;
+        }
+        key
+    };
     if has_lazy_function_property(object, &key) {
         return Value::TRUE.0;
     }
@@ -264,19 +295,15 @@ pub extern "C" fn libjs_jit_has_property(vm: &Vm, key: u64, object: u64) -> u64 
             .map_or(Value::EMPTY, Value::from_bool)
             .0;
     }
-    let name = fly_string_key(key_value);
+    let Some(key) = string_or_symbol_key(vm, key_value) else {
+        return Value::EMPTY.0;
+    };
     let mut holder = Some(object.as_object());
     while let Some(current) = holder {
-        match name
-            .as_ref()
-            .and_then(|name| has_own_string_property(vm, current, name))
-        {
+        match has_own_named_property(vm, current, &key) {
             Some(true) => return Value::TRUE.0,
             Some(false) => holder = current.prototype(),
             None => {
-                let Some(key) = string_or_symbol_key(vm, key_value) else {
-                    return Value::EMPTY.0;
-                };
                 if has_lazy_function_property(current, &key) {
                     return Value::TRUE.0;
                 }

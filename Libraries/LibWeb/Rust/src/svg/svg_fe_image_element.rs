@@ -7,27 +7,23 @@
 
 //! https://drafts.csswg.org/filter-effects-1/#feImageElement
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
+use crate::css::style::reaction_application::{DisplayListInvalidation, request_document_repaint};
+use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::element::as_element;
-use crate::dom::hooks;
-use crate::dom::node::NodeCell;
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
+use crate::html::decoded_image::DecodedImageDataRef;
 use crate::html::hyperlink::{href_or_xlink_href_value, svg_href_after_change};
-use crate::html::image_provider::{image_data_of_shared_resource_request, shared_resource_request_for_url};
+use crate::html::image::CORS_SETTING_NO_CORS;
+use crate::html::image_hooks::ImageElementFetchEnd;
+use crate::html::image_provider::{fetch_image, shared_resource_request_for_url};
+use crate::painting::paint_changes::render_state_visual_context_request_full_rebuild;
+use crate::painting::visual_context::dirty::VisualContextUpdateScope;
 use crate::stage::MainThread;
+use crate::svg::svg_element::note_paint_resources_changed;
 use crate::svg::use_element::{ensure_svg_fe_image_state, svg_fe_image_state};
-
-crate::stage::main_thread_ffi_entries!(without_host);
-
-unsafe extern "C" {
-    /// Fetches `resource_request` if nothing has yet, and repaints the document of `fe_image` once its image has loaded.
-    fn web_svg_fe_image_element_fetch(fe_image: RawNodeRef, resource_request: NonNull<c_void>);
-}
 
 pub(crate) fn attribute_change_steps(
     main_thread: &mut MainThread<'_>,
@@ -61,31 +57,30 @@ fn process_href(main_thread: &mut MainThread<'_>, fe_image: NodeRef, href: Optio
         return;
     }
 
-    let Some(url) = href.and_then(|href| hooks::encoding_parse_url(main_thread, fe_image, &href)) else {
+    let Some(url) = href.and_then(|href| fe_image.document_object().encoding_parse_url(href.as_units())) else {
         return;
     };
 
-    let resource_request = shared_resource_request_for_url(fe_image.document(), &url);
+    let resource_request =
+        shared_resource_request_for_url(main_thread, fe_image.document(), &url, CORS_SETTING_NO_CORS);
     ensure_svg_fe_image_state(main_thread, fe_image).set(resource_request);
-    // SAFETY: The element is live, and keeps its resource request alive.
-    unsafe { web_svg_fe_image_element_fetch(fe_image, resource_request) };
+    fetch_image(main_thread, fe_image, resource_request, 0);
 }
 
-/// The C++ HTML::DecodedImageData of `fe_image`, if it has an image that has loaded.
-pub(crate) fn image_data(fe_image: NodeRef) -> Option<NonNull<c_void>> {
-    let resource_request = svg_fe_image_state(fe_image)?.get()?;
-    // SAFETY: The element keeps its resource request alive.
-    unsafe { image_data_of_shared_resource_request(resource_request) }
+/// Repaints the document of `fe_image` once the image that the element fetched has loaded.
+pub(crate) fn fetch_ended(main_thread: &mut MainThread<'_>, fe_image: NodeRef, fetch_end: ImageElementFetchEnd) {
+    if !matches!(fetch_end, ImageElementFetchEnd::Loaded) {
+        return;
+    }
+    let document = fe_image.document();
+    note_paint_resources_changed(document);
+    if let Some(host) = layout_node_arena_host(document, false) {
+        render_state_visual_context_request_full_rebuild(host, VisualContextUpdateScope::EveryBox);
+    }
+    request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);
 }
 
-/// The C++ HTML::DecodedImageData of `fe_image`, or null where it has no image that has loaded.
-///
-/// # Safety
-///
-/// `fe_image` must be a live feImage element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_fe_image_element_image_data(fe_image: &NodeCell) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let (_, fe_image) = unsafe { main_thread_and_node(fe_image) };
-    image_data(fe_image).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+/// The decoded image data of `fe_image`, if it has an image that has loaded.
+pub(crate) fn image_data(fe_image: NodeRef) -> Option<DecodedImageDataRef> {
+    svg_fe_image_state(fe_image)?.get()?.image_data()
 }

@@ -13,17 +13,19 @@ use core::mem::offset_of;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{ForeignCellSlot, Gc, Realm, Trace, Vm};
-use libweb_rust::dom::bindings::{InputType, UserInputEventType};
+use libjs_rust::api::{ForeignCellSlot, Trace, Vm};
+use libweb_rust::dom::bindings::UserInputEventType;
 use libweb_rust::dom::direct_getters::{Field, FieldKind};
 use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node::NodeCell;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, window_proxy_cell, window_proxy_object};
-use crate::bindings::event_target::current_high_resolution_time;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::document::document_of;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit, EventInterface};
 
 /// The dictionary UIEventInit of UIEvents/UIEvent.idl.
@@ -34,12 +36,10 @@ pub(crate) struct UIEventInit {
     pub(crate) detail: i32,
 }
 
-/// Laid out as UIEvents::UIEventData.
-#[repr(C)]
+/// What the constructor of an event initializes the attributes of a trusted UIEvent with.
 pub(crate) struct UIEventData {
     /// The raw word of the interned string of the type.
     pub(crate) r#type: usize,
-    pub(crate) time_stamp: f64,
     /// An HTML::WindowProxy, or null.
     pub(crate) view: *mut c_void,
     pub(crate) detail: i32,
@@ -58,25 +58,6 @@ impl UIEventData {
     }
 }
 
-/// Laid out as UIEvents::UserInputEventData.
-#[repr(C)]
-pub(crate) struct UserInputEventData {
-    ui_event: UIEventData,
-    /// The raw word of the interned name of the input type of a beforeinput event, which lives as long as the process.
-    pub(crate) input_type_name: usize,
-    pub(crate) is_input_method_composing: bool,
-}
-
-unsafe extern "C" {
-    fn web_ui_events_prepare_user_input_event(
-        target: &NodeCell,
-        r#type: UserInputEventType,
-        input_type: InputType,
-        is_activation_triggering_input_event: bool,
-        data: *mut UserInputEventData,
-    );
-}
-
 // https://w3c.github.io/uievents/#uievent
 #[derive(Trace)]
 #[repr(C)]
@@ -88,13 +69,7 @@ pub(crate) struct UIEvent {
     view: ForeignCellSlot,
 }
 
-impl Inherits<Event> for UIEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(UIEvent, Event, event);
 
 impl Wrappable for UIEvent {}
 
@@ -102,27 +77,22 @@ impl UIEvent {
     pub(crate) const DETAIL_GETTER: Field = Field::new(offset_of!(Self, detail), FieldKind::Int32);
 
     /// https://dom.spec.whatwg.org/#concept-event-create
-    pub(crate) fn new<T: EventInterface>(realm: Gc<Realm>, r#type: &Utf16String, init: &UIEventInit) -> Self {
-        Self::new_of_kind::<T>(EventKind::Other, realm, r#type, init)
+    pub(crate) fn new<T: EventInterface>(r#type: &Utf16String, init: &UIEventInit) -> Self {
+        Self::new_of_kind::<T>(EventKind::Other, r#type, init)
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-create
-    pub(crate) fn new_of_kind<T: EventInterface>(
-        kind: EventKind,
-        realm: Gc<Realm>,
-        r#type: &Utf16String,
-        init: &UIEventInit,
-    ) -> Self {
+    pub(crate) fn new_of_kind<T: EventInterface>(kind: EventKind, r#type: &Utf16String, init: &UIEventInit) -> Self {
         let r#type = Utf16FlyString::from_utf16_string(r#type);
-        let event = Event::new_of_kind::<T>(kind, r#type, &init.parent, current_high_resolution_time(realm));
+        let event = Event::new_of_kind::<T>(kind, r#type, &init.parent);
         let this = Self::from_event(event, init.detail);
         this.set_view(init.view);
         this
     }
 
-    pub(crate) fn new_for_create_event<T: EventInterface>(kind: EventKind, time_stamp: f64) -> Self {
+    pub(crate) fn new_for_create_event<T: EventInterface>(kind: EventKind) -> Self {
         let init = EventInit::default();
-        let event = Event::new_of_kind::<T>(kind, ak::fly_string!(""), &init, time_stamp);
+        let event = Event::new_of_kind::<T>(kind, ak::fly_string!(""), &init);
         Self::from_event(event, 0)
     }
 
@@ -130,6 +100,18 @@ impl UIEvent {
     ///
     /// The type must be live, and the view null or live.
     pub(crate) unsafe fn from_data<T: EventInterface>(kind: EventKind, data: &UIEventData) -> Self {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { Self::from_data_at::<T>(kind, data, unsafe_shared_current_time()) }
+    }
+
+    /// # Safety
+    ///
+    /// The type must be live, and the view null or live.
+    pub(super) unsafe fn from_data_at<T: EventInterface>(
+        kind: EventKind,
+        data: &UIEventData,
+        unsafe_creation_time: f64,
+    ) -> Self {
         let init = EventInit {
             bubbles: data.bubbles,
             cancelable: data.cancelable,
@@ -138,7 +120,7 @@ impl UIEvent {
         // SAFETY: Guaranteed by the caller.
         let r#type = unsafe { Utf16FlyString::from_raw_borrowed(data.r#type) };
         let this = Self::from_event(
-            Event::new_of_kind::<T>(kind, r#type, &init, data.time_stamp),
+            Event::new_of_kind_at::<T>(kind, r#type, &init, unsafe_creation_time),
             data.detail,
         );
         // SAFETY: Guaranteed by the caller.
@@ -146,35 +128,59 @@ impl UIEvent {
         this
     }
 
-    pub(crate) fn new_for_user_input<T: EventInterface>(
-        target: &NodeCell,
-        r#type: UserInputEventType,
-        input_type: InputType,
-        is_activation_triggering_input_event: bool,
-    ) -> (Self, UserInputEventData) {
-        let mut data = core::mem::MaybeUninit::uninit();
-        // SAFETY: The target is live, and C++ writes the data, whose type is an interned string that lives as long as
-        //         the process and whose view is null or live.
-        unsafe {
-            web_ui_events_prepare_user_input_event(
-                target,
-                r#type,
-                input_type,
-                is_activation_triggering_input_event,
-                data.as_mut_ptr(),
-            );
-            let data = data.assume_init();
-            (Self::from_data::<T>(EventKind::Other, &data.ui_event), data)
+    /// A trusted UIEvent of user input of the type `r#type` that is to be fired at `target`.
+    pub(crate) fn new_for_user_input<T: EventInterface>(target: &NodeCell, r#type: UserInputEventType) -> Self {
+        Self::new_for_user_input_at::<T>(target, r#type, unsafe_shared_current_time())
+    }
+
+    fn user_input_data(target: &NodeCell, r#type: UserInputEventType) -> UIEventData {
+        use UserInputEventType as Type;
+        let type_name = match r#type {
+            Type::Keydown => ak::fly_string_raw!("keydown"),
+            Type::Keypress => ak::fly_string_raw!("keypress"),
+            Type::Keyup => ak::fly_string_raw!("keyup"),
+            Type::TextInput => ak::fly_string_raw!("textInput"),
+            Type::BeforeInput => ak::fly_string_raw!("beforeinput"),
+            Type::Input => ak::fly_string_raw!("input"),
+            Type::CompositionStart => ak::fly_string_raw!("compositionstart"),
+            Type::CompositionUpdate => ak::fly_string_raw!("compositionupdate"),
+            Type::CompositionEnd => ak::fly_string_raw!("compositionend"),
+        };
+        let view = match r#type {
+            Type::TextInput | Type::CompositionStart | Type::CompositionUpdate | Type::CompositionEnd => {
+                document_of(Vm::of_this_thread(), target)
+                    .navigable()
+                    .expect("the document of a target of user input has a navigable")
+                    .active_window_proxy()
+            }
+            _ => core::ptr::null_mut(),
+        };
+        UIEventData {
+            r#type: type_name,
+            view,
+            detail: 0,
+            bubbles: true,
+            // https://w3c.github.io/uievents/#event-type-compositionstart
+            //   Bubbles: Yes, Cancelable: Yes
+            // https://w3c.github.io/uievents/#event-type-compositionupdate
+            //   Bubbles: Yes, Cancelable: No
+            // https://w3c.github.io/uievents/#event-type-compositionend
+            //   Bubbles: Yes, Cancelable: No
+            cancelable: !matches!(r#type, Type::Input | Type::CompositionUpdate | Type::CompositionEnd),
+            // INTEROP: Other browsers also mark composition events as composed. So, they cross shadow boundaries, like
+            //          the keyboard events they accompany.
+            composed: true,
         }
     }
 
-    pub(crate) fn clone_as<T: EventInterface>(&self, kind: EventKind, time_stamp: f64) -> Self {
-        let r#type = self.event.core().r#type();
-        let event = Event::new_of_kind::<T>(kind, r#type, &EventInit::default(), time_stamp);
-        let clone = Self::from_event(event, self.detail.get());
-        // SAFETY: This keeps its view alive.
-        unsafe { clone.view.set(self.view.get()) };
-        clone
+    pub(super) fn new_for_user_input_at<T: EventInterface>(
+        target: &NodeCell,
+        r#type: UserInputEventType,
+        unsafe_creation_time: f64,
+    ) -> Self {
+        let data = Self::user_input_data(target, r#type);
+        // SAFETY: The type is a constant, and the view is null or live.
+        unsafe { Self::from_data_at::<T>(EventKind::Other, &data, unsafe_creation_time) }
     }
 
     fn from_event(event: Event, detail: i32) -> Self {
@@ -186,13 +192,13 @@ impl UIEvent {
         }
     }
 
-    pub(crate) fn create_for_create_event(vm: &Vm, time_stamp: f64) -> Ref<Self> {
-        allocate(vm, |_| Self::new_for_create_event::<Self>(EventKind::Other, time_stamp))
+    pub(crate) fn create_for_create_event(vm: &Vm) -> Ref<Self> {
+        allocate(vm, |_| Self::new_for_create_event::<Self>(EventKind::Other))
     }
 
     /// https://dom.spec.whatwg.org/#concept-event-constructor
     pub(crate) fn construct(
-        cx: &BrandedCallContext<'_>,
+        _: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: UIEventInit,
     ) -> WebIdlResult<Self> {
@@ -200,7 +206,7 @@ impl UIEvent {
         //    eventInitDict.
         // 2. Initialize event’s type attribute to type.
         // 3. Return event.
-        Ok(Self::new::<Self>(cx.realm(), &r#type, &event_init_dict))
+        Ok(Self::new::<Self>(&r#type, &event_init_dict))
     }
 
     pub(crate) fn set_view(&self, view: Option<CppInterface>) {

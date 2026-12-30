@@ -22,9 +22,10 @@ pub enum Domain {
     OpaqueLowAlignment = 10,
     Callable = 11,
     Bytecode = 12,
+    ThirdParty = 13,
 }
 
-pub const PARTITIONS: usize = Domain::Bytecode as usize + 1;
+pub const PARTITIONS: usize = Domain::ThirdParty as usize + 1;
 
 impl Domain {
     pub const ALL: [Self; PARTITIONS] = [
@@ -41,6 +42,7 @@ impl Domain {
         Self::OpaqueLowAlignment,
         Self::Callable,
         Self::Bytecode,
+        Self::ThirdParty,
     ];
 
     /// A Layout cannot prove that storage is free of pointers. Keep both
@@ -58,7 +60,25 @@ impl TryFrom<u8> for Domain {
     type Error = ();
 
     fn try_from(id: u8) -> Result<Self, Self::Error> {
-        Self::ALL.get(id as usize).copied().ok_or(())
+        // OPTIMIZATION: Every allocation comes through here. This compiles to a range check, while looking the domain up
+        //               in ALL would load it from memory.
+        Ok(match id {
+            0 => Self::General,
+            1 => Self::ArrayBuffer,
+            2 => Self::Data,
+            3 => Self::Layout,
+            4 => Self::String,
+            5 => Self::Pointers,
+            6 => Self::Records,
+            7 => Self::HashTable,
+            8 => Self::Opaque,
+            9 => Self::Object,
+            10 => Self::OpaqueLowAlignment,
+            11 => Self::Callable,
+            12 => Self::Bytecode,
+            13 => Self::ThirdParty,
+            _ => return Err(()),
+        })
     }
 }
 

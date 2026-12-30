@@ -152,6 +152,41 @@ pub(crate) mod test_support {
         Operand::from_raw(12 + index)
     }
 
+    // The instructions below use the first arithmetic feedback of the executable.
+
+    pub fn add(dst: Operand, lhs: Operand, rhs: Operand) -> Instruction<'static> {
+        Instruction::Add {
+            arith_feedback: 0,
+            dst,
+            lhs,
+            rhs,
+        }
+    }
+
+    /// `dst = lhs ** rhs`, which has no fast path.
+    pub fn exp(dst: Operand, lhs: Operand, rhs: Operand) -> Instruction<'static> {
+        Instruction::Exp {
+            arith_feedback: 0,
+            dst,
+            lhs,
+            rhs,
+        }
+    }
+
+    pub fn increment(dst: Operand) -> Instruction<'static> {
+        Instruction::Increment { arith_feedback: 0, dst }
+    }
+
+    pub fn jump_less_than(lhs: Operand, rhs: Operand, true_target: Label, false_target: Label) -> Instruction<'static> {
+        Instruction::JumpLessThan {
+            arith_feedback: 0,
+            lhs,
+            rhs,
+            true_target,
+            false_target,
+        }
+    }
+
     pub struct Program {
         pub bytes: Vec<u8>,
         /// Byte offset of each instruction.
@@ -173,6 +208,20 @@ pub(crate) mod test_support {
     /// that turns an instruction index into a label pointing at that instruction.
     pub fn assemble(build: impl Fn(&dyn Fn(usize) -> Label) -> Vec<Instruction<'static>>) -> Program {
         assemble_with_handlers(build, &[])
+    }
+
+    /// Encodes instructions that point at no other instruction.
+    pub fn assemble_without_labels(instructions: Vec<Instruction<'static>>) -> Program {
+        assemble(|_| instructions.clone())
+    }
+
+    /// A program that returns `r(5)`, which `instruction` writes.
+    pub fn assemble_returning_r5(instruction: Instruction<'static>) -> Program {
+        assemble_without_labels(vec![
+            Instruction::Enter,
+            instruction,
+            Instruction::Return { value: r(5) },
+        ])
     }
 
     /// Like `assemble()`, with exception handlers given as instruction indices

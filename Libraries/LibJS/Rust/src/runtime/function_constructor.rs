@@ -6,9 +6,8 @@
 
 use ak::Utf16String;
 use liballocator::Vector;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
+use crate::compile::ParsedDynamicFunction;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::{CompilationType, Vm};
 use crate::layout::cell::Gc;
@@ -17,59 +16,24 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::parser_error::ParserError;
 use crate::runtime::abstract_operations::{IntrinsicDefaultPrototype, get_prototype_from_constructor};
-use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class};
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor};
 use crate::runtime::realm::Realm;
 use crate::runtime::shared_function_instance_data::{FunctionKind, SharedFunctionInstanceData};
 use crate::source_code::SourceCode;
 use crate::utf16::Utf16View;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct FunctionConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    FunctionConstructor,
-    initialize: FunctionConstructor::initialize,
-    call: FunctionConstructor::call,
-    construct: FunctionConstructor::construct
-);
+define_constructor!(FunctionConstructor, Function);
 
 impl FunctionConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<FunctionConstructor> {
-        realm.create_object(vm, |_| FunctionConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Function.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 20.2.2.2 Function.prototype, https://tc39.es/ecma262/#sec-function.prototype
-        object.define_direct_property(
-            vm,
-            &NAMES.prototype,
-            Value::from_object(realm.function_prototype()),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.function_prototype());
 
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 20.2.1.1.1 CreateDynamicFunction ( ctor, newTarget, kind, paramArgs, bodyArg ), https://tc39.es/ecma262/#sec-createdynamicfunction
@@ -236,6 +200,9 @@ impl FunctionConstructor {
                     return vm.throw_completion_with_message(ErrorKind::SyntaxError, parser_error.to_string());
                 }
             };
+        if let Some(source_code) = function_data.source_code() {
+            source_code.set_has_muted_errors(vm.is_running_code_with_muted_errors());
+        }
 
         // 26. Let funcProto be ? GetPrototypeFromConstructor(newTarget, fallbackProto).
         let prototype = get_prototype_from_constructor(vm, new_target, fallback_prototype)?;
@@ -278,6 +245,33 @@ impl FunctionConstructor {
         Ok(function)
     }
 
+    /// The steps that Function(), AsyncFunction(), GeneratorFunction() and AsyncGeneratorFunction() share: creates a
+    /// function of the kind from the arguments of the running constructor.
+    pub(crate) fn construct_dynamic_function(
+        vm: &Vm,
+        new_target: Gc<FunctionObject>,
+        kind: FunctionKind,
+    ) -> ThrowCompletionOr<Gc<Object>> {
+        let marked_arguments = MarkedVec::with_capacity(vm, vm.argument_count());
+        for index in 0..vm.argument_count() {
+            marked_arguments.push(vm.argument(index));
+        }
+        let arguments = marked_arguments.values();
+
+        let parameter_args = &arguments[..arguments.len().saturating_sub(1)];
+
+        let constructor = vm
+            .active_function_object()
+            .expect("a native function is the active function object");
+
+        let body_arg = arguments
+            .last()
+            .copied()
+            .unwrap_or_else(|| Value::from_string(vm.empty_string()));
+
+        Ok(Self::create_dynamic_function(vm, constructor, Some(new_target), kind, parameter_args, body_arg)?.upcast())
+    }
+
     // 20.2.1.1 Function ( p1, p2, … , pn, body ), https://tc39.es/ecma262/#sec-function-p1-p2-pn-body
     fn call(function: &NativeFunction, vm: &Vm) -> ThrowCompletionOr<Value> {
         Ok(Value::from_object(Self::construct(
@@ -289,35 +283,10 @@ impl FunctionConstructor {
 
     // 20.2.1.1 Function ( ...parameterArgs, bodyArg ), https://tc39.es/ecma262/#sec-function-p1-p2-pn-body
     fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
-        let marked_arguments = MarkedVec::with_capacity(vm, vm.argument_count());
-        for index in 0..vm.argument_count() {
-            marked_arguments.push(vm.argument(index));
-        }
-        let arguments = marked_arguments.values();
-
-        let parameter_args = &arguments[..arguments.len().saturating_sub(1)];
-
         // 1. Let C be the active function object.
-        let constructor = vm
-            .active_function_object()
-            .expect("a native function is the active function object");
-
         // 2. If bodyArg is not present, set bodyArg to the empty String.
-        let body_arg = arguments
-            .last()
-            .copied()
-            .unwrap_or_else(|| Value::from_string(vm.empty_string()));
-
         // 3. Return ? CreateDynamicFunction(C, NewTarget, normal, parameterArgs, bodyArg).
-        Ok(Self::create_dynamic_function(
-            vm,
-            constructor,
-            Some(new_target),
-            FunctionKind::Normal,
-            parameter_args,
-            body_arg,
-        )?
-        .upcast())
+        Self::construct_dynamic_function(vm, new_target, FunctionKind::Normal)
     }
 }
 
@@ -332,11 +301,12 @@ pub fn compile_dynamic_function(
     body_parse_string: &[u16],
     kind: FunctionKind,
 ) -> Result<Gc<SharedFunctionInstanceData>, ParserError> {
-    let source_code = SourceCode::create(Utf16String::default(), source_text.clone());
-    let result =
-        crate::compile::parse_dynamic_function(&source_code.code(), parameters_string, body_parse_string, kind);
-    let description = match result {
-        Ok(description) => description,
+    let result = crate::compile::parse_dynamic_function(source_text, parameters_string, body_parse_string, kind);
+    let ParsedDynamicFunction {
+        description,
+        source_url,
+    } = match result {
+        Ok(function) => function,
         Err(errors) => {
             let error = errors.first().expect("a failed compilation reports an error");
             return Err(ParserError {
@@ -347,6 +317,7 @@ pub fn compile_dynamic_function(
         }
     };
 
+    let source_code = SourceCode::create_for_dynamic_code(source_url, source_text);
     let function_data = SharedFunctionInstanceData::create(vm, &description, false, Some(&source_code));
     function_data.set_source_text_owner(source_text.clone());
     Ok(function_data)

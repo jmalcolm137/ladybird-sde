@@ -45,12 +45,42 @@ TEST_CASE(cookies_round_trip_on_fresh_database)
         // The jar flushes dirty cookies to the database on destruction.
     }
 
-    auto jar = TRY_OR_FAIL(WebView::CookieJar::create(*database));
+    TRY_OR_FAIL(database->execute_raw("UPDATE Cookies SET creation_time = 1;"));
+    {
+        auto jar = TRY_OR_FAIL(WebView::CookieJar::create(*database));
+        auto cookies = jar->get_all_cookies();
+        EXPECT_EQ(cookies.size(), 1uz);
+        EXPECT_EQ(cookies[0].name, "foo"_string);
+        EXPECT_EQ(cookies[0].value, "bar"_string);
 
-    auto cookies = jar->get_all_cookies();
-    EXPECT_EQ(cookies.size(), 1uz);
-    EXPECT_EQ(cookies[0].name, "foo"_string);
-    EXPECT_EQ(cookies[0].value, "bar"_string);
+        // Only the pending replacement is new enough to match. The old row must not reappear.
+        auto url = parse_url("https://example.com/"sv);
+        auto replacement = HTTP::Cookie::parse_cookie(url, "foo=new; Max-Age=3600"sv).release_value();
+        jar->set_cookie(url, replacement, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
+        size_t removals = 0;
+        jar->set_on_cookie_change([&](auto const&, WebView::CookieChange change) {
+            if (change.removed)
+                ++removals;
+        });
+
+        auto since = UnixDateTime::from_milliseconds_since_epoch(2);
+        Optional<HashTable<String>> domains;
+        domains.emplace();
+        domains->set("example.com"_string);
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = ON;"));
+        EXPECT(jar->remove_cookies_created_since(since, domains).is_error());
+        EXPECT_EQ(removals, 0u);
+        EXPECT_EQ(jar->get_all_cookies().size(), 1uz);
+
+        TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = OFF;"));
+        TRY_OR_FAIL(jar->remove_cookies_created_since(since, domains));
+        EXPECT_EQ(removals, 1u);
+        EXPECT(jar->get_all_cookies().is_empty());
+        auto other = TRY_OR_FAIL(WebView::CookieJar::create(*database));
+        EXPECT(other->get_all_cookies().is_empty());
+    }
+    auto reopened = TRY_OR_FAIL(WebView::CookieJar::create(*database));
+    EXPECT(reopened->get_all_cookies().is_empty());
 }
 
 TEST_CASE(only_persistent_cookies_survive_a_new_session)
@@ -174,7 +204,17 @@ TEST_CASE(same_site_cookie_storage_and_retrieval)
     EXPECT_EQ(jar->get_all_cookies().size(), 4uz);
 
     EXPECT_EQ(jar->get_cookie(url, Source::Http, {}, cross_site_fetch), "none=1"_string);
+    auto post_cookies = jar->get_cookie(url, Source::Http, {}, cross_site_post);
+    EXPECT(post_cookies.contains("none=1"sv));
+    EXPECT(post_cookies.contains("default=1"sv));
+    EXPECT(!post_cookies.contains("lax=1"sv));
+    EXPECT(!post_cookies.contains("strict=1"sv));
+
+    jar->set_lax_allowing_unsafe(LaxAllowingUnsafe::No);
     EXPECT_EQ(jar->get_cookie(url, Source::Http, {}, cross_site_post), "none=1"_string);
+    EXPECT(jar->get_cookie(url, Source::Http, {}, cross_site_get).contains("default=1"sv));
+    jar->set_lax_allowing_unsafe(LaxAllowingUnsafe::Yes);
+
     auto navigation_cookies = jar->get_cookie(url, Source::Http, {}, cross_site_get);
     EXPECT(navigation_cookies.contains("none=1"sv));
     EXPECT(navigation_cookies.contains("lax=1"sv));
@@ -182,6 +222,24 @@ TEST_CASE(same_site_cookie_storage_and_retrieval)
     EXPECT(!navigation_cookies.contains("strict=1"sv));
     EXPECT_EQ(jar->get_cookie(url, Source::NonHttp, {}, cross_site_get), "none=1"_string);
     EXPECT(jar->get_cookie(url, Source::Http, {}, same_site_fetch).contains("strict=1"sv));
+
+    auto future_default_cookie = *jar->get_named_cookie(url, "default"sv);
+    future_default_cookie.name = "future-default"_string;
+    future_default_cookie.creation_time += AK::Duration::from_seconds(60);
+    jar->update_cookie(future_default_cookie);
+    EXPECT(!jar->get_cookie(url, Source::Http, {}, cross_site_post).contains("future-default=1"sv));
+
+    auto old_default_cookie = *jar->get_named_cookie(url, "default"sv);
+    old_default_cookie.name = "old-default"_string;
+    old_default_cookie.creation_time -= AK::Duration::from_seconds(121);
+    jar->update_cookie(old_default_cookie);
+    EXPECT(!jar->get_cookie(url, Source::Http, {}, cross_site_post).contains("old-default=1"sv));
+    EXPECT(jar->get_cookie(url, Source::Http, {}, cross_site_get).contains("old-default=1"sv));
+
+    jar->set_cookie(url, parse_cookie(url, "old-default=1"sv).release_value(), Source::Http, {}, same_site_fetch);
+    EXPECT(!jar->get_cookie(url, Source::Http, {}, cross_site_post).contains("old-default=1"sv));
+    jar->set_cookie(url, parse_cookie(url, "old-default=2"sv).release_value(), Source::Http, {}, same_site_fetch);
+    EXPECT(jar->get_cookie(url, Source::Http, {}, cross_site_post).contains("old-default=2"sv));
 }
 
 TEST_CASE(http_cookie_prefixes_require_secure_http_provenance)
@@ -427,7 +485,14 @@ TEST_CASE(expire_cookies_accessed_since_expires_every_cookie)
             auto jar = TRY_OR_FAIL(WebView::CookieJar::create(*database));
             EXPECT_EQ(jar->get_all_cookies().size(), cookie_count);
 
-            jar->expire_cookies_accessed_since(UnixDateTime::earliest());
+            TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = ON;"));
+            EXPECT(jar->expire_cookies_accessed_since(UnixDateTime::earliest()).is_error());
+            EXPECT_EQ(jar->get_all_cookies().size(), cookie_count);
+
+            TRY_OR_FAIL(database->execute_raw("PRAGMA query_only = OFF;"));
+            TRY_OR_FAIL(jar->expire_cookies_accessed_since(UnixDateTime::earliest()));
+            auto reopened = TRY_OR_FAIL(WebView::CookieJar::create(*database));
+            EXPECT(reopened->get_all_cookies().is_empty());
             EXPECT(jar->get_all_cookies().is_empty());
         }
 

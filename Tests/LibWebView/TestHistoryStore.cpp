@@ -64,6 +64,11 @@ static void expect_history_autocomplete_ignores_url_boilerplate(WebView::History
     auto exact_host = store.autocomplete_entries("GIT"sv, 1);
     VERIFY(exact_host.size() == 1);
     EXPECT_EQ(exact_host.first().url, "https://git:8443/docs"sv);
+
+    store.record_visit(parse_url("https://example.org/redirect?to=https://x.com/"sv), {}, UnixDateTime::from_seconds_since_epoch(40));
+    auto nested_url_entries = store.autocomplete_entries("example.org/redirect?to=https://x"sv, 8);
+    VERIFY(nested_url_entries.size() == 1);
+    EXPECT_EQ(nested_url_entries[0].url, "https://example.org/redirect?to=https://x.com/"_string);
 }
 
 static void expect_history_autocomplete_requires_three_characters_for_title_matches(WebView::HistoryStore& store)
@@ -76,6 +81,46 @@ static void expect_history_autocomplete_requires_three_characters_for_title_matc
     auto entries = store.autocomplete_entries("wip"sv, 8);
     VERIFY(entries.size() == 1);
     EXPECT_EQ(entries[0].url, "https://example.com/"_string);
+}
+
+static void expect_history_autocomplete_matches_decoded_address_text(WebView::HistoryStore& store)
+{
+    store.record_visit(parse_url("https://xn--bcher-kva.de/stra%C3%9Fe"sv), "Katalog"_string, UnixDateTime::from_seconds_since_epoch(10));
+    store.record_visit(parse_url("https://example.com/"sv), "Example"_string, UnixDateTime::from_seconds_since_epoch(20));
+
+    for (auto query : { "bücher"sv, "Bücher.de/str"sv, "straße"sv, "xn--bcher"sv, "kat"sv }) {
+        auto entries = store.autocomplete_entries(query, 8);
+        EXPECT_EQ(entries.size(), 1u);
+        if (entries.size() == 1)
+            EXPECT_EQ(entries[0].url, "https://xn--bcher-kva.de/stra%C3%9Fe"_string);
+    }
+
+    EXPECT(store.autocomplete_entries("ß"sv, 8).is_empty());
+
+    store.record_visit(parse_url("https://xn--r8jz45g.jp/"sv), "Example"_string, UnixDateTime::from_seconds_since_epoch(30));
+    auto entries = store.autocomplete_entries("例え"sv, 8);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://xn--r8jz45g.jp/"_string);
+
+    store.record_visit(parse_url("https://example.org/c3/file-a9cole"sv), "File"_string, UnixDateTime::from_seconds_since_epoch(40));
+    store.record_visit(parse_url("https://example.org/%C3%A9cole"sv), "School"_string, UnixDateTime::from_seconds_since_epoch(50));
+    entries = store.autocomplete_entries("école"sv, 8);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://example.org/%C3%A9cole"_string);
+
+    store.record_visit(parse_url("https://example.net/"sv), "例え.jp"_string, UnixDateTime::from_seconds_since_epoch(60));
+    entries = store.autocomplete_entries("例え.jp"sv, 1);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://xn--r8jz45g.jp/"_string);
+
+    store.record_visit(parse_url("https://xn--bcher-kva.de/caf%C3%A9?next=https://example.org"sv), "Café"_string, UnixDateTime::from_seconds_since_epoch(70));
+    entries = store.autocomplete_entries("https://bücher.de/café?next=https://example.org"sv, 8);
+    EXPECT_EQ(entries.size(), 1u);
+    if (entries.size() == 1)
+        EXPECT_EQ(entries[0].url, "https://xn--bcher-kva.de/caf%C3%A9?next=https://example.org"_string);
 }
 
 static void expect_history_autocomplete_requires_three_characters_for_non_prefix_url_matches(WebView::HistoryStore& store)
@@ -159,6 +204,13 @@ static void expect_omnibox_engagements_are_normalized_and_accumulated(WebView::H
                                         .was_explicit = true,
                                     },
         UnixDateTime::from_seconds_since_epoch(30));
+    store.record_omnibox_engagement({
+                                        .input = "example.org/redirect?to=https://x"_string,
+                                        .destination_kind = WebView::OmniboxDestinationKind::URL,
+                                        .destination = "https://example.org/redirect?to=https://x.com/"_string,
+                                        .was_explicit = true,
+                                    },
+        UnixDateTime::from_seconds_since_epoch(40));
 
     auto url_engagements = store.omnibox_engagements("DO"sv);
     VERIFY(url_engagements.size() == 2);
@@ -188,6 +240,12 @@ static void expect_omnibox_engagements_are_normalized_and_accumulated(WebView::H
     EXPECT_EQ(search_engagements[0].destination_kind, WebView::OmniboxDestinationKind::Search);
     EXPECT_EQ(search_engagements[0].destination, "ladybird browser"sv);
     EXPECT(store.omnibox_engagements("unrelated"sv).is_empty());
+
+    auto nested_url_engagements = store.omnibox_engagements("example.org/redirect?to=https://x"sv);
+    VERIFY(nested_url_engagements.size() == 1);
+    EXPECT_EQ(nested_url_engagements[0].normalized_input, "example.org/redirect?to=https://x"sv);
+    EXPECT_EQ(nested_url_engagements[0].destination, "https://example.org/redirect?to=https://x.com/"sv);
+    EXPECT(store.omnibox_engagements("x"sv).is_empty());
 }
 
 static void expect_history_page_entries_are_paginated_and_searchable(WebView::HistoryStore& store)
@@ -285,7 +343,7 @@ static void expect_clearing_history_clears_all_engagements(WebView::HistoryStore
     EXPECT(store.omnibox_engagements("example"sv).is_empty());
 }
 
-static void expect_history_entries_for_same_site_can_be_removed(WebView::HistoryStore& store)
+static void expect_history_entries_for_same_site_can_be_removed(WebView::HistoryStore& store, Database::Database* database = nullptr)
 {
     auto example_url = parse_url("https://www.example.com/"sv);
     auto subdomain_url = parse_url("https://docs.example.com/guide"sv);
@@ -314,7 +372,20 @@ static void expect_history_entries_for_same_site_can_be_removed(WebView::History
         .was_explicit = true,
     });
 
-    store.remove_entries_for_same_site(example_url);
+    if (database) {
+        // A failure after the visit deletions must roll those back too.
+        TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER fail_forget BEFORE DELETE ON OmniboxEngagements BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+        EXPECT(store.remove_entries_for_same_site(example_url).is_error());
+        EXPECT(store.entry_for_url(example_url).has_value());
+        EXPECT(store.entry_for_url(subdomain_url).has_value());
+        EXPECT(!store.omnibox_engagements("docs"sv).is_empty());
+        TRY_OR_FAIL(database->execute_raw("DROP TRIGGER fail_forget;"sv));
+    }
+
+    auto removed = TRY_OR_FAIL(store.remove_entries_for_same_site(example_url));
+    EXPECT_EQ(removed.size(), 2u);
+    EXPECT(removed.contains_slow(example_url.serialize()));
+    EXPECT(removed.contains_slow(subdomain_url.serialize()));
 
     EXPECT(!store.entry_for_url(example_url).has_value());
     EXPECT(!store.entry_for_url(subdomain_url).has_value());
@@ -452,6 +523,12 @@ TEST_CASE(history_autocomplete_requires_three_characters_for_non_prefix_url_matc
     expect_history_autocomplete_requires_three_characters_for_non_prefix_url_matches(*store);
 }
 
+TEST_CASE(history_autocomplete_matches_decoded_address_text)
+{
+    auto store = WebView::HistoryStore::create();
+    expect_history_autocomplete_matches_decoded_address_text(*store);
+}
+
 TEST_CASE(history_favicon_updates_entry)
 {
     auto favicon_store = WebView::FaviconStore::create();
@@ -502,7 +579,7 @@ static void expect_root_favicon_fallback(WebView::HistoryStore& history)
     favicon = history.root_favicon_for_url(unvisited_page);
     VERIFY(favicon.has_value());
     EXPECT(favicon->bytes() == "older root icon"sv.bytes());
-    history.remove_entries_for_same_site(unvisited_page);
+    TRY_OR_FAIL(history.remove_entries_for_same_site(unvisited_page));
     EXPECT(!history.root_favicon_for_url(unvisited_page).has_value());
 }
 
@@ -694,7 +771,8 @@ TEST_CASE(persisted_history_survives_reopen)
         auto database = TRY_OR_FAIL(Database::Database::create(database_directory, "HistoryStore"sv));
         auto store = create_persisted_store(*database);
 
-        auto entry = store->entry_for_url(parse_url("https://persist.example.com/"sv));
+        auto url = parse_url("https://persist.example.com/"sv);
+        auto entry = store->entry_for_url(url);
         VERIFY(entry.has_value());
 
         EXPECT_EQ(entry->title, Optional<String> { "Persisted title"_string });
@@ -702,6 +780,16 @@ TEST_CASE(persisted_history_survives_reopen)
         EXPECT_EQ(entry->last_visited_time, UnixDateTime::from_seconds_since_epoch(77));
         VERIFY(entry->favicon_png.has_value());
         EXPECT(entry->favicon_png->bytes() == "foo"sv.bytes());
+
+        // Break the lookup's favicon join while leaving the history upsert usable.
+        TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN png_data TO unavailable;"sv));
+        EXPECT(!store->record_visit(url, "Changed title"_string, UnixDateTime::from_seconds_since_epoch(78)).entry.has_value());
+        TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN unavailable TO png_data;"sv));
+
+        auto retry = store->record_visit(url, {}, UnixDateTime::from_seconds_since_epoch(79));
+        VERIFY(retry.entry.has_value());
+        EXPECT_EQ(retry.entry->visit_count, 2u);
+        EXPECT_EQ(retry.entry->title, Optional<String> { "Persisted title"_string });
     }
 }
 
@@ -725,7 +813,17 @@ TEST_CASE(persisted_history_entries_accessed_since_can_be_removed)
         auto store = create_persisted_store(*database);
         store->record_visit(older_url, "Older"_string, UnixDateTime::from_seconds_since_epoch(10));
         store->record_visit(newer_url, "Newer"_string, UnixDateTime::from_seconds_since_epoch(20));
-        store->remove_entries_accessed_since(UnixDateTime::from_seconds_since_epoch(15));
+        auto since = UnixDateTime::from_seconds_since_epoch(15);
+        store->record_omnibox_engagement({ .input = "new"_string, .destination = newer_url.serialize(), .was_explicit = true }, UnixDateTime::from_seconds_since_epoch(20));
+
+        // If removing omnibox choices fails, keep the visits too. The caller can retry the same removal.
+        TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER fail_clear BEFORE DELETE ON OmniboxEngagements BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+        EXPECT(!store->remove_entries_accessed_since(since));
+        EXPECT(store->entry_for_url(newer_url).has_value());
+        EXPECT_EQ(store->omnibox_engagements("new"sv, 10).size(), 1uz);
+        TRY_OR_FAIL(database->execute_raw("DROP TRIGGER fail_clear;"sv));
+        EXPECT(store->remove_entries_accessed_since(since));
+        EXPECT(store->omnibox_engagements("new"sv, 10).is_empty());
     }
 
     {
@@ -789,6 +887,24 @@ TEST_CASE(persisted_history_autocomplete_requires_three_characters_for_non_prefi
     auto store = create_persisted_store(*database);
 
     expect_history_autocomplete_requires_three_characters_for_non_prefix_url_matches(*store);
+}
+
+TEST_CASE(persisted_history_autocomplete_matches_decoded_address_text)
+{
+    auto database_directory = ByteString::formatted(
+        "{}/ladybird-history-store-decoded-autocomplete-test-{}",
+        Core::StandardPaths::tempfile_directory(),
+        generate_random_uuid());
+    TRY_OR_FAIL(Core::Directory::create(database_directory, Core::Directory::CreateDirectories::Yes));
+
+    auto cleanup = ScopeGuard([&] {
+        MUST(FileSystem::remove(database_directory, FileSystem::RecursionMode::Allowed));
+    });
+
+    auto database = TRY_OR_FAIL(Database::Database::create(database_directory, "HistoryStore"sv));
+    auto store = create_persisted_store(*database);
+
+    expect_history_autocomplete_matches_decoded_address_text(*store);
 }
 
 TEST_CASE(persisted_history_autocomplete_entries_include_metadata)
@@ -927,6 +1043,24 @@ TEST_CASE(persisted_history_page_entries_are_paginated_and_searchable)
     auto store = create_persisted_store(*database);
 
     expect_history_page_entries_are_paginated_and_searchable(*store);
+
+    // A failed scan or page lookup must not return an empty or partial result.
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE History RENAME COLUMN visit_count TO unavailable;"sv));
+    EXPECT(store->most_visited_pages(4, false, false).is_error());
+    EXPECT(store->try_list_entries({}, 0, 4, {}).is_error());
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE History RENAME COLUMN unavailable TO visit_count;"sv));
+
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN png_data TO unavailable;"sv));
+    EXPECT(store->most_visited_pages(4, false, true).is_error());
+    TRY_OR_FAIL(database->execute_raw("ALTER TABLE Favicons RENAME COLUMN unavailable TO png_data;"sv));
+    EXPECT_EQ(TRY_OR_FAIL(store->most_visited_pages(4, false, true)).size(), 4uz);
+    EXPECT_EQ(TRY_OR_FAIL(store->try_list_entries({}, 0, 4, {})).size(), 4uz);
+
+    // Skip a corrupt counter before applying the limit, just as read_entry() skips the page.
+    TRY_OR_FAIL(database->execute_raw("UPDATE History SET visit_count = 10, direct_visit_count = -1 WHERE url = 'https://docs.ladybird.dev/';"sv));
+    auto pages = TRY_OR_FAIL(store->most_visited_pages(1, false, false));
+    VERIFY(pages.size() == 1);
+    EXPECT_EQ(pages[0].url, "https://beta.example.com/"_string);
 }
 
 TEST_CASE(persisted_history_entries_can_be_removed)
@@ -996,7 +1130,7 @@ TEST_CASE(persisted_history_entries_for_same_site_can_be_removed)
     auto database = TRY_OR_FAIL(Database::Database::create(database_directory, "HistoryStore"sv));
     auto store = create_persisted_store(*database);
 
-    expect_history_entries_for_same_site_can_be_removed(*store);
+    expect_history_entries_for_same_site_can_be_removed(*store, database.ptr());
 }
 
 TEST_CASE(persisted_history_requires_favicon_schema)

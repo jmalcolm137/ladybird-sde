@@ -43,7 +43,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/AutocompleteRanker.h>
 #include <LibWebView/Utilities.h>
-#include <UI/Qt/BookmarkStore.h>
+#include <LibWebView/BookmarkStore.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/HistoryStore.h>
@@ -131,7 +131,7 @@ EngineServer::EngineServer(NonnullOwnPtr<Core::LocalSocket> socket, ByteString f
 {
     // Settings changed from about:settings are persisted by LibWebView. Tell the
     // frontend about the ones it owns as soon as they change.
-    WebView::Application::settings().on_persist = [this](auto const&) {
+    WebView::Application::settings().on_persist = [this] {
         send_view_preferences();
     };
 }
@@ -828,21 +828,21 @@ void EngineServer::wire_tab(Tab& tab)
         send_event(move(event));
     };
 
-    tab.view->on_request_alert = [this, tab_id](Utf16String const& message) {
+    tab.view->on_request_alert = [this, tab_id](URL::Origin const&, Utf16String const& message) {
         if (auto* tab = tab_for_id(tab_id)) {
             auto text = message.to_utf8();
             send_dialog(*tab, "alert"sv, text.bytes_as_string_view());
         }
     };
 
-    tab.view->on_request_confirm = [this, tab_id](Utf16String const& message) {
+    tab.view->on_request_confirm = [this, tab_id](URL::Origin const&, Utf16String const& message) {
         if (auto* tab = tab_for_id(tab_id)) {
             auto text = message.to_utf8();
             send_dialog(*tab, "confirm"sv, text.bytes_as_string_view());
         }
     };
 
-    tab.view->on_request_prompt = [this, tab_id](Utf16String const& message, Utf16String const& default_text) {
+    tab.view->on_request_prompt = [this, tab_id](URL::Origin const&, Utf16String const& message, Utf16String const& default_text) {
         if (auto* tab = tab_for_id(tab_id)) {
             auto text = message.to_utf8();
             auto default_value = default_text.to_utf8();
@@ -996,17 +996,11 @@ void EngineServer::wire_tab(Tab& tab)
         send_permission_request(*tab, request, request_id);
     };
 
-    // The engine withdraws unanswered prompts when the page goes away. Drop the matching callbacks; the engine
-    // settles them itself with PromptOutcome::Ignored.
-    tab.view->on_cancel_permission_prompts = [this, tab_id](ReadonlySpan<WebView::PermissionPromptRequest> requests) {
-        auto* tab = tab_for_id(tab_id);
-        if (!tab)
-            return;
-        for (auto const& request : requests) {
-            tab->pending_permissions.remove_all_matching([&](auto&, auto& value) {
-                return value.request.is_same_request_as(request);
-            });
-        }
+    // The engine withdraws unanswered prompts when the page goes away. Drop the callbacks; the engine settles them
+    // itself with PromptOutcome::Ignored.
+    tab.view->on_cancel_permission_prompts = [this, tab_id] {
+        if (auto* tab = tab_for_id(tab_id))
+            tab->pending_permissions.clear();
     };
 
     tab.view->on_request_file_picker = [this, tab_id](Web::HTML::FileFilter const& filters, Web::HTML::AllowMultipleFiles multiple) {
@@ -1014,15 +1008,20 @@ void EngineServer::wire_tab(Tab& tab)
             send_file_picker_request(*tab, filters, multiple);
     };
 
-    tab.view->on_request_select_dropdown = [this, tab_id](u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
-        if (auto* tab = tab_for_id(tab_id))
-            send_select_dropdown(*tab, request_id, select_rect, item_font_size, items);
+    tab.view->on_request_select_dropdown = [this, tab_id](Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) {
+        auto* tab = tab_for_id(tab_id);
+        if (!tab)
+            return;
+        auto request_id = m_next_select_dropdown_id++;
+        tab->select_dropdown_request_id = request_id;
+        send_select_dropdown(*tab, request_id, select_rect, item_font_size, items);
     };
 
     tab.view->on_close_select_dropdown = [this, tab_id] {
         auto* tab = tab_for_id(tab_id);
         if (!tab)
             return;
+        tab->select_dropdown_request_id.clear();
         JsonObject event;
         event.set("type"sv, "select_dropdown_close"sv);
         event.set("tab"sv, tab->id);
@@ -1400,7 +1399,7 @@ void EngineServer::handle_autocomplete(u64 tab_id, JsonObject const& command)
 
     if (!m_cached_autocomplete_bookmarks.has_value()) {
         Vector<WebView::AutocompleteBookmark> bookmarks;
-        Function<void(Vector<Ladybird::BookmarkItem> const&, Optional<String>)> append_bookmarks = [&](Vector<Ladybird::BookmarkItem> const& items, Optional<String> folder) {
+        Function<void(Vector<WebView::BookmarkItem> const&, Optional<String>)> append_bookmarks = [&](Vector<WebView::BookmarkItem> const& items, Optional<String> folder) {
             for (auto const& item : items) {
                 if (item.is_folder()) {
                     auto next_folder = folder;
@@ -2336,7 +2335,7 @@ void EngineServer::send_dialog(Tab& tab, StringView kind, StringView message, St
     send_event(move(event));
 }
 
-static void append_bookmark_items(JsonArray& items, Vector<Ladybird::BookmarkItem> const& source)
+static void append_bookmark_items(JsonArray& items, Vector<WebView::BookmarkItem> const& source)
 {
     for (auto const& item : source) {
         JsonObject entry;
@@ -2507,17 +2506,20 @@ void EngineServer::send_context_menu(Tab& tab, WebView::ContextMenuRequest reque
         break;
 
     case WebView::ContextMenuKind::Link:
-        if (request.link_navigation.has_value()) {
-            auto navigation = *request.link_navigation;
-            add("Open Link"_string, on_tab([navigation](Tab& tab) { tab.view->load(navigation); }));
-            add("Open Link in New Tab"_string, on_tab([navigation](Tab& tab) {
-                tab.view->open_url_in_new_tab(navigation.url, Web::HTML::ActivateTab::No);
-            }));
+        if (request.link_url.has_value()) {
+            auto url = *request.link_url;
+            auto context_menu_id = request.id;
+            auto navigation_action = [this, tab_id = tab.id, context_menu_id](WebView::ContextMenuNavigationTarget target, WebView::ContextMenuNavigationAction action) {
+                return [this, tab_id, context_menu_id, target, action] {
+                    if (auto* tab = tab_for_id(tab_id))
+                        tab->view->do_context_menu_navigation_action(context_menu_id, target, action);
+                };
+            };
+            add("Open Link"_string, navigation_action(WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Open));
+            add("Open Link in New Tab"_string, navigation_action(WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::OpenInNewTab));
             add_separator();
-            add("Copy Link"_string, [copy_text, url = navigation.url.to_string()] { copy_text(url); });
-            add("Download Linked File"_string, on_tab([navigation](Tab& tab) {
-                tab.view->download_url(navigation.url, WebView::ViewImplementation::PromptForPath::Yes);
-            }));
+            add("Copy Link"_string, [copy_text, url_text = url.to_string()] { copy_text(url_text); });
+            add("Download Linked File"_string, navigation_action(WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Download));
         }
         if (request.can_inspect_element) {
             add_separator();
@@ -2526,25 +2528,27 @@ void EngineServer::send_context_menu(Tab& tab, WebView::ContextMenuRequest reque
         break;
 
     case WebView::ContextMenuKind::Image:
-        if (request.link_navigation.has_value()) {
-            auto navigation = *request.link_navigation;
-            add("Open Link"_string, on_tab([navigation](Tab& tab) { tab.view->load(navigation); }));
-            add("Open Link in New Tab"_string, on_tab([navigation](Tab& tab) {
-                tab.view->open_url_in_new_tab(navigation.url, Web::HTML::ActivateTab::No);
-            }));
-            add_separator();
-        }
-        if (request.navigation.has_value()) {
-            auto navigation = *request.navigation;
-            add("Open Image"_string, on_tab([navigation](Tab& tab) { tab.view->load(navigation); }));
-            add("Open Image in New Tab"_string, on_tab([navigation](Tab& tab) {
-                tab.view->open_url_in_new_tab(navigation.url, Web::HTML::ActivateTab::No);
-            }));
-            add_separator();
-            add("Copy Image Address"_string, [copy_text, url = navigation.url.to_string()] { copy_text(url); });
-            add("Save Image As…"_string, on_tab([navigation, mime = request.image_mime_type](Tab& tab) {
-                tab.view->download_url(navigation.url, WebView::ViewImplementation::PromptForPath::Yes, mime);
-            }));
+        {
+            auto context_menu_id = request.id;
+            auto navigation_action = [this, tab_id = tab.id, context_menu_id](WebView::ContextMenuNavigationTarget target, WebView::ContextMenuNavigationAction action) {
+                return [this, tab_id, context_menu_id, target, action] {
+                    if (auto* tab = tab_for_id(tab_id))
+                        tab->view->do_context_menu_navigation_action(context_menu_id, target, action);
+                };
+            };
+            if (request.link_url.has_value()) {
+                add("Open Link"_string, navigation_action(WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::Open));
+                add("Open Link in New Tab"_string, navigation_action(WebView::ContextMenuNavigationTarget::Link, WebView::ContextMenuNavigationAction::OpenInNewTab));
+                add_separator();
+            }
+            if (request.resource_url.has_value()) {
+                auto url = *request.resource_url;
+                add("Open Image"_string, navigation_action(WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::Open));
+                add("Open Image in New Tab"_string, navigation_action(WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::OpenInNewTab));
+                add_separator();
+                add("Copy Image Address"_string, [copy_text, url_text = url.to_string()] { copy_text(url_text); });
+                add("Save Image As…"_string, navigation_action(WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::SaveAs));
+            }
         }
         // NB: Upstream no longer ships the image's pixels with the menu (they may need a full-size decode); the page
         //     copies its last image context menu's image to the clipboard when asked. The engine host is the UI
@@ -2825,13 +2829,14 @@ void EngineServer::handle_select_dropdown_closed(u64 tab_id, JsonObject const& c
         return;
 
     auto request_id = command.get_u64("request"sv);
-    if (!request_id.has_value())
+    if (!request_id.has_value() || tab->select_dropdown_request_id != request_id)
         return;
+    tab->select_dropdown_request_id.clear();
     auto selected = command.get_u64("selected"sv);
     if (selected.has_value())
-        tab->view->select_dropdown_closed(*request_id, static_cast<u32>(*selected));
+        tab->view->select_dropdown_closed(static_cast<u32>(*selected));
     else
-        tab->view->select_dropdown_closed(*request_id, {});
+        tab->view->select_dropdown_closed({});
 }
 
 JsonObject EngineServer::download_to_json(WebView::FileDownloader::Download const& download)

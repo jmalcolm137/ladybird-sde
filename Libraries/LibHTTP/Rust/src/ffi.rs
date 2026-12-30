@@ -24,8 +24,8 @@ use crate::cookie::{
 };
 use crate::header::Header;
 use crate::header::{
-    convert_header_names_to_a_sorted_lowercase_set, extract_header_values, get_decode_and_split_header_value,
-    is_forbidden_request_header, is_forbidden_response_header_name, parse_single_range_header_value,
+    extract_header_values, get_decode_and_split_header_value, is_forbidden_response_header_name,
+    parse_single_range_header_value,
 };
 use crate::header_list::{ExtractedHeaderListValues, ExtractedLength, HeaderList, HeaderListView};
 use crate::http::{is_header_name, is_header_value, normalize_header_value};
@@ -80,15 +80,6 @@ pub struct FfiRangeHeaderValue {
     pub start: u64,
     pub has_end: bool,
     pub end: u64,
-}
-
-#[repr(C)]
-pub struct FfiContentRangeValues {
-    pub is_valid: bool,
-    pub first_byte_pos: u64,
-    pub last_byte_pos: u64,
-    pub has_complete_length: bool,
-    pub complete_length: u64,
 }
 
 #[repr(C)]
@@ -152,11 +143,6 @@ pub unsafe extern "C" fn http_extract_header_values(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn http_is_forbidden_request_header(name: Span<'_, u8>, value: Span<'_, u8>) -> bool {
-    abort_on_panic(|| is_forbidden_request_header(name.as_slice(), value.as_slice()))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn http_is_forbidden_response_header_name(name: Span<'_, u8>) -> bool {
     abort_on_panic(|| is_forbidden_response_header_name(name.as_slice()))
 }
@@ -210,27 +196,6 @@ pub unsafe extern "C" fn http_parse_authentication_challenges(
     });
 }
 
-/// Calls `on_name` with each name of the sorted-lowercase set of the header names.
-///
-/// # Safety
-///
-/// `on_name` must be safe to call with `ctx`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn http_convert_header_names_to_a_sorted_lowercase_set(
-    header_names: Span<'_, Span<'_, u8>>,
-    ctx: *mut c_void,
-    on_name: OnBytes,
-) {
-    abort_on_panic(|| {
-        let names =
-            convert_header_names_to_a_sorted_lowercase_set(header_names.as_slice().iter().map(|name| name.as_slice()));
-        for name in &names {
-            // SAFETY: The caller passes a callback for `ctx`.
-            unsafe { on_name(ctx, Span::new(name)) };
-        }
-    });
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn http_parse_single_range_header_value(
     value: Span<'_, u8>,
@@ -248,25 +213,6 @@ pub extern "C" fn http_parse_single_range_header_value(
             end: end.unwrap_or(0),
         }
     })
-}
-
-/// Calls `on_header` with each header that sorting and combining the header list gives.
-///
-/// # Safety
-///
-/// `on_header` must be safe to call with `ctx`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn http_header_list_sort_and_combine(
-    headers: Span<'_, FfiHeader<'_>>,
-    ctx: *mut c_void,
-    on_header: OnHeader,
-) {
-    abort_on_panic(|| {
-        for header in &headers.as_slice().sort_and_combine() {
-            // SAFETY: The caller passes a callback for `ctx`.
-            unsafe { on_header(ctx, Span::new(&header.name), Span::new(&header.value)) };
-        }
-    });
 }
 
 /// Calls `on_value` with each value extracted from the headers of the name, if the list has any and extracting them
@@ -306,23 +252,6 @@ pub extern "C" fn http_header_list_extract_length(headers: Span<'_, FfiHeader<'_
             ExtractedLength::Failure => (FfiExtraction::Failure, 0),
         };
         FfiExtractedLength { extraction, length }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn http_header_list_extract_content_range_values(
-    headers: Span<'_, FfiHeader<'_>>,
-) -> FfiContentRangeValues {
-    abort_on_panic(|| {
-        let values = headers.as_slice().extract_content_range_values();
-        let complete_length = values.and_then(|values| values.complete_length);
-        FfiContentRangeValues {
-            is_valid: values.is_some(),
-            first_byte_pos: values.map_or(0, |values| values.first_byte_pos),
-            last_byte_pos: values.map_or(0, |values| values.last_byte_pos),
-            has_complete_length: complete_length.is_some(),
-            complete_length: complete_length.unwrap_or(0),
-        }
     })
 }
 

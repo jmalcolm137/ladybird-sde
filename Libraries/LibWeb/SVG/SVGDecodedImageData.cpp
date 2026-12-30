@@ -7,17 +7,14 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <LibAudio/RecordStream.h>
-#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -31,7 +28,6 @@
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGForeignObjectElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/XML/XMLParser.h>
 
 namespace Web::SVG {
 
@@ -49,13 +45,35 @@ struct DocumentObserverRoot : RefCounted<DocumentObserverRoot> {
 GC_DEFINE_ALLOCATOR(SVGPageClient);
 
 extern "C" {
+// Defined in Rust/src/dom/document_loading.rs.
+bool rust_dom_parse_svg_image(DOM::Document&, ReadonlyBytes data);
+
 HTML::DecodedImageData* web_rust_decoded_image_data_create_vector(SVGSVGElement&);
+// Defined in Bindings/Rust/src/html/shared_resource_request.rs.
+void web_rust_shared_resource_request_svg_decoded(GC::ForeignCell& request, HTML::DecodedImageData*, bool is_cors_cross_origin);
+}
+
+static GC::WeakHashMap<Page, SVGPageClient>& shared_svg_page_clients()
+{
+    static NeverDestroyed<GC::WeakHashMap<Page, SVGPageClient>> page_clients;
+    return *page_clients;
+}
+
+void redraw_svg_images_for_environment_change(Page& host_page, DOM::StyleEnvironmentChange changes)
+{
+    GC::Ptr<SVGPageClient> page_client = shared_svg_page_clients().get(host_page);
+    if (!page_client)
+        return;
+    // NB: The SVG page hosts the images that its images draw themselves.
+    redraw_svg_images_for_environment_change(page_client->page(), changes);
+    page_client->record_style_environment_change(changes);
+    page_client->request_frame();
 }
 
 static GC::Ref<SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host_page)
 {
-    static NeverDestroyed<GC::WeakHashMap<Page, SVGPageClient>> page_clients;
-    if (auto* page_client = page_clients->get(host_page))
+    auto& page_clients = shared_svg_page_clients();
+    if (auto* page_client = page_clients.get(host_page))
         return *page_client;
 
     auto page_client = SVGPageClient::create(*host_page);
@@ -63,7 +81,7 @@ static GC::Ref<SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host
     page->set_is_scripting_enabled(false);
     page_client->m_svg_page = page.ptr();
     page->set_top_level_traversable(HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {}));
-    page_clients->set(host_page, page_client);
+    page_clients.set(host_page, page_client);
     return page_client;
 }
 
@@ -131,38 +149,20 @@ ScopedSVGImageDocument::~ScopedSVGImageDocument()
 
 NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data)
 {
-    auto encoding = determine_xml_encoding(data);
-    auto source = TextCodec::decode_to_utf8(data, *TextCodec::decoder_for(encoding), TextCodec::ErrorMode::Fatal);
-    if (source.is_error())
-        return SVGImageDecodePromise::rejected(source.release_error());
-
     auto page_client = shared_svg_page_client_for_page(host_page);
     auto& page = page_client->page();
 
-    auto document = DOM::XMLDocument::create(page, page_client->window(), url);
+    auto document = DOM::Document::create<DOM::XMLDocument>(page, page_client->window(), url);
     document->set_content_type("image/svg+xml"_utf16_fly_string);
-    document->set_encoding(Utf16String::from_utf8(encoding));
     document->set_origin(URL::Origin::create_opaque());
 
     ScopedSVGImageDocument scoped_document { *document, ScopedSVGImageDocument::FrameRequests::Suppress };
 
-    auto parse_failed = [&] {
-        document->set_suppresses_attribute_style_invalidation(true);
-        ScopeGuard restore_attribute_style_invalidation = [&] {
-            document->set_suppresses_attribute_style_invalidation(false);
-        };
-
-        if (auto error = XMLParser::parse_document(document, source.value(), XMLScriptingSupport::Disabled, PreserveXMLComments::No); error.has_value()) {
-            dbgln("SVGDecodedImageData: Failed to parse SVG: {}", *error);
-            return true;
-        }
-        return false;
-    }();
     // A parse error fails the image outright, as it does in Blink (SVGImage::DataChanged reports kSizeUnavailable once
     // XMLErrors has replaced the document's root) and Gecko (VectorImage::OnSVGDocumentParsed calls OnSVGDocumentError
     // when no SVG root came out of the parse) — whatever the builder had made of the document before the error isn't
     // shown as if it were the image.
-    if (parse_failed)
+    if (!rust_dom_parse_svg_image(document, data))
         return SVGImageDecodePromise::rejected(Error::from_string_literal("SVGDecodedImageData: Failed to parse SVG"));
 
     auto* svg_root = document->first_child_of_type<SVG::SVGSVGElement>();
@@ -189,6 +189,48 @@ NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, U
         promise->resolve(svg_image_data);
     }));
     return promise;
+}
+
+static RefPtr<Gfx::Bitmap const> rasterize_icon(HTML::DecodedImageData const& image, Gfx::IntSize size, CSS::PreferredColorScheme color_scheme)
+{
+    auto natural = image.natural_size();
+    for (auto dimension : { natural.width, natural.height }) {
+        if (dimension.has_value() && *dimension <= 0)
+            return {};
+    }
+
+    auto frame_size = size;
+    if (natural.aspect_ratio.has_value()) {
+        auto ratio = natural.aspect_ratio->to_double();
+        if (ratio > size.aspect_ratio())
+            frame_size.set_height(max(1, static_cast<int>(round(size.width() / ratio))));
+        else
+            frame_size.set_width(max(1, static_cast<int>(round(size.height() * ratio))));
+    }
+    auto frame = image.vector_frame(frame_size, color_scheme);
+    if (!frame.has_value())
+        return {};
+    auto bitmap = frame->bitmap_sharing_pixels();
+    if (frame_size == size)
+        return bitmap;
+
+    auto padded = bitmap->cropped({ (frame_size.width() - size.width()) / 2, (frame_size.height() - size.height()) / 2, size.width(), size.height() }, Gfx::Color::Transparent);
+    if (padded.is_error())
+        return {};
+    return padded.release_value();
+}
+
+NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> render_svg_icon(GC::Ref<Page> host_page, ReadonlyBytes data, Gfx::IntSize size, CSS::PreferredColorScheme color_scheme)
+{
+    auto result = Core::Promise<RefPtr<Gfx::Bitmap const>>::construct();
+    decode_svg_image(host_page, URL::about_blank(), data)
+        ->when_resolved([result, size, color_scheme](auto& image) {
+            result->resolve(rasterize_icon(*image, size, color_scheme));
+        })
+        .when_rejected([result](Error&) {
+            result->resolve(nullptr);
+        });
+    return result;
 }
 
 static SVGPageClient& page_client_of(DOM::Document& document)
@@ -228,13 +270,27 @@ void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizin
 Layout::RustFFI::DocumentHost const* web_svg_image_kept_rendering(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
 Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool color_scheme_changed);
 Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
-i8 web_svg_image_classify_for_force_dark(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, i8 verdict);
-void web_svg_image_forget_renderings(SVGSVGElement& root);
 void web_svg_image_continue_animations(SVGSVGElement& root);
 void web_svg_image_tear_down(SVGSVGElement& root);
+void web_svg_decode_image_of_shared_resource_request(GC::ForeignCell& request, DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, bool is_cors_cross_origin);
 }
 
 extern "C" {
+
+void web_svg_decode_image_of_shared_resource_request(GC::ForeignCell& request, DOM::Document& document, URL::FFI::RustUrl const& raw_url, ReadonlyBytes bytes, bool is_cors_cross_origin)
+{
+    URL::URL url;
+    url.set_from_rust(raw_url);
+    // NB: The decode waits for the image's document to load completely, which it may never do, and its promise keeps
+    //     both handlers. So they hold the request weakly: its document keeps it alive for as long as it is needed.
+    auto finish = [weak_request = GC::Weak<GC::ForeignCell> { request }, is_cors_cross_origin](HTML::DecodedImageData* image_data) {
+        if (auto request = weak_request.ptr())
+            web_rust_shared_resource_request_svg_decoded(*request, image_data, is_cors_cross_origin);
+    };
+    decode_svg_image(document.page(), url, bytes)
+        ->when_resolved([finish](auto& image_data) { finish(image_data.ptr()); })
+        .when_rejected([finish](Error&) { finish(nullptr); });
+}
 
 // https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
 void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizing)
@@ -299,13 +355,20 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     document.set_needs_media_query_evaluation();
     Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
+    // NB: No rendering update determines which elements with content-visibility: auto are relevant to the user here.
+    if (document.has_boxes_with_auto_content_visibility()) {
+        DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(&document);
+        document.update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
+    }
     if (!document.record_display_list(read, {}, Painting::PaintCommandCacheMode::ReadWrite))
         return nullptr;
 
     VERIFY(document.has_committed_viewport_box());
     auto* host = document.layout_node_arena().host();
     if (!document.decoded_svg_holds_foreign_content()) {
-        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(host, read, &ffi_key);
+        // NB: A document whose style follows the viewport, or that animates, needs more than a layout at another size.
+        bool only_host_renders = document.style_follows_viewport(read) || document.has_associated_animations() || document.has_boxes_with_auto_content_visibility();
+        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(&document, host, read, &ffi_key, only_host_renders);
         return host;
     }
 
@@ -358,52 +421,6 @@ Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::Rus
     return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
-// Force dark classifies an SVG image as a whole, from a sample of its authored pixels, as it does a raster image.
-i8 web_svg_image_classify_for_force_dark(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, i8 verdict)
-{
-    auto& document = root.document();
-    auto* compositor_host = host_compositor_of(document);
-    auto const* host = host_if_created(document);
-    if (!compositor_host || !host)
-        return -1;
-    auto key = vector_image_key(css_width, css_height, raster_scale, color_scheme);
-    auto ffi_key = Painting::vector_image_key_to_ffi(key);
-
-    if (verdict < 0) {
-        auto list_size = raster_size_of(key);
-        // The classifier samples at most about a thousand pixels, so a sample this size shows it all it would see.
-        constexpr int maximum_sample_dimension = 64;
-        auto scale = min(1.f, static_cast<float>(maximum_sample_dimension) / max(list_size.width(), list_size.height()));
-        Gfx::IntSize sample_size { max(1, static_cast<int>(lroundf(list_size.width() * scale))), max(1, static_cast<int>(lroundf(list_size.height() * scale))) };
-        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, sample_size);
-        if (bitmap.is_error())
-            return -1;
-        Painting::ImagePaint paint { Painting::ImagePaint::VectorImage { .host = host, .key = key, .list_size = list_size } };
-        Painting::ImagePaintRequest request {
-            .document = document,
-            .dest_rect = { {}, sample_size.to_type<float>() },
-            .image_rendering = CSS::ImageRendering::Auto,
-            .color_scheme = key.color_scheme,
-            .gradient_stop_color_resolution_style = {},
-            .accumulated_scale = { 1, 1 },
-        };
-        if (!Painting::rasterize_image_paint(*compositor_host, paint, request, 1, bitmap.value()))
-            return -1;
-        auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
-        if (frame.is_error())
-            return -1;
-        verdict = Compositing::classify_image_frame_for_force_dark(frame.value()).as_image ? 1 : 0;
-    }
-    Layout::RustFFI::render_state_set_vector_image_force_dark(host, &ffi_key, verdict != 0);
-    return verdict;
-}
-
-void web_svg_image_forget_renderings(SVGSVGElement& root)
-{
-    if (auto* arena = root.document().layout_node_arena_if_created())
-        Layout::RustFFI::render_state_forget_vector_images(arena->host());
-}
-
 void web_svg_image_continue_animations(SVGSVGElement& root)
 {
     auto& document = root.document();
@@ -422,6 +439,12 @@ void SVGPageClient::visit_edges(Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_host_page);
     visitor.visit(m_svg_page);
+}
+
+void SVGPageClient::record_style_environment_change(DOM::StyleEnvironmentChange changes)
+{
+    for (auto& svg_image_data : m_svg_image_data)
+        svg_image_data.svg_document().record_style_environment_change(changes);
 }
 
 void SVGPageClient::register_svg_image_data(HTML::DecodedImageData& svg_image_data)

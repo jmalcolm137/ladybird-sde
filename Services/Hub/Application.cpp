@@ -9,7 +9,7 @@
 #include <AK/Queue.h>
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
-#include <Hub/HubReplies.h>
+#include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
 #include <LibCore/EventLoop.h>
@@ -158,8 +158,9 @@ void FFI::hub_notify_webdriver_window_created(ReadonlyBytes handle)
     Application::the().WebView::Application::notify_webdriver_window_created(String::from_utf8_without_validation(handle));
 }
 
-void FFI::hub_send_extension_actions_and_shortcuts()
+void FFI::hub_ui_did_start()
 {
+    WebView::ExtensionTabs::ui_did_start();
     Application::the().extensions_did_change();
 }
 
@@ -175,14 +176,27 @@ void Application::send_extension_shortcuts_to_ui()
     auto* ui = ConnectionFromUI::the();
     if (!ui || !FFI::hub_ui_ready(&ui->service()))
         return;
+    Vector<ExtensionKeyword> keywords;
+    for (auto const& extension : extension_registry().extensions()) {
+        if (extension->is_loaded() && !extension->omnibox_keyword().is_empty()) {
+            keywords.append({
+                .load_serial = extension->load_serial(),
+                .keyword = extension->omnibox_keyword(),
+                .description = extension->omnibox_description(),
+                .runs_in_private_windows = extension->may_run_in(WebView::IsPrivate::Yes),
+            });
+        }
+    }
     auto shortcuts = extension_registry().shortcuts();
-    ui->send<Messages::HubClient::ExtensionShortcutsChanged>(move(shortcuts.normal), move(shortcuts.private_windows));
+    ui->send<Messages::HubClient::ExtensionShortcutsChanged>(move(shortcuts.normal), move(shortcuts.private_windows), move(keywords));
 }
 
 void Application::extensions_did_change()
 {
     send_extension_actions_to_ui();
     send_extension_shortcuts_to_ui();
+    if (auto* ui = ConnectionFromUI::the(); ui && FFI::hub_ui_ready(&ui->service()))
+        ui->send<Messages::HubClient::NewTabPageOverrideChanged>(extension_registry().new_tab_page_override());
 }
 
 void Application::show_extension_install_prompt(WebView::ExtensionInstallPrompt const& prompt)
@@ -198,20 +212,22 @@ void Application::show_extension_install_prompt(WebView::ExtensionInstallPrompt 
             result.append({ .heading = group.heading, .lines = group.lines });
         return result;
     };
-    ui->send<Messages::HubClient::ExtensionInstallPrompt>(Hub::ExtensionInstallPrompt {
-        .request_id = prompt.request_id,
-        .is_update = prompt.is_update,
-        .title = prompt.title,
-        .version_line = prompt.version_line,
-        .intro = prompt.intro,
-        .groups = groups_of(prompt.groups),
-        .kept_intro = prompt.kept_intro,
-        .kept_groups = groups_of(prompt.kept_groups),
-        .notice = prompt.notice,
-        .is_signed = prompt.is_signed,
-        .is_reapproval = prompt.is_reapproval,
-        .replaces_folder_copy = prompt.replaces_folder_copy,
-    });
+    FFI::async_extension_install_prompt(ui->service(), Hub::ExtensionInstallPrompt {
+                                                           .is_update = prompt.is_update,
+                                                           .title = prompt.title,
+                                                           .version_line = prompt.version_line,
+                                                           .intro = prompt.intro,
+                                                           .groups = groups_of(prompt.groups),
+                                                           .kept_intro = prompt.kept_intro,
+                                                           .kept_groups = groups_of(prompt.kept_groups),
+                                                           .notice = prompt.notice,
+                                                           .is_signed = prompt.is_signed,
+                                                           .is_reapproval = prompt.is_reapproval,
+                                                           .replaces_folder_copy = prompt.replaces_folder_copy,
+                                                       },
+        [this, request_id = prompt.request_id](auto reply) {
+            answer_extension_install(request_id, reply.value_or(false));
+        });
 }
 
 void Application::show_extension_permission_prompt(WebView::ExtensionPermissionPrompt const& prompt)
@@ -224,18 +240,20 @@ void Application::show_extension_permission_prompt(WebView::ExtensionPermissionP
     Vector<Hub::ExtensionPermissionGroup> groups;
     for (auto const& group : prompt.groups)
         groups.append({ .heading = group.heading, .lines = group.lines });
-    ui->send<Messages::HubClient::ExtensionPermissionPrompt>(Hub::ExtensionPermissionPrompt {
-        .request_id = prompt.request_id,
-        .title = prompt.title,
-        .intro = prompt.intro,
-        .groups = move(groups),
-    });
+    FFI::async_extension_permission_prompt(ui->service(), Hub::ExtensionPermissionPrompt {
+                                                              .title = prompt.title,
+                                                              .intro = prompt.intro,
+                                                              .groups = move(groups),
+                                                          },
+        m_extension_permission_prompt.track([this, request_id = prompt.request_id](IPC::ReplyOr<bool> reply) {
+            answer_extension_permission_prompt(request_id, reply.value_or(false));
+        }));
 }
 
-void Application::close_extension_permission_prompt(u64 request_id)
+// NB: One prompt shows at a time.
+void Application::close_extension_permission_prompt(u64)
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::ExtensionPermissionPromptClose>(request_id);
+    m_extension_permission_prompt.cancel_all();
 }
 
 void Application::show_extension_notice(String const& title, String const& text)
@@ -254,10 +272,10 @@ void Application::choose_extension_to_install()
 
 // The icon that the toolbar button shows: the one that the extension set, as pixels that the Hub only copies, or that
 // of the manifest, once it is decoded. The icons that the extension set are kept by their serials while they show.
-Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Extension const& extension, WebView::ExtensionActionState const& state, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use)
+Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Extension const& extension, WebView::ExtensionButton button, WebView::ExtensionActionState const& state, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use)
 {
     if (state.icon_serial == 0)
-        return m_extension_toolbar_icons.icon_of(extension);
+        return m_extension_toolbar_icons.icon_of(extension, Web::CSS::PreferredColorScheme::Light, button);
     if (auto icon = icons_in_use.get(state.icon_serial); icon.has_value())
         return *icon;
     Optional<Gfx::ShareableBitmap> icon;
@@ -268,7 +286,7 @@ Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Exten
         auto size = Gfx::IntSize { static_cast<int>(state.icon_width), static_cast<int>(state.icon_height) };
         auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size);
         if (bitmap.is_error() || state.icon_rgba.size() != static_cast<size_t>(size.width()) * size.height() * 4)
-            return m_extension_toolbar_icons.icon_of(extension);
+            return m_extension_toolbar_icons.icon_of(extension, Web::CSS::PreferredColorScheme::Light, button);
         for (int y = 0; y < size.height(); ++y)
             memcpy(bitmap.value()->scanline_u8(y), state.icon_rgba.offset_pointer(y * size.width() * 4), size.width() * 4);
         icon = bitmap.value()->to_shareable_bitmap();
@@ -291,11 +309,11 @@ void Application::send_extension_actions_to_ui()
             continue;
         has_loaded_extensions = true;
         load_serials.append(extension->load_serial());
-        for (bool sidebar : { false, true }) {
-            if (sidebar ? !extension->has_sidebar() : !extension->has_browser_action())
-                continue;
+        for (auto button : { WebView::ExtensionButton::Action, WebView::ExtensionButton::PageAction, WebView::ExtensionButton::Sidebar }) {
+            bool sidebar = button == WebView::ExtensionButton::Sidebar;
+            bool secondary = button != extension->primary_button();
             auto state_of = [&](Optional<u64> tab_id) -> Optional<ExtensionActionState> {
-                auto state = extension->toolbar_state(tab_id, sidebar);
+                auto state = extension->toolbar_state(tab_id, button);
                 if (!state.has_value())
                     return {};
                 auto color_of = [](Optional<Array<u8, 4>> const& rgba) -> Optional<Gfx::Color> {
@@ -303,9 +321,13 @@ void Application::send_extension_actions_to_ui()
                         return {};
                     return Gfx::Color((*rgba)[0], (*rgba)[1], (*rgba)[2], (*rgba)[3]);
                 };
+                Optional<Gfx::ShareableBitmap> dark_icon;
+                if (!state->icon_serial)
+                    dark_icon = m_extension_toolbar_icons.icon_of(*extension, Web::CSS::PreferredColorScheme::Dark, button);
                 return ExtensionActionState {
                     .title = move(state->title),
-                    .icon = sidebar && !state->icon_serial ? m_extension_sidebar_icons.icon_of(*extension, true) : extension_action_icon(*extension, *state, action_icons),
+                    .icon = extension_action_icon(*extension, button, *state, action_icons),
+                    .dark_icon = move(dark_icon),
                     .badge_text = move(state->badge_text),
                     .badge_background_color = color_of(state->badge_background_color),
                     .badge_text_color = color_of(state->badge_text_color),
@@ -317,7 +339,7 @@ void Application::send_extension_actions_to_ui()
                 continue;
             Vector<ExtensionActionTab> tabs;
             // NB: The UI gets the values of only the tabs that windows show, and those of another tab once one shows it.
-            for (auto tab_id : sidebar || extension->opens_sidebar_on_click() ? WebView::ExtensionTabs::tab_ids_of(*extension) : extension->action_tabs()) {
+            for (auto tab_id : sidebar || extension->opens_sidebar_on_click() ? WebView::ExtensionTabs::tab_ids_of(*extension) : extension->action_tabs(button)) {
                 auto view = WebView::ViewImplementation::find_view_by_id(tab_id);
                 if (!view.has_value() || !view->is_current_tab_of_window())
                     continue;
@@ -329,18 +351,33 @@ void Application::send_extension_actions_to_ui()
                 .display_name = extension->name(),
                 .state = state.release_value(),
                 .tabs = move(tabs),
-                .pinned = (!sidebar || !extension->has_browser_action()) && extension_registry().is_pinned_to_toolbar(extension->id()),
-                .is_page_action = !sidebar && extension->action_namespace() == "pageAction"sv,
+                .pinned = (!sidebar || !secondary) && extension_registry().is_pinned_to_toolbar(extension->id()),
+                .button = button,
                 .has_options_page = extension->options_url().has_value(),
-                .is_sidebar = sidebar && extension->has_browser_action(),
+                .secondary = secondary,
                 .runs_in_private_windows = extension->may_run_in(WebView::IsPrivate::Yes),
             });
         }
     }
-    m_extension_sidebar_icons.keep_only(load_serials);
     m_extension_toolbar_icons.keep_only(load_serials);
     m_extension_action_icons = move(action_icons);
     ui->send<Messages::HubClient::ExtensionActionsChanged>(move(actions), has_loaded_extensions);
+}
+
+Optional<WebView::ProcessExtensionSnapshot> Application::extension_snapshot_for_url(URL::URL const& url)
+{
+    auto extension = extension_registry().extension_for_url(url);
+    if (!extension || !extension->is_loaded())
+        return {};
+    // NB: The task manager asks every second, which is too often to start another process for an icon that failed.
+    auto icon_of = [&](Web::CSS::PreferredColorScheme color_scheme) {
+        return m_extension_toolbar_icons.icon_of(*extension, color_scheme, extension->primary_button(), WebView::ExtensionToolbarIcons::RetryFailedIcon::No);
+    };
+    return WebView::ProcessExtensionSnapshot {
+        .name = extension->name(),
+        .icon = icon_of(Web::CSS::PreferredColorScheme::Light),
+        .dark_icon = icon_of(Web::CSS::PreferredColorScheme::Dark),
+    };
 }
 
 void Application::set_extension_pinned(StringView extension_id, bool pinned)
@@ -427,23 +464,23 @@ void Application::open_url_in_new_window(URL::URL const& url, WebView::IsPrivate
         ui->send<Messages::HubClient::AppOpenUrlInNewWindow>(url, is_private);
 }
 
-void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescriptor navigation, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* source_view) const
+void Application::open_navigation_in_new_tab(WebView::WebContentPage::NavigationFromPage navigation, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* source_view) const
 {
     if (auto* ui = ConnectionFromUI::the()) {
-        // NB: The UI may wait to load a navigation that opens in the background.
-        if (activate_tab == Web::HTML::ActivateTab::No)
-            WebView::WebContentPage::hold_source_of_navigation(navigation);
         auto source = new_tab_source(source_view);
-        ui->send<Messages::HubClient::AppOpenNavigationInNewTab>(move(navigation), activate_tab, source.view_id, source.is_private);
+        ui->send<Messages::HubClient::AppOpenNavigationInNewTab>(navigation.descriptor, activate_tab, source.view_id, source.is_private);
+        WebView::WebContentPage::hold_navigation(move(navigation));
     } else {
         WebView::Application::open_navigation_in_new_tab(move(navigation), activate_tab, source_view);
     }
 }
 
-void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor navigation, WebView::IsPrivate is_private)
+void Application::open_navigation_in_new_window(WebView::WebContentPage::NavigationFromPage navigation, WebView::IsPrivate is_private)
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::AppOpenNavigationInNewWindow>(move(navigation), is_private);
+    if (auto* ui = ConnectionFromUI::the()) {
+        ui->send<Messages::HubClient::AppOpenNavigationInNewWindow>(navigation.descriptor, is_private);
+        WebView::WebContentPage::hold_navigation(move(navigation));
+    }
 }
 
 NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const& file) const
@@ -453,13 +490,16 @@ NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path
         return WebView::Application::ask_user_for_download_path(file);
 
     auto promise = Core::Promise<ByteString>::construct();
-    auto request_id = Replies::expect_answer_download_path(ui->service(), [promise](Optional<ByteString> path) {
-        if (path.has_value())
-            promise->resolve(path.release_value());
+    FFI::async_app_ask_user_for_download_path(ui->service(), file, [promise](auto reply) {
+        if (!reply.is_error() && reply.value().has_value())
+            promise->resolve(reply.value().release_value());
         else
             promise->reject(Error::from_errno(ECANCELED));
+
+        // Any dialog requested by the promise's handlers must reach the UI before it can quit.
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::AppDidHandleDownloadPath>();
     });
-    ui->send<Messages::HubClient::AppAskUserForDownloadPath>(request_id, file);
     return promise;
 }
 
@@ -485,6 +525,18 @@ void Application::display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&
         FFI::hub_display_openssl_mismatch(&ui->service(), facts.curl_version.has_value() ? facts.curl_version->bytes() : ReadonlyBytes {}, facts.linked_version.bytes());
 }
 
+void Application::did_open_system_prompt()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::SystemPromptDidOpen>();
+}
+
+void Application::did_close_system_prompt()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::SystemPromptDidClose>();
+}
+
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 void Application::display_update_check_result(WebView::UpdateCheckResult const& result, WebView::UpdateCheckTrigger trigger)
 {
@@ -494,13 +546,21 @@ void Application::display_update_check_result(WebView::UpdateCheckResult const& 
 
     Optional<String> version;
     Optional<URL::URL> release_notes;
-    auto install_method = WebView::InstallMethod::Source;
+    auto install_method = WebView::InstallMethod::Manual;
+    auto has_artifact = false;
     if (result.update.has_value()) {
         version = result.update->version;
         release_notes = result.update->release_notes;
         install_method = result.update->install_method;
+        has_artifact = result.update->artifact.has_value();
     }
-    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, trigger);
+    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, has_artifact, trigger);
+}
+
+void Application::finish_update_download(String const& version, WebView::UpdateDownloadResult result, ByteString path)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::AppFinishUpdateDownload>(version, result, move(path));
 }
 #endif
 
@@ -527,8 +587,9 @@ void Application::read_clipboard_text(ClipboardType type, Function<void(Utf16Str
         WebView::Application::read_clipboard_text(type, move(on_read));
         return;
     }
-    auto request_id = Replies::expect_answer_clipboard_text(ui->service(), move(on_read));
-    ui->send<Messages::HubClient::AppReadClipboardText>(request_id, type);
+    FFI::async_app_read_clipboard_text(ui->service(), type, [on_read = move(on_read)](auto reply) {
+        on_read(reply.is_error() ? Utf16String {} : reply.release_value());
+    });
 }
 
 void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipboardItem)> on_read) const
@@ -538,8 +599,9 @@ void Application::read_clipboard_item(Function<void(Web::Clipboard::SystemClipbo
         WebView::Application::read_clipboard_item(move(on_read));
         return;
     }
-    auto request_id = Replies::expect_answer_clipboard_item(ui->service(), move(on_read));
-    ui->send<Messages::HubClient::AppReadClipboardItem>(request_id);
+    FFI::async_app_read_clipboard_item(ui->service(), [on_read = move(on_read)](auto reply) {
+        on_read(reply.is_error() ? Web::Clipboard::SystemClipboardItem {} : reply.release_value());
+    });
 }
 
 void Application::update_tabs_display() const
@@ -548,10 +610,15 @@ void Application::update_tabs_display() const
         ui->send<Messages::HubClient::AppUpdateTabsDisplay>();
 }
 
-void Application::did_clear_history_since(UnixDateTime since) const
+void Application::clear_history_since(UnixDateTime since, Function<void(bool)> on_complete) const
 {
-    if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::AppDidClearHistorySince>(since);
+    auto* ui = ConnectionFromUI::the();
+    // A headless browser has no UI history or recently closed sessions.
+    if (!ui)
+        return on_complete(browser_options().headless_mode.has_value());
+    FFI::async_app_clear_history_since(ui->service(), since, [on_complete = move(on_complete)](auto reply) {
+        on_complete(!reply.is_error() && reply.value());
+    });
 }
 
 void Application::quit_for_signal()
@@ -612,7 +679,7 @@ void Application::on_devtools_enabled() const
 {
     WebView::Application::on_devtools_enabled();
     if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::AppDidEnableDevtools>(*browser_options().devtools_port);
+        ui->send<Messages::HubClient::AppDidEnableDevtools>(*bound_devtools_port());
 }
 
 void Application::on_devtools_disabled() const
@@ -722,10 +789,10 @@ OwnPtr<WebView::ExtensionSidebar> Application::create_extension_sidebar(WebView:
     return make<SidebarInUI>(*view, move(extension_id));
 }
 
-OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id)
+OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::ViewImplementation& owner_view, String extension_id, WebView::ExtensionButton button)
 {
     if (!ConnectionFromUI::the())
-        return WebView::Application::create_extension_popup(owner_view, move(extension_id));
+        return WebView::Application::create_extension_popup(owner_view, move(extension_id), button);
 
     auto& owner = static_cast<View&>(owner_view);
     auto initial_state = owner.initial_state_for_related_view();
@@ -734,13 +801,13 @@ OwnPtr<WebView::ExtensionPopup> Application::create_extension_popup(WebView::Vie
     initial_state.is_tab = false;
     initial_state.is_extension_popup = true;
     auto device_pixel_ratio = initial_state.device_pixel_ratio;
-    auto* view = create_view_for_new_tab(move(initial_state));
+    auto* view = create_view(move(initial_state), create_traversable_for_extension_popup(owner_view, extension_id).ptr());
     if (!view)
         return {};
     // NB: The page is laid out at the popup's size until the UI shows it.
     auto size = WebView::ExtensionPopup::minimum_size.to_type<double>() * device_pixel_ratio;
     view->set_viewport(size.to_rounded<int>().to_type<Web::DevicePixels>(), device_pixel_ratio);
-    return make<ExtensionPopupInUI>(*view, owner.view_id(), move(extension_id));
+    return make<ExtensionPopupInUI>(*view, owner.view_id(), move(extension_id), button);
 }
 
 void Application::focus_page_from_notification(WebView::WebContentPage& page)
@@ -767,13 +834,12 @@ void Application::resolve_external_url_handler(URL::URL const& url, WebView::Ext
         WebView::Application::resolve_external_url_handler(url, move(callback));
         return;
     }
-    auto request_id = Replies::expect_external_url_handler_resolved(ui->service(), [callback = move(callback)](Optional<u64> handler_id, String application_name, bool is_ladybird) {
-        if (handler_id.has_value())
-            callback(adopt_ref(*new ExternalURLHandlerInUI(*handler_id, move(application_name), is_ladybird)));
-        else
-            callback(nullptr);
+    FFI::async_external_url_resolve_handler(ui->service(), url, [callback = move(callback)](auto reply) {
+        if (reply.is_error() || !reply.value().handler_id().has_value())
+            return callback(nullptr);
+        auto& handler = reply.value();
+        callback(adopt_ref(*new ExternalURLHandlerInUI(*handler.handler_id(), handler.take_application_name(), handler.is_ladybird())));
     });
-    ui->send<Messages::HubClient::ExternalUrlResolveHandler>(request_id, url);
 }
 
 void Application::launch_external_url(u64 handler_id, URL::URL const& url, Function<void(bool)> callback) const
@@ -783,8 +849,9 @@ void Application::launch_external_url(u64 handler_id, URL::URL const& url, Funct
         callback(false);
         return;
     }
-    auto request_id = Replies::expect_external_url_launched(ui->service(), move(callback));
-    ui->send<Messages::HubClient::ExternalUrlLaunch>(handler_id, request_id, url);
+    FFI::async_external_url_launch(ui->service(), handler_id, url, [callback = move(callback)](auto reply) {
+        callback(reply.value_or(false));
+    });
 }
 
 bool Application::supports_clipboard_type(WebView::Application::ClipboardType type) const

@@ -22,7 +22,7 @@ use std::ptr::null_mut;
 use std::time::Instant;
 use trace::{Operation, Request};
 
-pub const REPLAY_PARTITION_COUNT: u8 = 13;
+pub const REPLAY_PARTITION_COUNT: u8 = 14;
 const _: () = assert!(liballocator::PARTITIONS == REPLAY_PARTITION_COUNT as usize);
 
 unsafe extern "C" {
@@ -30,7 +30,7 @@ unsafe extern "C" {
     fn replay_calloc(partition: u8, size: usize) -> *mut c_void;
     fn replay_reallocate(partition: u8, pointer: *mut c_void, size: usize) -> *mut c_void;
     fn replay_free(pointer: *mut c_void);
-    fn replay_collect();
+    fn replay_collect(force: bool);
 }
 
 // Slots own all live AK allocations, including any that survive the trace.
@@ -50,9 +50,9 @@ impl Drop for Slots {
 
 impl Slots {
     fn perform(&mut self, request: Request, page_size: usize) -> io::Result<()> {
-        if request.operation == Operation::Collect {
-            // SAFETY: Collecting the current thread's heaps takes no arguments.
-            unsafe { replay_collect() };
+        if let Operation::Collect { force } = request.operation {
+            // SAFETY: Collection acts on the calling thread and takes no pointers.
+            unsafe { replay_collect(force) };
             return Ok(());
         }
         let slot = &mut self.0[request.slot as usize];
@@ -74,7 +74,7 @@ impl Slots {
                     *slot = null_mut();
                     return Ok(());
                 }
-                Operation::Collect => unreachable!(),
+                Operation::Collect { .. } => unreachable!(),
             }
         };
         if pointer.is_null() {
@@ -152,10 +152,10 @@ fn run(mode: &[u8], path: &OsStr) -> io::Result<()> {
         return measurements::fragmentation(&requests, summary.end_ns, &mut slots, page_size);
     }
     if mode == b"footprint" {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         return measurements::footprint(&requests, summary.end_ns, &mut slots, page_size);
-        #[cfg(not(target_os = "linux"))]
-        return Err(io::Error::other("footprint requires Linux smaps_rollup"));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(io::Error::other("footprint requires Linux or macOS"));
     }
     let before = usage()?;
     let start = Instant::now();

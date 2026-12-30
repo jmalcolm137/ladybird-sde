@@ -39,7 +39,10 @@ impl GraphBuilder<'_, '_> {
     /// nothing, if the snapshot does not say which shape the object gets.
     pub(super) fn try_build_new_object(&mut self, dst: Operand, cache: u32) -> Result<bool, CompileFailure> {
         let cached = self.cached_object_shape(cache);
-        let Some(ShapeSnapshot { shape, property_count }) = cached.or(self.function.executable.new_object_shape) else {
+        let Some(ShapeSnapshot {
+            shape, property_count, ..
+        }) = cached.or(self.function.executable.new_object_shape)
+        else {
             return Ok(false);
         };
         self.embed(shape);
@@ -75,7 +78,14 @@ impl GraphBuilder<'_, '_> {
         }
         debug_assert!(offset < cached.property_count);
         let value = self.read(src)?;
-        self.emit(Op::InitializeNamed { offset }, &[object, value], None);
+        let initialize = Op::InitializeNamed { offset };
+        // NB: The allocation stores constants itself, so nothing would use the address.
+        if self.graph.constant_value(value).is_some() {
+            self.emit(initialize, &[object, value], None);
+        } else {
+            let address = self.cell_address(object);
+            self.emit(initialize, &[object, value, address], None);
+        }
         Ok(true)
     }
 }
@@ -248,41 +258,39 @@ mod tests {
     /// `return { first: a0, second: 10, first: 10 }` from object shape cache 0, then
     /// `{}` without a cache.
     fn literal_program() -> crate::bytecode::test_support::Program {
-        assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::NewObject { dst: r(5), cache: 0 },
-                Instruction::InitObjectLiteralProperty {
-                    object: r(5),
-                    property: PropertyKeyTableIndex(0),
-                    src: a(0),
-                    shape_cache_index: 0,
-                    property_offset: 0,
-                    is_last: false,
-                },
-                Instruction::InitObjectLiteralProperty {
-                    object: r(5),
-                    property: PropertyKeyTableIndex(1),
-                    src: c(1),
-                    shape_cache_index: 0,
-                    property_offset: 1,
-                    is_last: false,
-                },
-                Instruction::InitObjectLiteralProperty {
-                    object: r(5),
-                    property: PropertyKeyTableIndex(0),
-                    src: c(1),
-                    shape_cache_index: 0,
-                    property_offset: 0,
-                    is_last: true,
-                },
-                Instruction::NewObject {
-                    dst: r(6),
-                    cache: NO_OBJECT_SHAPE_CACHE,
-                },
-                Instruction::Return { value: r(5) },
-            ]
-        })
+        assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::NewObject { dst: r(5), cache: 0 },
+            Instruction::InitObjectLiteralProperty {
+                object: r(5),
+                property: PropertyKeyTableIndex(0),
+                src: a(0),
+                shape_cache_index: 0,
+                property_offset: 0,
+                is_last: false,
+            },
+            Instruction::InitObjectLiteralProperty {
+                object: r(5),
+                property: PropertyKeyTableIndex(1),
+                src: c(1),
+                shape_cache_index: 0,
+                property_offset: 1,
+                is_last: false,
+            },
+            Instruction::InitObjectLiteralProperty {
+                object: r(5),
+                property: PropertyKeyTableIndex(0),
+                src: c(1),
+                shape_cache_index: 0,
+                property_offset: 0,
+                is_last: true,
+            },
+            Instruction::NewObject {
+                dst: r(6),
+                cache: NO_OBJECT_SHAPE_CACHE,
+            },
+            Instruction::Return { value: r(5) },
+        ])
     }
 
     fn ops<'z>(graph: &crate::ir::Graph<'z>) -> Vec<Op<'z>> {
@@ -308,10 +316,12 @@ mod tests {
         snapshot.executables[0].object_shape_caches = snapshot.add(&[Some(ShapeSnapshot {
             shape: LITERAL_SHAPE,
             property_count: 2,
+            property_count_after_additions: 2,
         })]);
         snapshot.executables[0].new_object_shape = Some(ShapeSnapshot {
             shape: EMPTY_SHAPE,
             property_count: 0,
+            property_count_after_additions: 0,
         });
         let graph = crate::builder::build_graph(&snapshot, crate::test_zone()).unwrap();
         assert_eq!(
@@ -339,23 +349,21 @@ mod tests {
     #[test]
     fn environments_with_a_template_are_allocated_in_place() {
         const SHAPE: CellId = CellId::from_address(0x3000);
-        let program = assemble(|_| {
-            vec![
-                Instruction::Enter,
-                Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
-                Instruction::CreateLexicalEnvironment {
-                    dst: r(6),
-                    parent: r(5),
-                    layout: 0,
-                },
-                Instruction::CreateLexicalEnvironment {
-                    dst: r(7),
-                    parent: r(6),
-                    layout: 1,
-                },
-                Instruction::Return { value: r(7) },
-            ]
-        });
+        let program = assemble_without_labels(vec![
+            Instruction::Enter,
+            Instruction::CreateVariableEnvironment { dst: r(5), layout: 0 },
+            Instruction::CreateLexicalEnvironment {
+                dst: r(6),
+                parent: r(5),
+                layout: 0,
+            },
+            Instruction::CreateLexicalEnvironment {
+                dst: r(7),
+                parent: r(6),
+                layout: 1,
+            },
+            Instruction::Return { value: r(7) },
+        ]);
         let mut snapshot = snapshot_for(&program, test_layout());
         snapshot.runtime.create_lexical_environment = 1;
         let template = crate::snapshot::LexicalEnvironmentTemplateSnapshot {
@@ -398,6 +406,7 @@ mod tests {
                     executable: 0,
                     pc: program.offsets[3],
                     saves_registers: false,
+                    call: None,
                 },
             ]
         );
@@ -413,6 +422,7 @@ mod tests {
         snapshot.executables[0].new_object_shape = Some(ShapeSnapshot {
             shape: EMPTY_SHAPE,
             property_count: 0,
+            property_count_after_additions: 0,
         });
         let graph = crate::builder::build_graph(&snapshot, crate::test_zone()).unwrap();
         let ops = ops(&graph);

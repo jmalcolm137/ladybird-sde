@@ -19,6 +19,7 @@
 #include <UI/Qt/ExtensionShortcut.h>
 #include <UI/Qt/ExtensionWindow.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/LocationEdit.h>
 #include <UI/Qt/Menu.h>
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
@@ -90,6 +91,7 @@ QMenuBar* Application::create_application_menu_bar(ForBrowserWindow for_browser_
     if (for_browser_window == ForBrowserWindow::Yes) {
         file_menu->addAction(m_close_current_tab_action);
         file_menu->addAction(m_close_current_window_action);
+        dismiss_menu_on_tab_selection_change(*file_menu);
     }
     file_menu->addSeparator();
     file_menu->addAction(m_open_file_action);
@@ -443,6 +445,7 @@ void Application::create_application_actions(PageOptions const& options)
     m_open_file_action = make_action("&Open File…"sv, [this]() { open_file(); });
 
     m_open_settings_action = make_action("Settings"sv, [this]() { activate_or_open_tab_with_url(URL::about_settings()); });
+    m_open_settings_action->setMenuRole(QAction::PreferencesRole);
 
     m_open_downloads_action = make_action("Downloads"sv, [this]() { activate_or_open_tab_with_url(URL::about_downloads()); });
 
@@ -535,12 +538,24 @@ void Application::create_application_actions(PageOptions const& options)
 
     m_copy_selection_action = make_action("Copy"sv,
         on_focused_text_field_or_active_view(
-            [](auto& text_field) { text_field.copy(); },
+            [](auto& text_field) {
+                if (auto* location_edit = qobject_cast<LocationEdit*>(&text_field)) {
+                    location_edit->copy_selected_text();
+                } else {
+                    text_field.copy();
+                }
+            },
             [](auto& view) { view.copy_selection(); }));
 
     m_cut_selection_action = make_action("Cut"sv,
         on_focused_text_field_or_active_view(
-            [](auto& text_field) { text_field.cut(); },
+            [](auto& text_field) {
+                if (auto* location_edit = qobject_cast<LocationEdit*>(&text_field)) {
+                    location_edit->cut_selected_text();
+                } else {
+                    text_field.cut();
+                }
+            },
             [](auto& view) { view.cut_selection(); }));
 
     auto paste_text_field = [](auto& text_field) {
@@ -572,6 +587,10 @@ void Application::create_application_actions(PageOptions const& options)
             [](auto& text_field) { text_field.selectAll(); },
             [](auto& view) { view.select_all(); }));
 
+    // QAction has no roles for these, and their shortcuts work in native dialogs on macOS only if Qt recognizes the text.
+    for (auto* action : { m_cut_selection_action, m_copy_selection_action, m_paste_action, m_select_all_action })
+        action->setMenuRole(QAction::TextHeuristicRole);
+
     m_view_source_action = add_menu_action(*m_inspect_menu, "View Page Source"sv, on_active_view([](auto& view) { view.view_source(); }));
 
     m_toggle_devtools_action = add_menu_action(*m_inspect_menu, "Enable DevTools"sv, []() {
@@ -582,6 +601,7 @@ void Application::create_application_actions(PageOptions const& options)
     m_open_task_manager_action = add_menu_action(*m_inspect_menu, "Open Task Manager"sv, [this]() { show_process_manager(); });
 
     m_quit_action = make_action("&Quit"sv, [this]() { quit(); });
+    m_quit_action->setMenuRole(QAction::QuitRole);
 
     create_history_actions();
     for_each_application_shortcut([](QAction* action, QList<QKeySequence> const& shortcuts) {
@@ -799,9 +819,10 @@ void Application::create_help_actions()
     update_review_crash_reports_action();
     m_help_menu->addSeparator();
 
-    add_menu_action(*m_help_menu, "About " BROWSER_NAME ""sv, [this]() {
+    auto* about_action = add_menu_action(*m_help_menu, "About " BROWSER_NAME ""sv, [this]() {
         activate_or_open_tab_with_url(URL::about_version());
     });
+    about_action->setMenuRole(QAction::AboutRole);
 
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     auto* check_for_updates_action = add_menu_action(*m_help_menu, "Check for Updates…"sv, []() {

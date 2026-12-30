@@ -102,6 +102,9 @@ struct WebContentViewInitialState {
     // The page host that the Hub makes the view in, which is the one that the view is added to afterwards.
     Optional<u64> id_of_page_host_in_hub;
     bool is_tab { true };
+    bool wait_for_window_report { false };
+    Optional<u64> restore_extension_values_from {};
+    Optional<Hub::TabToDuplicate> duplicate {};
 };
 
 class WebContentView final
@@ -119,6 +122,10 @@ public:
     // itself. Returns false where it cannot, and Qt has to show the image some other way.
     bool show_image_over_page(QImage const&, QPoint position);
     void hide_image_over_page();
+
+    // Tells the pages which widget gets a key, from when it is pressed until it is released.
+    static void did_press_key(QKeyEvent const&, QWidget& receiver);
+    static void did_release_key(QKeyEvent const&);
 
     virtual void paintEvent(QPaintEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
@@ -177,6 +184,8 @@ public:
     // the window.
     void set_suggestions_over_page(bool);
     void finish_window_move();
+    void show_select_dropdown(Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem>, Optional<IPC::Reply<Optional<u32>>>);
+    void close_select_dropdown();
     void close_select_dropdown_after_crash();
     void cancel_mouse_press();
     void leave_report_review();
@@ -199,6 +208,7 @@ public:
         Dark,
     };
     void update_palette(PaletteMode = PaletteMode::Default);
+    bool has_frame_at_viewport_size() const;
     // Frames that the Compositor shows itself are only announced while something here wants to hear of them.
     void add_frame_notification_interest();
     void remove_frame_notification_interest();
@@ -216,7 +226,9 @@ public:
     void set_follows_mouse_while_inactive(bool follows) { m_follows_mouse_while_inactive = follows; }
 
 signals:
+    void frame_presented();
     void crash_overlay_changed();
+    void view_opened_on_retry();
     void image_overlay_needs_update();
     void urls_dropped(QList<QUrl> const&);
 
@@ -226,7 +238,6 @@ private:
     virtual Optional<ScreenRects> screen_rects() const override;
     virtual void update_zoom() override;
     virtual void did_open_view() override;
-    virtual void did_accept_presented_backing_store(i32, Gfx::IntRect) override;
 
     Web::DevicePixelSize viewport_size() const;
 
@@ -262,6 +273,7 @@ private:
     void finish_handling_drag_event(Web::DragEvent const&);
 
     void enqueue_native_event(Web::KeyEvent::Type, QKeyEvent const& event);
+    bool is_rest_of_key_press_in_other_widget(QKeyEvent const&) const;
     void finish_handling_key_event(Web::KeyEvent const&);
     FindInPageWidget* visible_find_bar() const;
 
@@ -347,7 +359,7 @@ private:
     QPointer<DataListPopup> m_data_list_popup;
     QPointer<SelectDropdown> m_select_dropdown;
     u64 m_select_dropdown_crash_count { 0 };
-    u64 m_select_dropdown_closes_queued { 0 };
+    u64 m_select_dropdown_request_id { 0 };
     QPointer<QMenu> m_context_menu;
 
     PageOverlay* m_crash_overlay { nullptr };
@@ -382,6 +394,8 @@ private:
         Zooming,
     };
     NativeGestureState m_native_gesture_state { NativeGestureState::None };
+
+    Optional<Gfx::StandardCursor> m_scale_dependent_cursor;
 
     // While the page locks the pointer, the cursor is hidden, and the page hears how far the pointer moves, at the
     // position where it was locked.
@@ -442,6 +456,9 @@ private:
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
     virtual void let_go_of_backing_stores() override;
+    virtual void did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect) override;
+
+    Gfx::IntRect m_damage_since_page_surface_showed_a_frame;
 #    endif
 
     // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.

@@ -12,6 +12,7 @@
 #include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
+#include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Proxy.h>
 #include <LibURL/URL.h>
 #include <LibWebView/ProcessType.h>
@@ -25,6 +26,11 @@ enum class HeadlessMode {
     Manual,
     Terminal,
     Test,
+};
+
+enum class ShowTerminalStatusLine {
+    No,
+    Yes,
 };
 
 enum class NewWindow {
@@ -111,10 +117,12 @@ struct BrowserOptions {
     int window_width { 800 };
     int window_height { 600 };
     double device_pixel_ratio { 1.0 };
+    ShowTerminalStatusLine show_terminal_status_line { ShowTerminalStatusLine::Yes };
     NewWindow new_window { NewWindow::No };
     AllowPopups allow_popups { AllowPopups::No };
     DisableScripting disable_scripting { DisableScripting::No };
     DisableSQLDatabase disable_sql_database { DisableSQLDatabase::No };
+    HTTP::Cookie::LaxAllowingUnsafe lax_allowing_unsafe_cookies { HTTP::Cookie::LaxAllowingUnsafe::Yes };
     Vector<ProcessType> debug_helper_processes {};
     Optional<ProcessType> profile_helper_process {};
     ProfileTool profile_tool { ProfileTool::Callgrind };

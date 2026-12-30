@@ -28,8 +28,18 @@ enum class HeapPartition {
     RustUnaligned = 10,
     Callable = 11,
     Bytecode = 12,
+    ThirdParty = 13,
     Count,
 };
+
+enum class HeapCollection {
+    Idle,
+    Force,
+};
+
+#ifdef ENABLE_LADYBIRD_ALLOCATOR
+bool ak_kmalloc_uses_ladybird_allocator();
+#endif
 
 [[nodiscard]] void* ak_kcalloc(size_t count, size_t size);
 [[nodiscard]] void* ak_kcalloc(HeapPartition, size_t count, size_t size);
@@ -40,8 +50,8 @@ void ak_kfree(void* ptr);
 [[nodiscard]] void* ak_kmalloc_aligned(HeapPartition, size_t size, size_t alignment);
 [[nodiscard]] void* ak_krealloc(void* ptr, size_t size);
 [[nodiscard]] void* ak_krealloc(HeapPartition, void* ptr, size_t size);
-[[nodiscard]] size_t ak_kmalloc_usable_size(void const* ptr);
-void ak_kmalloc_collect();
+[[nodiscard]] size_t ak_kmalloc_usable_size(void const* ptr, size_t requested_size);
+void ak_kmalloc_collect(HeapCollection = HeapCollection::Idle);
 // To be called in a process that was made with fork(), by its one thread, before that thread allocates much.
 void ak_kmalloc_did_fork();
 // Gives back the memory that the calling thread keeps outside the allocator for its next jobs, for a thread that goes
@@ -93,9 +103,9 @@ inline void kfree(void* ptr)
     return ak_krealloc(partition, ptr, size);
 }
 
-[[nodiscard]] inline size_t kmalloc_usable_size(void const* ptr)
+[[nodiscard]] inline size_t kmalloc_usable_size(void const* ptr, size_t requested_size)
 {
-    return ak_kmalloc_usable_size(ptr);
+    return ak_kmalloc_usable_size(ptr, requested_size);
 }
 
 using std::nothrow;
@@ -115,8 +125,7 @@ inline constexpr HeapPartition ArrayHeapPartition = [] {
     if constexpr (IsSpecializationOf<U, Function> || (IsPointer<U> && IsFunction<RemovePointer<U>>))
         return HeapPartition::Callable;
     if constexpr (IsPointer<U> || IsSpecializationOf<U, RefPtr> || IsSpecializationOf<U, NonnullRefPtr>
-        || IsSpecializationOf<U, OwnPtr> || IsSpecializationOf<U, NonnullOwnPtr> || IsSpecializationOf<U, WeakPtr>
-        || IsSpecializationOf<U, ValueComparingRefPtr> || IsSpecializationOf<U, ValueComparingNonnullRefPtr>)
+        || IsSpecializationOf<U, OwnPtr> || IsSpecializationOf<U, NonnullOwnPtr> || IsSpecializationOf<U, WeakPtr>)
         return HeapPartition::PointerArray;
     return HeapPartition::Container;
 }();

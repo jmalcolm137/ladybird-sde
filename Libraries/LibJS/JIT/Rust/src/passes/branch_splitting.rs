@@ -59,12 +59,9 @@ fn is_movable(graph: &Graph, node: NodeId) -> bool {
     data.frame_state.is_none()
         && data.op.exit_kind().is_none()
         && !data.op.is_control()
-        && !properties.can_lazy_exit
         && !properties.is_call
-        && !properties.runs_code
-        && !properties.allocates
         && properties.reads.is_empty()
-        && properties.writes.is_empty()
+        && properties.has_no_effects()
 }
 
 /// Which side's target dominates `block`, if one does.
@@ -394,7 +391,6 @@ fn split_one(graph: &mut Graph, dominators: &mut Dominators, lists: &mut Lists, 
         for phi in block_phis.iter() {
             graph.nodes[phi.index()].inputs.clear();
         }
-        super::edit::clean_up_control_flow(graph, step);
         return true;
     }
     false
@@ -413,10 +409,16 @@ pub fn run(graph: &mut Graph, work: &Zone, steps: &mut [Zone; 2]) {
         copies: ZoneVec::new_in(work),
     };
     let mut dominators = Dominators::new_in(work);
+    let mut changed = false;
     for _ in 0..graph.blocks.len() {
-        // NB: Each split cleans up the control flow, with data as large as the graph, which goes when the split ends.
         if !step.scope(|step| split_one(graph, &mut dominators, &mut lists, step)) {
             break;
         }
+        changed = true;
+    }
+    // Each split updates the predecessors of both targets. Subsequent
+    // splits ignore unreachable blocks, so drop them and renumber once.
+    if changed {
+        step.scope(|step| super::edit::clean_up_control_flow(graph, step));
     }
 }

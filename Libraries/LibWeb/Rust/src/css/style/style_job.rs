@@ -16,7 +16,6 @@ use super::tree::StyleNodeID;
 use crate::css::custom_properties::{CustomPropertyRegistry, retain_custom_property_registry};
 use crate::css::media_features::MediaFeatureEnvironment;
 use crate::css::rule::CompiledFunction;
-use crate::css::style_compute::FfiLengthResolutionContext;
 use crate::painting::ffi::FfiFlightBlocker;
 use crate::painting::recording_slot::FlightLicense;
 use crate::render_state::{BegunRead, DocumentHost, FrameJob, RenderState, TaskBoundary, fly};
@@ -41,7 +40,6 @@ pub(crate) struct SealedStyleInputs {
     _resource_context_urls: Box<[u8]>,
     _resource_contexts: Box<[FfiStyleSheetResourceContextEntry]>,
     _media_features: Option<Box<MediaFeatureEnvironment>>,
-    _media_length_resolution_context: Option<Box<FfiLengthResolutionContext>>,
     _custom_functions: Box<[FfiCustomFunctionEntry]>,
     _retained_functions: Box<[Arc<CompiledFunction>]>,
     _custom_property_registry: Option<Arc<CustomPropertyRegistry>>,
@@ -126,20 +124,6 @@ impl SealedStyleInputs {
                 }
             })
             .collect();
-        // The output flag of the length context is the host's, and the engine keeps none.
-        // SAFETY: Guaranteed by the caller.
-        let media_length_resolution_context = unsafe {
-            lent.media_length_resolution_context
-                .as_pointer()
-                .cast::<FfiLengthResolutionContext>()
-                .as_ref()
-        }
-        .map(|&context| {
-            Box::new(FfiLengthResolutionContext {
-                resolved_viewport_relative_length: std::ptr::null_mut(),
-                ..context
-            })
-        });
         let custom_functions = Box::<[FfiCustomFunctionEntry]>::from(lent_functions);
         let retained_functions = lent_functions
             .iter()
@@ -164,11 +148,6 @@ impl SealedStyleInputs {
                 .map_or_else(FfiHostHandle::default, |features| {
                     FfiHostHandle::from_pointer(std::ptr::from_ref(features).cast())
                 }),
-            media_length_resolution_context: media_length_resolution_context
-                .as_deref()
-                .map_or_else(FfiHostHandle::default, |context| {
-                    FfiHostHandle::from_pointer(std::ptr::from_ref(context).cast())
-                }),
             custom_functions: FfiHostHandle::from_pointer(custom_functions.as_ptr().cast()),
             ..lent
         };
@@ -178,7 +157,6 @@ impl SealedStyleInputs {
             _resource_context_urls: resource_context_urls,
             _resource_contexts: resource_contexts,
             _media_features: media_features,
-            _media_length_resolution_context: media_length_resolution_context,
             _custom_functions: custom_functions,
             _retained_functions: retained_functions,
             _custom_property_registry: custom_property_registry,
@@ -226,11 +204,7 @@ impl StyleJobAnswer {
 
     /// The record the render side installed in the box `slot`, if it styled it.
     pub(crate) fn render_state_installed_box(&self, slot: crate::layout::node_data::NodeSlotId) -> Option<u64> {
-        let boxes = &self.styled_rows.boxes;
-        let index = boxes
-            .binary_search_by_key(&slot.slot_index(), |styled| styled.slot.slot_index())
-            .ok()?;
-        (boxes[index].slot == slot).then_some(boxes[index].style_record)
+        self.styled_rows.record_for_box(slot)
     }
 
     /// Takes the records the render side pinned for the host as it installed the transaction's rows, which the host
@@ -265,11 +239,7 @@ impl StyleJob {
         } = unsafe { run_style_update(engine, self.root, self.computation_inputs.inputs) };
         engine.defer_atom_sweep(false);
         // Decide transitions here when the old and new records provide all the inputs.
-        let mut decided_transition_steps: Vec<_> = rows
-            .iter()
-            .filter(|row| row.owes_a_transition_step)
-            .filter_map(|row| crate::css::transition::DecidedTransitionStep::of_row(&mut *engine, row))
-            .collect();
+        let mut decided_transition_steps = crate::css::transition::DecidedTransitionStep::of_rows(engine, &rows);
         let mut installation_for_host = engine.take_installation();
         // Before sorting the decisions for lookup, both lists are in the order of the style rows.
         // Mark the corresponding effects so the host can collect independent samples in one pass.
@@ -327,23 +297,26 @@ fn verify_installed_styles(
     }
 }
 
+/// Runs a style job for the transaction of the style engine of `host`, which has no document, under `root`.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_run_style_update(host: &DocumentHost, read: &BegunRead, root: u32) {
+    let root = StyleNodeID::from_raw(root).expect("the host names the root");
+    // SAFETY: The inputs borrow nothing.
+    unsafe { run_style_job(host, read, root, FfiDocumentStyleComputationInputs::default()) };
+}
+
 /// Runs a style job for the transaction under `root`, and answers what the host reads of its reactions, which stays
 /// valid until the host ends the transaction.
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and the buffers `computation_inputs` names must be
-/// live for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_run_style_update(
+/// The document must not have changed since `computation_inputs` were gathered.
+pub(super) unsafe fn run_style_job(
     host: &DocumentHost,
     read: &BegunRead,
-    root: u32,
+    root: StyleNodeID,
     computation_inputs: FfiDocumentStyleComputationInputs,
 ) {
-    let Some(root) = StyleNodeID::from_raw(root) else {
-        return;
-    };
     let job = StyleJob {
         root,
         // SAFETY: Guaranteed by the caller.
@@ -371,16 +344,14 @@ pub unsafe extern "C" fn style_engine_run_style_update(
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, and the buffers `computation_inputs` names must be
-/// live for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_let_style_update_fly(
+/// The document must not have changed since `computation_inputs` were gathered.
+pub(super) unsafe fn let_style_job_fly(
     host: &DocumentHost,
-    root: u32,
+    root: StyleNodeID,
     computation_inputs: FfiDocumentStyleComputationInputs,
     blocker: FfiFlightBlocker,
 ) -> bool {
-    let (Some(root), Some(license)) = (StyleNodeID::from_raw(root), FlightLicense::for_blocker(blocker)) else {
+    let Some(license) = FlightLicense::for_blocker(blocker) else {
         return false;
     };
     if host.has_flown_style() {
@@ -399,29 +370,24 @@ pub unsafe extern "C" fn style_engine_let_style_update_fly(
 
 /// Takes in the style update of `host`'s document that the host let fly, waiting for it to land, for the host to
 /// drain its reactions against the inputs it was sealed with. What the host wrote beside the transaction reaches the
-/// render state only once style_engine_end_flown_style_drain() ends the drain: it is the next transaction's.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_drain_flown_style_update(host: &DocumentHost, read: &BegunRead) {
+/// render state only once end_flown_style_drain() ends the drain: it is the next transaction's.
+pub(super) fn drain_flown_style_update(host: &DocumentHost, read: &BegunRead) {
     // The read takes the frame in where it still flies.
     let answer = host.begin_style_drain(read);
     host.keep_style_update(answer);
 }
 
 /// Ends the drain of the style update of `host`'s document that flew, behind which the writes the host made beside
-/// it reach the render state.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_flown_style_drain(host: &DocumentHost) {
-    host.end_style_drain();
+/// it reach the render state. Answers whether they are queued, rather than held until the host queues those it set aside.
+pub(super) fn end_flown_style_drain(host: &DocumentHost) -> bool {
+    let queued = host.end_style_drain();
     let memo = host.engine_memo();
     memo.flown_update_awaits_self_check
         .set(memo.style_self_check.is_enabled());
-}
-
-/// Whether the render state installed the record `style_record` of the element `style_node` names in its box ahead of
-/// the host, and marked the relayout the move asks for: the host's install of the row marks none then.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_render_state_installed(host: &DocumentHost, style_node: u32, style_record: u64) -> bool {
-    StyleNodeID::from_raw(style_node).is_some_and(|style_node| host.render_state_installed(style_node, style_record))
+    if !queued {
+        memo.changes_wait_for_writes_set_aside.set(true);
+    }
+    queued
 }
 
 /// Whether the style update of `host`'s document the host let fly still flies; one that has landed is taken in.
@@ -441,8 +407,7 @@ const TAKES_FINISHED_STYLE_IN: TakesFinishedStyleIn = TakesFinishedStyleIn { _pr
 
 /// Ends the transaction the host took last. The engine releases the identities its end released once it applies the
 /// write, which the host takes back to mint again as it has that job back.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_style_update(host: &DocumentHost) {
+pub(super) fn end_style_update(host: &DocumentHost) {
     let pinned = host.end_style_update();
     host.queue_change(crate::render_state::ArenaChange::Engine(
         super::engine_calls::EngineWrite::EndStyleUpdate { pinned: pinned.into() },

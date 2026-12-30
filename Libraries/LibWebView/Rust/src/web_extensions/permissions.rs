@@ -13,7 +13,7 @@ use libwebcommon_rust::web_extensions::match_pattern::MatchPattern;
 use serde_json::{Value, json};
 
 use super::manifest::{MAX_MATCH_PATTERNS, Permissions};
-use super::permission_text::{Grants, PermissionGroup, PermissionGroupKind, describe_update};
+use super::permission_text::{Grants, PermissionGroup, PermissionGroupKind, describe_update, is_silent};
 use super::ui_text::escape_ui_text;
 
 /// The most API permissions or origins that are granted at run time, as many as a manifest may name.
@@ -32,10 +32,13 @@ const GRANTED_WITHOUT_PROMPT: &[&str] = &[
     "activeTab",
     "alarms",
     "contextMenus",
+    "cookies",
     "idle",
     "menus",
+    "scripting",
     "storage",
     "unlimitedStorage",
+    "webRequest",
 ];
 
 /// What a call of the permissions API asks the browser to do.
@@ -53,6 +56,7 @@ pub enum Outcome {
 /// Runs the function of the permissions API with its arguments, given the permissions that the extension has, those
 /// that its manifest names as optional, and those of the optional ones that it was granted.
 pub fn handle(
+    manifest_version: u64,
     granted: &Permissions,
     optional: &Permissions,
     granted_optional: &Permissions,
@@ -69,6 +73,12 @@ pub fn handle(
                 origins,
                 data_collection,
             } = read(permissions)?;
+            if manifest_version == 3
+                && api.contains(&"userScripts")
+                && (api.iter().any(|name| *name != "userScripts") || !origins.is_empty() || !data_collection.is_empty())
+            {
+                return Err("Request userScripts on its own".to_owned());
+            }
             // NB: What the extension has already is granted again, also if the manifest asks for it as required, as
             //     other browsers do for the host permissions of Manifest V3.
             let api: Vec<&str> = api.into_iter().filter(|name| !granted.has(name)).collect();
@@ -200,13 +210,19 @@ pub fn needs_prompt(permissions: &Permissions) -> bool {
         || permissions
             .api
             .iter()
-            .any(|name| !GRANTED_WITHOUT_PROMPT.contains(&name.as_str()))
+            .any(|name| !GRANTED_WITHOUT_PROMPT.contains(&name.as_str()) && !is_silent(name))
 }
 
 /// What the prompt for the permissions tells the user, in the words of the install prompt: what the extension may do
 /// with them that it may not do with those that it has, as two permissions may allow more together. Each permission
 /// that those words leave out is shown by its name, so that the prompt never asks for nothing it names.
-pub fn prompt_groups(current: &Permissions, permissions: &Permissions) -> Vec<PermissionGroup> {
+pub fn prompt_groups(manifest_version: u64, current: &Permissions, permissions: &Permissions) -> Vec<PermissionGroup> {
+    if manifest_version == 3 && permissions.has("userScripts") {
+        return vec![PermissionGroup {
+            kind: PermissionGroupKind::Sensitive,
+            lines: vec![super::permission_text::USER_SCRIPTS_WARNING.to_owned()],
+        }];
+    }
     let mut resulting = current.clone();
     add(&mut resulting, permissions);
     let (mut groups, _) = describe_update(&Grants::of_permissions(&resulting), &Grants::of_permissions(current));
@@ -404,7 +420,7 @@ mod tests {
     }
 
     fn call(function: &str, arguments: &[Value]) -> Result<Outcome, String> {
-        handle(&granted(), &optional(), &Permissions::default(), function, arguments)
+        handle(3, &granted(), &optional(), &Permissions::default(), function, arguments)
     }
 
     fn permissions(api: &[&str], hosts: &[&str]) -> Permissions {
@@ -420,6 +436,36 @@ mod tests {
             data_collection: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
             ..Permissions::default()
         }
+    }
+
+    #[test]
+    fn user_scripts_must_be_requested_on_its_own() {
+        let mut declared = optional();
+        declared.api.push("userScripts".to_owned());
+        let request = |value| handle(3, &granted(), &declared, &Permissions::default(), "request", &[value]);
+        for mixed in [
+            json!({"permissions": ["userScripts", "tabs"]}),
+            json!({"permissions": ["userScripts"], "origins": ["https://example.org/*"]}),
+            json!({"permissions": ["userScripts"], "data_collection": ["searchTerms"]}),
+        ] {
+            assert!(request(mixed.clone()).is_err(), "{mixed}");
+        }
+        for alone in [
+            json!({"permissions": ["userScripts"]}),
+            json!({"permissions": ["userScripts", "userScripts"]}),
+        ] {
+            assert_eq!(request(alone), Ok(Outcome::Request(permissions(&["userScripts"], &[]))));
+        }
+    }
+
+    #[test]
+    fn user_scripts_needs_a_warning_about_unreviewed_scripts() {
+        let asked = permissions(&["userScripts"], &[]);
+        assert!(needs_prompt(&asked));
+        let groups = prompt_groups(3, &granted(), &asked);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, PermissionGroupKind::Sensitive);
+        assert!(groups[0].lines[0].contains("nobody may have reviewed"));
     }
 
     #[test]
@@ -456,7 +502,7 @@ mod tests {
         let granted_optional = permissions(&["cookies"], &["https://*.example.org/*"]);
         let mut all = granted();
         add(&mut all, &granted_optional);
-        let remove = |value: Value| handle(&all, &optional(), &granted_optional, "remove", &[value]);
+        let remove = |value: Value| handle(3, &all, &optional(), &granted_optional, "remove", &[value]);
         assert_eq!(
             remove(json!({ "permissions": ["cookies", "history"], "origins": ["https://*.example.org/*"] })),
             Ok(Outcome::Remove(granted_optional.clone()))
@@ -504,14 +550,20 @@ mod tests {
     #[test]
     fn origins_always_prompt_and_only_listed_names_do_not() {
         assert!(!needs_prompt(&permissions(&["storage", "alarms"], &[])));
-        assert!(needs_prompt(&permissions(&["storage", "cookies"], &[])));
+        assert!(!needs_prompt(&permissions(
+            &["cookies", "scripting", "webRequest"],
+            &[]
+        )));
+        assert!(needs_prompt(&permissions(&["storage", "history"], &[])));
+        assert!(needs_prompt(&permissions(&["cookies"], &["https://a.example.org/*"])));
         assert!(needs_prompt(&permissions(&["somethingNew"], &[])));
+        assert!(!needs_prompt(&permissions(&["tabGroups", "tabHide"], &[])));
         assert!(needs_prompt(&permissions(&[], &["https://a.example.org/*"])));
     }
 
     #[test]
     fn a_name_without_words_is_shown_by_itself() {
-        let groups = prompt_groups(&granted(), &permissions(&["somethingNew"], &[]));
+        let groups = prompt_groups(3, &granted(), &permissions(&["somethingNew"], &[]));
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].lines, ["somethingNew"]);
     }
@@ -519,7 +571,7 @@ mod tests {
     #[test]
     fn the_prompt_tells_what_a_permission_allows_with_those_held() {
         let lines = |current: &[&str], asked: &[&str]| -> Vec<String> {
-            prompt_groups(&permissions(current, &[]), &permissions(asked, &[]))
+            prompt_groups(3, &permissions(current, &[]), &permissions(asked, &[]))
                 .into_iter()
                 .flat_map(|group| group.lines)
                 .collect()
@@ -574,7 +626,7 @@ mod tests {
         assert!(request(json!({ "data_collection": "searchTerms" })).is_err());
         assert!(needs_prompt(&data_collection(&["technicalAndInteraction"])));
         assert_eq!(
-            prompt_groups(&granted(), &data_collection(&["searchTerms"]))
+            prompt_groups(3, &granted(), &data_collection(&["searchTerms"]))
                 .into_iter()
                 .flat_map(|group| group.lines)
                 .collect::<Vec<_>>(),
@@ -587,7 +639,7 @@ mod tests {
         let granted_optional = data_collection(&["searchTerms"]);
         let mut all = granted();
         add(&mut all, &granted_optional);
-        let call = |function: &str, value: Value| handle(&all, &optional(), &granted_optional, function, &[value]);
+        let call = |function: &str, value: Value| handle(3, &all, &optional(), &granted_optional, function, &[value]);
         assert_eq!(
             call(
                 "contains",

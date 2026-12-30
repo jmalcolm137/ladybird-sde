@@ -4,16 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cell::Cell;
-use core::ops::Deref;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::function_object::{FUNCTION_ENVIRONMENT_WORDS, FunctionObject};
-use crate::layout::member::NullableMember;
+use crate::layout::member::{NullableMember, RecordedCell};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::completion::ThrowCompletionOr;
@@ -30,21 +27,13 @@ use crate::runtime::error_types::ErrorType;
 #[derive(Trace)]
 pub struct FunctionEnvironment {
     base: DeclarativeEnvironment,
-    this_value: Cell<Value>,                         // [[ThisValue]]
+    this_value: RecordedCell<Value>,                 // [[ThisValue]]
     function_object: NullableMember<FunctionObject>, // [[FunctionObject]]
     /// [[NewTarget]], which is undefined if null.
     new_target: NullableMember<Object>,
 }
 
 define_cell!(FunctionEnvironment, Other, extends: [DeclarativeEnvironment, Environment]);
-
-impl Deref for FunctionEnvironment {
-    type Target = DeclarativeEnvironment;
-
-    fn deref(&self) -> &DeclarativeEnvironment {
-        &self.base
-    }
-}
 
 fn function_environment(environment: &Environment) -> &FunctionEnvironment {
     environment
@@ -83,7 +72,7 @@ impl FunctionEnvironment {
             vm,
             FunctionEnvironment {
                 base: DeclarativeEnvironment::new(Self::CLASS, outer_environment),
-                this_value: Cell::new(Value::UNDEFINED),
+                this_value: RecordedCell::new(Value::UNDEFINED),
                 function_object: NullableMember::null(),
                 new_target: NullableMember::null(),
             },
@@ -186,8 +175,7 @@ impl FunctionEnvironment {
         }
 
         // 3. Set envRec.[[ThisValue]] to V.
-        // SAFETY: This is a writable value slot in this environment.
-        unsafe { crate::runtime::value_storage::store(self.this_value.as_ptr(), this_value) };
+        self.this_value.set(this_value);
 
         // 4. Set envRec.[[ThisBindingStatus]] to initialized.
         self.set_this_binding_status(ThisBindingStatus::Initialized);

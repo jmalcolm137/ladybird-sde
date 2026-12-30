@@ -17,12 +17,11 @@ use core::mem::offset_of;
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, BoundaryPointBesideNode, HookException, OnMainThread, OnMainThreadByContract, RangeCell,
+    self as dom_bindings, BoundaryPointBesideNode, HookException, OnMainThread, OnMainThreadByContract,
     RangeContentsMethod, RangeException, RangeOutcome, SetBoundaryPoints,
 };
 use libweb_rust::dom::cssom_view::ClientRect;
 use libweb_rust::dom::node::NodeCell;
-use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::range::{LiveRangeCore, new_live_range_core, register_live_range};
 
 use crate::bindings::cpp_cell::vm_of_cell;
@@ -33,16 +32,14 @@ use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_into_a
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abstract_range::{AbstractRange, cell_of_range};
-use crate::dom::element::is_html_element_of_html_document;
 use crate::dom::node::node_of;
 use crate::geometry::dom_rect::DOMRect;
 use crate::geometry::dom_rect_list::DOMRectList;
 use crate::html::html_insertion::{
-    FragmentFastPath, FragmentParserMode, InsertionOptions, create_body_element, fragment_parsing_algorithm_steps,
+    FragmentFastPath, FragmentParserMode, InsertionOptions, fragment_parsing_algorithm_steps,
     get_trusted_type_compliant_input_for_legacy_sink,
 };
 use crate::trusted_types::trusted_html::TrustedHTMLOrDOMString;
-use crate::trusted_types::trusted_html_parser_options::TrustedHTMLParserOptions;
 
 #[inline(always)]
 fn check_range_exception(exception: RangeException, argument: u32) -> WebIdlResult<()> {
@@ -96,7 +93,7 @@ pub(crate) fn range_exception(exception: RangeException, argument: u32) -> Excep
         RangeException::PreInsertValidity => unreachable!("a range method that inserts answers a RangeOutcome"),
         RangeException::CloneThrew => unreachable!("the slot of the clone holds the exception"),
     };
-    Exception::Dom(name, Utf16String::from_utf8(&message))
+    Exception::dom(name, &message)
 }
 
 /// The DOMException that libweb_rust's answer `outcome` to a range method that changes the tree says to throw, which is
@@ -124,9 +121,16 @@ pub(crate) struct Range {
 
 impl Wrappable for Range {}
 
-impl Inherits<AbstractRange> for Range {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, core) == 0;
+const _: () = {
+    use crate::bindings::interface::Wrapped;
+    assert!(offset_of!(Range, core) == 0);
+    assert!(Wrapped::<Range>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<AbstractRange>::IMPLEMENTATION_OFFSET_IN_CELL);
+};
 
+// SAFETY: Both implementations are transparent over a core that starts with RangeCore.
+unsafe impl crate::bindings::interface::InlineParent<AbstractRange> for Range {}
+
+impl Inherits<AbstractRange> for Range {
     #[inline(always)]
     fn parent(&self) -> &AbstractRange {
         AbstractRange::from_core(self.core.range())
@@ -468,7 +472,19 @@ impl Range {
             true,
         )?;
 
-        create_contextual_fragment_from_compliant_input(&node, cx, &compliant_string, trusted_options, true)
+        // NB: This runs steps 3 to 6.
+        let element = node_of(dom_bindings::context_element_of_contextual_fragment(cx, node.cell()));
+
+        // 7. Return the result of invoking the fragment parsing algorithm steps given element, compliantString,
+        //    compliantOptions, and Legacy.
+        fragment_parsing_algorithm_steps(
+            &element,
+            cx,
+            &compliant_string,
+            InsertionOptions::legacy(trusted_options, true),
+            FragmentParserMode::Legacy,
+            FragmentFastPath::Allow,
+        )
     }
 }
 
@@ -495,75 +511,4 @@ pub unsafe extern "C" fn web_dom_range_create(
         (start_container, start_offset),
         (end_container, end_offset),
     ))
-}
-
-/// The createContextualFragment() method steps that follow the get trusted type compliant input algorithm, given node,
-/// and runScripts for the SetHTMLUnsafeOptions dictionary of compliantOptions.
-fn create_contextual_fragment_from_compliant_input(
-    node: &DomNode,
-    cx: impl OnMainThread,
-    compliant_string: &Utf16String,
-    trusted_options: Option<Ref<TrustedHTMLParserOptions>>,
-    run_scripts: bool,
-) -> WebIdlResult<DomNode> {
-    let node_is_a = |class| dom_bindings::node_is_a(cx, node.cell(), class);
-
-    // 3. Let element be null.
-    // 4. If node implements Element, set element to node.
-    // 5. Otherwise, if node implements Text or Comment, set element to node's parent element.
-    let element = if node_is_a(NodeClassId::Element) {
-        Some(*node)
-    } else if node_is_a(NodeClassId::Text) || node_is_a(NodeClassId::Comment) {
-        // SAFETY: The node is wrapped before anything calls into C++.
-        unsafe { dom_bindings::parent_element(cx, node.cell()) }.map(node_of)
-    } else {
-        None
-    };
-
-    // 6. If element is null or all of the following are true:
-    //    - element's node document is an HTML document;
-    //    - element's local name is "html"; and
-    //    - element's namespace is the HTML namespace,
-    //    then set element to the result of creating an element given node's node document, "body", and the HTML
-    //    namespace.
-    let element = match element {
-        Some(element) if !is_html_element_of_html_document(&element, cx) => element,
-        _ => create_body_element(node)?,
-    };
-
-    // 7. Return the result of invoking the fragment parsing algorithm steps given element, compliantString,
-    //    compliantOptions, and Legacy.
-    fragment_parsing_algorithm_steps(
-        &element,
-        cx,
-        compliant_string,
-        InsertionOptions::legacy(trusted_options, run_scripts),
-        FragmentParserMode::Legacy,
-        FragmentFastPath::Allow,
-    )
-}
-
-/// Runs createContextualFragment() on the range for C++, which has no Trusted Types step, with runScripts true if the
-/// scripting mode is Fragment: the fragment, or null if the steps threw.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_dom_range_create_contextual_fragment(
-    range: &RangeCell,
-    string: usize,
-    run_scripts: bool,
-) -> *const NodeCell {
-    // SAFETY: C++ gives its reference to the string.
-    let string = unsafe { Utf16String::from_raw_owned(string) };
-    // SAFETY: Guaranteed by the caller.
-    let cx = unsafe { OnMainThreadByContract::new() };
-    // 1. Let node be this's start node.
-    // SAFETY: The node is wrapped before anything calls into C++.
-    let node = node_of(unsafe { dom_bindings::range_start_container(cx, range.core()) });
-    match create_contextual_fragment_from_compliant_input(&node, cx, &string, None, run_scripts) {
-        Ok(fragment) => fragment.cell(),
-        Err(_) => core::ptr::null(),
-    }
 }

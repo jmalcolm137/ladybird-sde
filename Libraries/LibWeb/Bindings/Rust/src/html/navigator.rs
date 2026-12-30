@@ -10,20 +10,22 @@
 
 //! Navigator, https://html.spec.whatwg.org/multipage/system-state.html#navigator
 
-use core::cell::{Cell, OnceCell, RefCell};
+use core::cell::RefCell;
 use std::rc::Rc;
 
 use ak::Utf16String;
 use libfetch_rust::infrastructure::http::request::{CredentialsMode, InitiatorType, RequestOrigin};
 use libhttp_rust::header::Header;
 use libhttp_rust::header_list::HeaderList;
-use libjs_rust::api::{Gc, MarkedVec, NativeFunctionSourceSyntax, Realm, StackFrameSyntax, Trace, Vm, utf16_formatted};
+use libjs_rust::api::{
+    Gc, MarkedVec, NativeFunctionSourceSyntax, Realm, RecordedCell, RecordedOnceCell, StackFrameSyntax, Trace, Vm,
+    utf16_formatted,
+};
 use liburl_rust::origin::Origin;
 use libwebcommon_rust::fetch::cors::is_cors_safelisted_request_header;
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{dom_exception, wrapped_cpp_object};
+use crate::bindings::conversions::{FrozenArray, UsvString};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
@@ -51,7 +53,7 @@ use crate::html::plugin_array::PluginArray;
 use crate::html::user_activation::UserActivation;
 use crate::html::window_or_worker_global_scope::global_scope_objects;
 use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
-use crate::media_capture::media_devices::run_get_user_media_steps;
+use crate::media_capture::media_devices::MediaDevices;
 use crate::media_capture::media_stream_constraints::MediaStreamConstraints;
 use crate::media_session::media_session::MediaSession;
 use crate::permissions_api::permissions::Permissions;
@@ -69,37 +71,38 @@ unsafe extern "C" {
 #[derive(Trace)]
 pub(crate) struct Navigator {
     window: CppWindow,
+    languages: navigator_mixins::Languages,
 
     // https://w3c.github.io/clipboard-apis/#dom-navigator-clipboard
-    clipboard: OnceCell<Ref<Clipboard>>,
+    clipboard: RecordedOnceCell<Ref<Clipboard>>,
 
     // https://w3c.github.io/geolocation/#navigator_interface
-    geolocation: OnceCell<Ref<Geolocation>>,
+    geolocation: RecordedOnceCell<Ref<Geolocation>>,
 
     // https://html.spec.whatwg.org/multipage/interaction.html#dom-navigator-useractivation
-    user_activation: OnceCell<Ref<UserActivation>>,
+    user_activation: RecordedOnceCell<Ref<UserActivation>>,
 
     // https://w3c.github.io/media-capabilities/#dom-navigator-mediacapabilities
-    media_capabilities: OnceCell<Ref<MediaCapabilities>>,
+    media_capabilities: RecordedOnceCell<Ref<MediaCapabilities>>,
 
     // https://w3c.github.io/mediasession/#dom-navigator-mediasession
-    media_session: OnceCell<Ref<MediaSession>>,
+    media_session: RecordedOnceCell<Ref<MediaSession>>,
 
     // https://w3c.github.io/webappsec-credential-management/#framework-credential-management
-    credentials: OnceCell<Ref<CredentialsContainer>>,
+    credentials: RecordedOnceCell<Ref<CredentialsContainer>>,
 
     // https://w3c.github.io/battery/#dom-navigator-getbattery
     // [[BatteryPromise]]
-    battery_promise: Cell<Option<StoredPromise>>,
+    battery_promise: RecordedCell<Option<StoredPromise>>,
 
     // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
-    permissions: OnceCell<Ref<Permissions>>,
+    permissions: RecordedOnceCell<Ref<Permissions>>,
 
     // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-plugins
-    plugins: OnceCell<Ref<PluginArray>>,
+    plugins: RecordedOnceCell<Ref<PluginArray>>,
 
     // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-mimetypes
-    mime_types: OnceCell<Ref<MimeTypeArray>>,
+    mime_types: RecordedOnceCell<Ref<MimeTypeArray>>,
 }
 
 impl Wrappable for Navigator {}
@@ -124,16 +127,17 @@ impl Navigator {
         }
         let navigator = allocate(vm, |_| Self {
             window: window.clone(),
-            clipboard: OnceCell::new(),
-            geolocation: OnceCell::new(),
-            user_activation: OnceCell::new(),
-            media_capabilities: OnceCell::new(),
-            media_session: OnceCell::new(),
-            credentials: OnceCell::new(),
-            battery_promise: Cell::new(None),
-            permissions: OnceCell::new(),
-            plugins: OnceCell::new(),
-            mime_types: OnceCell::new(),
+            languages: navigator_mixins::Languages::default(),
+            clipboard: RecordedOnceCell::new(),
+            geolocation: RecordedOnceCell::new(),
+            user_activation: RecordedOnceCell::new(),
+            media_capabilities: RecordedOnceCell::new(),
+            media_session: RecordedOnceCell::new(),
+            credentials: RecordedOnceCell::new(),
+            battery_promise: RecordedCell::new(None),
+            permissions: RecordedOnceCell::new(),
+            plugins: RecordedOnceCell::new(),
+            mime_types: RecordedOnceCell::new(),
         });
         // NB: The steps for a connected gamepad look up the Navigator, so it has to be in place before they run.
         objects.navigator.set(Some(navigator));
@@ -162,9 +166,9 @@ impl Navigator {
         if !associated_document.is_allowed_to_use_feature(PolicyControlledFeature::EncryptedMedia) {
             promise.reject_with_exception(
                 vm,
-                Exception::Dom(
+                Exception::dom(
                     "SecurityError",
-                    Utf16String::from_ascii(b"This document is not allowed to use the encrypted-media feature"),
+                    "This document is not allowed to use the encrypted-media feature",
                 ),
             );
             return Ok(());
@@ -172,19 +176,13 @@ impl Navigator {
 
         // 2. If keySystem is the empty string, return a promise rejected with a newly created TypeError.
         if key_system.is_empty() {
-            promise.reject_with_exception(
-                vm,
-                Exception::TypeError(Utf16String::from_ascii(b"keySystem must not be empty")),
-            );
+            promise.reject_with_exception(vm, Exception::type_error("keySystem must not be empty"));
             return Ok(());
         }
 
         // 3. If supportedConfigurations is empty, return a promise rejected with a newly created TypeError.
         if supported_configurations.is_empty() {
-            promise.reject_with_exception(
-                vm,
-                Exception::TypeError(Utf16String::from_ascii(b"supportedConfigurations must not be empty")),
-            );
+            promise.reject_with_exception(vm, Exception::type_error("supportedConfigurations must not be empty"));
             return Ok(());
         }
 
@@ -214,10 +212,7 @@ impl Navigator {
             with_temporary_execution_context_and_callbacks(realm, || {
                 // 1. If keySystem is not one of the Key Systems supported by the user agent, reject promise with a NotSupportedError. String comparison is case-sensitive.
                 if !is_supported_key_system(&key_system) {
-                    promise.reject_with_exception(
-                        vm,
-                        Exception::Dom("NotSupportedError", Utf16String::from_ascii(b"Unsupported key system")),
-                    );
+                    promise.reject_with_exception(vm, Exception::dom("NotSupportedError", "Unsupported key system"));
                     return;
                 }
 
@@ -256,9 +251,9 @@ impl Navigator {
                 // 4. Reject promise with a NotSupportedError.
                 promise.reject_with_exception(
                     vm,
-                    Exception::Dom(
+                    Exception::dom(
                         "NotSupportedError",
-                        Utf16String::from_ascii(b"No supported configurations found for the requested key system"),
+                        "No supported configurations found for the requested key system",
                     ),
                 );
             });
@@ -319,8 +314,8 @@ impl Navigator {
         Ok(navigator_mixins::language())
     }
 
-    pub(crate) fn languages(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        Ok(navigator_mixins::languages())
+    pub(crate) fn languages(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.languages.get(cx)
     }
 
     pub(crate) fn on_line(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -401,10 +396,8 @@ impl Navigator {
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
-    pub(crate) fn media_devices(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-        let media_devices = self.window.media_devices();
-        // SAFETY: The MediaDevices is live.
-        Ok(unsafe { wrapped_cpp_object(cx, media_devices.as_ptr()) }.expect("a Window has a MediaDevices"))
+    pub(crate) fn media_devices(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MediaDevices>> {
+        Ok(self.window.media_devices())
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-navigator-getusermedia
@@ -422,7 +415,11 @@ impl Navigator {
         // 4. Run the steps specified by the getUserMedia() algorithm with constraints as the argument, and let p be the
         //    resulting promise.
         let p = StoredPromise::create(cx.vm(), self.window.realm());
-        run_get_user_media_steps(cx.vm(), &self.window.media_devices(), p, &constraints);
+        if let Err(exception) =
+            MediaDevices::run_get_user_media_steps(self.window.media_devices(), cx.vm(), p, &constraints)
+        {
+            p.reject_with_exception(cx.vm(), exception);
+        }
 
         // 5. Upon fulfillment of p with value stream, run the following step:
         //     1. Invoke successCallback with stream as the argument.
@@ -459,7 +456,7 @@ impl Navigator {
             //           2. Resolve this.[[BatteryPromise]] with this.[[BatteryManager]].
             promise.reject_with_exception(
                 cx.vm(),
-                dom_exception("NotAllowedError", "Battery Status API is not yet implemented"),
+                Exception::dom("NotAllowedError", "Battery Status API is not yet implemented"),
             );
 
             // 4. Return this.[[BatteryPromise]].
@@ -525,7 +522,7 @@ impl Navigator {
         let current_window =
             window_from_global_object(current_realm.global_object()).expect("the current global is a Window");
         navigator_get_gamepads(cx.vm(), &self.window, &current_window)
-            .map_err(|_| dom_exception("SecurityError", "Not allowed to use gamepads"))
+            .map_err(|_| Exception::dom("SecurityError", "Not allowed to use gamepads"))
     }
 
     /// https://w3c.github.io/beacon/#sendbeacon-method
@@ -632,10 +629,7 @@ impl Navigator {
         fetch(
             &relevant_settings_object,
             &materialize(&req),
-            &FetchAlgorithms {
-                body_intent: BodyIntent::DrainAndDiscard,
-                process_response_consume_body: None,
-            },
+            &FetchAlgorithms::new(BodyIntent::DrainAndDiscard),
             UseParallelQueue::No,
         );
 

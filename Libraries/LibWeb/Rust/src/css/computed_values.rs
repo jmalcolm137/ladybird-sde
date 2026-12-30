@@ -20,8 +20,10 @@
 //! payload stays properly aligned; the reference count lives in the first
 //! usize of the header.
 
+use crate::css::computed_value_types::text_decoration_thickness_kind;
 use crate::css::style_value::{ContentPayload, CounterDefinitionsPayload, FunctionPayload};
 use crate::css::style_value_arc::StyleValueArc;
+pub(crate) use libweb_css_parser::css::computed_values::*;
 use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,7 +38,7 @@ pub use crate::css::computed_value_types::{
     ComputedOverflowClipMarginSide, ComputedPositionTryFallback, ComputedResolvedTransform, ComputedSize,
     ComputedSizeKind, ComputedStyleValueHandle, ComputedSvgDash, ComputedTextBoxEdge, ComputedTextIndent,
     ComputedTextUnderlineOffset, ComputedTextUnderlinePosition, ComputedVerticalAlign, ContentValues, EffectsValues,
-    FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
+    FfiFontOfStyle, FontValues, GRID_NO_INDEX, GridValues, InheritedBits, InheritedListTableValues, InheritedSVGValues,
     InheritedSetValues, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues, MiscLayoutValues,
     ResetBits, RetainedComputedCursorList, RetainedComputedFilterOperationList, RetainedComputedResolvedTransformList,
     RetainedComputedShadowList, RetainedComputedSvgDashList, RetainedGridAreaList, RetainedGridNameIndexList,
@@ -45,6 +47,7 @@ pub use crate::css::computed_value_types::{
     SurroundValues, TextResetValues, TransformValues,
 };
 use crate::css::computed_value_views::InlineLengthPercentage;
+use crate::css::display::FfiDisplay;
 use crate::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};
 use crate::css::style_value::retained_list;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
@@ -64,26 +67,25 @@ impl ComputedStyleValueHandle {
         }
     }
 
-    pub(crate) fn length(value: f64) -> Self {
+    fn from_owned(value: StyleValueData) -> Self {
         Self {
-            pointer: crate::css::style_value::rust_style_value_create_length(
-                value,
-                crate::css::style_compute::px_length_unit(),
-            )
-            .cast(),
+            pointer: RetainedStyleValueData::from_owned(value).into_pointer().cast(),
         }
+    }
+
+    pub(crate) fn length(value: f64) -> Self {
+        Self::from_owned(StyleValueData::Length {
+            value,
+            unit: crate::css::style_compute::px_length_unit(),
+        })
     }
 
     pub(crate) fn percentage(value: f64) -> Self {
-        Self {
-            pointer: crate::css::style_value::rust_style_value_create_percentage(value).cast(),
-        }
+        Self::from_owned(StyleValueData::Percentage { value })
     }
 
-    fn keyword(value: u16) -> Self {
-        Self {
-            pointer: crate::css::style_value::rust_style_value_create_keyword(value).cast(),
-        }
+    pub(crate) fn keyword(keyword: u16) -> Self {
+        Self::from_owned(StyleValueData::Keyword { keyword })
     }
 
     pub(crate) fn data(&self) -> Option<&crate::css::style_value::StyleValueData> {
@@ -255,6 +257,9 @@ impl_computed_payload_clone_and_eq!(InheritedTextValues {
     text_wrap_style,
     text_decoration_skip_ink,
     text_underline_position,
+    text_emphasis_style,
+    text_emphasis_position,
+    text_emphasis_color => paint_only,
     text_box_edge,
     text_underline_offset,
     overflow_wrap,
@@ -263,6 +268,7 @@ impl_computed_payload_clone_and_eq!(InheritedTextValues {
     letter_spacing_style_value,
     orphans,
     widows,
+    text_autospace,
 });
 impl_computed_payload_clone_and_eq!(BorderValues {
     border_left => border_side_layout_inputs_equal,
@@ -723,19 +729,27 @@ unsafe fn payload_layout_inputs_equal(group: usize, a: *const c_void, b: *const 
     })
 }
 
+/// Whether `style` gives a float a shape-outside that is a gradient or an image() of a color.
+pub(crate) fn has_gradient_float_shape(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> bool {
+    style.float_() != crate::css::css_enums::float::NONE
+        && crate::painting::style_queries::handle_value(&style.misc_layout().shape_outside)
+            .is_some_and(crate::css::style_value::StyleValueData::is_generated_image)
+}
+
 /// Whether two records' group payloads hold the same values that layout reads (see [`StyleGroupLayoutInputs`]), so a
 /// box whose style moves from one record to the other keeps the layout it cached. The geometry of an SVG box can also
-/// depend on `color`, through `currentColor`.
+/// depend on `color`, through `currentColor`, and so can the float area of a float whose shape-outside is a gradient.
 pub(crate) fn style_payloads_layout_inputs_equal(
     a: crate::css::computed_value_views::ComputedValuesView<'_>,
     b: crate::css::computed_value_views::ComputedValuesView<'_>,
     is_svg_box: bool,
 ) -> bool {
+    let color_affects_layout = is_svg_box || has_gradient_float_shape(a) || has_gradient_float_shape(b);
     let (a, b) = (&a.record_groups().0, &b.record_groups().0);
     if a.style_bits() != b.style_bits() {
         return false;
     }
-    if is_svg_box {
+    if color_affects_layout {
         // SAFETY: Each style holds a live payload of each group.
         let (first, second) = unsafe {
             (
@@ -940,17 +954,6 @@ impl StyleGroups {
             || differs::<BackgroundValues>(self, old)
             || differs::<BorderValues>(self, old)
     }
-}
-
-/// Whether `payload`, a live payload of the group at `group_index`, holds the group's default
-/// values.
-///
-/// # Safety
-/// `payload` must be a live payload of the group.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_group_holds_default_values(group_index: usize, payload: *const c_void) -> bool {
-    // SAFETY: The caller passes a live payload of the group.
-    unsafe { GroupPayloadRef::new(group_index, payload) }.is_some_and(GroupPayloadRef::holds_the_defaults)
 }
 
 /// The bytes of the allocation of `payload`, a payload of the group at `group_index`. What the
@@ -2482,45 +2485,6 @@ unsafe fn group_with_values(
     }
 }
 
-/// Clamps a border box size by the min and max sizes of a sizing group that resolve against the given basis, as
-/// resizing an element by its resizer does.
-pub(crate) fn clamp_size(
-    values: &SizingValues,
-    basis_width: f64,
-    basis_height: f64,
-    width: f64,
-    height: f64,
-) -> (f64, f64) {
-    use crate::css::css_pixels::CssPixels;
-    let clamp = |size: f64, basis: f64, minimum: &ComputedSize, maximum: &ComputedSize| {
-        let basis = CssPixels::nearest_value_for(basis);
-        let mut size = size;
-        if minimum.is_length_percentage() {
-            size = size.max(minimum.to_px(basis).to_double());
-        }
-        if maximum.is_length_percentage() {
-            size = size.min(maximum.to_px(basis).to_double());
-        }
-        size
-    };
-    (
-        clamp(width, basis_width, &values.min_width, &values.max_width),
-        clamp(height, basis_height, &values.min_height, &values.max_height),
-    )
-}
-
-/// The computed font size of a font group, unrounded, as [`FontValues::font_size_for_lengths`] reads it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_font_values_font_size_for_lengths(values: &FontValues) -> f64 {
-    values.font_size_for_lengths()
-}
-
-/// The used line height of a font group, as [`FontValues::line_height_used`] reads it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_font_values_line_height_used_raw(values: &FontValues) -> i32 {
-    values.line_height_used().raw_value()
-}
-
 /// The pixels of a computed size given as an absolute length, written to `pixels`. Returns false for any other size.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_computed_size_absolute_length_px(size: &ComputedSize, pixels: &mut f64) -> bool {
@@ -2720,8 +2684,12 @@ fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescriptor] {
             _WEBKIT_TEXT_SECURITY @ text_security => EnumKeyword(enums::keyword_to_text_security),
             TEXT_TRANSFORM @ text_transform => EnumKeyword(enums::keyword_to_text_transform),
             TEXT_WRAP_STYLE @ text_wrap_style => EnumKeyword(enums::keyword_to_text_wrap_style),
+            TEXT_AUTOSPACE => RequireKeyword(k::NO_AUTOSPACE),
             TEXT_DECORATION_SKIP_INK @ text_decoration_skip_ink => EnumKeyword(enums::keyword_to_text_decoration_skip_ink),
             TEXT_UNDERLINE_POSITION => RequireKeyword(k::AUTO),
+            TEXT_EMPHASIS_STYLE @ text_emphasis_style => RetainedData,
+            TEXT_EMPHASIS_POSITION @ text_emphasis_position => RetainedData,
+            TEXT_EMPHASIS_COLOR @ text_emphasis_color => HeldColor,
             TEXT_BOX_EDGE => RequireKeyword(k::AUTO),
             TEXT_UNDERLINE_OFFSET => RequireKeyword(k::AUTO),
             TEXT_INDENT => RequireInitialValue,
@@ -2903,20 +2871,6 @@ fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescriptor] {
     }
 }
 
-/// How many longhands there are, logical aliases included.
-const LONGHAND_COUNT: usize = (crate::css::property_metadata::LAST_LONGHAND_PROPERTY_ID
-    - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID
-    + 1) as usize;
-
-const fn longhand_index_of(property: u16) -> usize {
-    (property - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID) as usize
-}
-
-const fn is_logical_alias(property: u16) -> bool {
-    use crate::css::property_metadata::{FIRST_SHORTHAND_PROPERTY_ID, PROPERTY_IS_LOGICAL_ALIAS};
-    PROPERTY_IS_LOGICAL_ALIAS[(property - FIRST_SHORTHAND_PROPERTY_ID) as usize]
-}
-
 /// Whether `property` is a logical alias that maps to a physical longhand in every flow, which it
 /// then computes as.
 const fn maps_in_every_flow(property: u16) -> bool {
@@ -2936,18 +2890,6 @@ const fn maps_in_every_flow(property: u16) -> bool {
         writing_mode += 1;
     }
     true
-}
-
-/// As `map_logical_alias_to_physical`, for a longhand.
-const fn physical_longhand(property: u16, writing_mode: usize, direction: usize) -> u16 {
-    use crate::css::property_metadata::LOGICAL_ALIAS_TO_PHYSICAL;
-    use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT};
-    match LOGICAL_ALIAS_TO_PHYSICAL
-        [(longhand_index_of(property) * WRITING_MODE_COUNT + writing_mode) * DIRECTION_COUNT + direction]
-    {
-        0 => property,
-        physical => physical,
-    }
 }
 
 /// The physical longhands `transition-property: all` names, per writing mode and direction, in the
@@ -3071,6 +3013,7 @@ pub(crate) fn append_masked_transition_longhands(
             }
         }
     }
+    properties.reserve(selected.iter().map(|bits| bits.count_ones() as usize).sum());
     for (word, mut bits) in selected.into_iter().enumerate() {
         while bits != 0 {
             let index = word * 64 + bits.trailing_zeros() as usize;
@@ -3078,207 +3021,6 @@ pub(crate) fn append_masked_transition_longhands(
             properties.push(TABLE.longhands[flow][index]);
         }
     }
-}
-
-/// The longhands the drive's font resolution selects a font by, which its request carries.
-const fn font_resolution_selects_by(property: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    matches!(
-        property,
-        prop::FONT_FAMILY
-            | prop::FONT_STYLE
-            | prop::FONT_WEIGHT
-            | prop::FONT_WIDTH
-            | prop::FONT_OPTICAL_SIZING
-            | prop::FONT_SIZE_ADJUST
-            | prop::FONT_SYNTHESIS_WEIGHT
-            | prop::FONT_SYNTHESIS_STYLE
-            | prop::FONT_SYNTHESIS_SMALL_CAPS
-    )
-}
-
-/// The font-phase longhands the font group carries without a group binding of their own.
-pub(crate) const fn font_group_carries_longhand(property: u16) -> bool {
-    use crate::css::property_metadata::property_id as prop;
-    font_resolution_selects_by(property)
-        || matches!(
-            property,
-            prop::FONT_FEATURE_SETTINGS
-                | prop::FONT_KERNING
-                | prop::FONT_LANGUAGE_OVERRIDE
-                | prop::FONT_PALETTE
-                | prop::FONT_VARIANT_ALTERNATES
-                | prop::FONT_VARIANT_CAPS
-                | prop::FONT_VARIANT_EAST_ASIAN
-                | prop::FONT_VARIANT_EMOJI
-                | prop::FONT_VARIANT_LIGATURES
-                | prop::FONT_VARIANT_NUMERIC
-                | prop::FONT_VARIANT_POSITION
-                | prop::FONT_VARIATION_SETTINGS
-                | prop::MATH_DEPTH
-                | prop::MATH_SHIFT
-                | prop::MATH_STYLE
-                | prop::TEXT_RENDERING
-        )
-}
-
-/// The computed style groups each longhand reaches, a table the compiler computes from the property metadata.
-pub(crate) struct StyleGroupMasks {
-    /// Per longhand, the groups a change of its specified winner may change.
-    masks: [u32; LONGHAND_COUNT],
-    /// The groups the cascade needs to compute when this longhand changes.
-    moved_masks: [u32; LONGHAND_COUNT],
-    /// Per longhand, the group that owns its output.
-    output_masks: [u32; LONGHAND_COUNT],
-    /// The inherited longhands no group holds, which a child reads from its parent's table alone, in the first
-    /// `ungrouped_inherited_count` entries.
-    ungrouped_inherited: [u16; LONGHAND_COUNT],
-    ungrouped_inherited_count: usize,
-}
-
-/// The style groups each longhand reaches, computed as the engine is compiled.
-const STYLE_GROUP_MASKS: StyleGroupMasks = StyleGroupMasks::compute();
-
-impl StyleGroupMasks {
-    pub(crate) fn get() -> &'static Self {
-        &STYLE_GROUP_MASKS
-    }
-
-    const fn compute() -> Self {
-        use crate::css::property_metadata::property_id::{
-            APPEARANCE, CONTENT_VISIBILITY, DIRECTION, POSITION_ANCHOR, WRITING_MODE,
-        };
-        use crate::css::property_metadata::{
-            FIRST_INHERITED_PROPERTY_ID, FIRST_LONGHAND_PROPERTY_ID, LAST_INHERITED_PROPERTY_ID,
-            PROPERTY_STYLE_GROUP_INDICES,
-        };
-        use crate::css::style_compute::{DIRECTION_COUNT, WRITING_MODE_COUNT};
-
-        const fn group_mask(property: u16) -> u32 {
-            match PROPERTY_STYLE_GROUP_INDICES[(property - FIRST_LONGHAND_PROPERTY_ID) as usize] {
-                u8::MAX => 0,
-                group => 1 << group,
-            }
-        }
-        const fn physical(property: u16, writing_mode: usize, direction: usize) -> u16 {
-            physical_longhand(property, writing_mode, direction)
-        }
-        const fn index(property: u16) -> usize {
-            longhand_index_of(property)
-        }
-
-        let mut output_masks = [0; LONGHAND_COUNT];
-        let mut longhand = 0;
-        while longhand < LONGHAND_COUNT {
-            let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-            if !is_logical_alias(property) {
-                output_masks[longhand] = group_mask(property);
-            }
-            longhand += 1;
-        }
-        let mut masks = output_masks;
-
-        // Direction and writing-mode select the physical winners for every logical property group.
-        // Those aliases own no payload, so they reach the groups of every physical property they
-        // map to.
-        let mut logical_mapping_mask = 0;
-        let mut longhand = 0;
-        while longhand < LONGHAND_COUNT {
-            let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-            if is_logical_alias(property) {
-                let mut alias_mask = 0;
-                let mut writing_mode = 0;
-                while writing_mode < WRITING_MODE_COUNT {
-                    let mut direction = 0;
-                    while direction < DIRECTION_COUNT {
-                        alias_mask |= group_mask(physical(property, writing_mode, direction));
-                        direction += 1;
-                    }
-                    writing_mode += 1;
-                }
-                masks[longhand] |= alias_mask;
-                logical_mapping_mask |= alias_mask;
-            }
-            longhand += 1;
-        }
-        masks[index(DIRECTION)] |= logical_mapping_mask;
-        masks[index(WRITING_MODE)] |= logical_mapping_mask;
-        // Appearance controls the line-height adjustment of select elements.
-        masks[index(APPEARANCE)] |= 1 << crate::css::table_group_builder::group_index::FONT;
-        // NB: The box group holds the used containment flags implied by hidden content visibility.
-        masks[index(CONTENT_VISIBILITY)] |= 1 << crate::css::table_group_builder::group_index::BOX;
-        // NB: The surround group holds whether the element names a default anchor, which layout reads beside the
-        //     anchor group's name.
-        masks[index(POSITION_ANCHOR)] |= 1 << crate::css::table_group_builder::group_index::SURROUND;
-
-        let mut moved_masks = masks;
-        let mut ungrouped_inherited = [0; LONGHAND_COUNT];
-        let mut ungrouped_inherited_count = 0;
-        let mut longhand = 0;
-        while longhand < LONGHAND_COUNT {
-            let property = FIRST_LONGHAND_PROPERTY_ID + longhand as u16;
-            // A longhand held in the bits is written there directly. Only the other groups
-            // that read it need computing. Longhands without a binding of their own reach
-            // the font group if it carries them, and otherwise require a full drive.
-            if StyleBitField::of(property).is_some() {
-                moved_masks[longhand] &= !output_masks[longhand];
-            } else if masks[longhand] == 0 {
-                moved_masks[longhand] = if font_group_carries_longhand(property) {
-                    1 << crate::css::table_group_builder::group_index::FONT
-                } else {
-                    (1 << crate::css::table_group_builder::group_index::COUNT) - 1
-                };
-            }
-            if property >= FIRST_INHERITED_PROPERTY_ID
-                && property <= LAST_INHERITED_PROPERTY_ID
-                && !is_logical_alias(property)
-                && (masks[longhand] == 0 || StyleBitField::of(property).is_some())
-            {
-                ungrouped_inherited[ungrouped_inherited_count] = property;
-                ungrouped_inherited_count += 1;
-            }
-            longhand += 1;
-        }
-        Self {
-            masks,
-            moved_masks,
-            output_masks,
-            ungrouped_inherited,
-            ungrouped_inherited_count,
-        }
-    }
-
-    /// The inherited longhands no group holds, which a child reads from its parent's table alone.
-    pub(crate) fn ungrouped_inherited(&self) -> &[u16] {
-        &self.ungrouped_inherited[..self.ungrouped_inherited_count]
-    }
-
-    fn longhand_index(property: u16) -> Option<usize> {
-        use crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
-        property.checked_sub(FIRST_LONGHAND_PROPERTY_ID).map(usize::from)
-    }
-
-    pub(crate) fn moved_longhand_groups(&self, property: u16) -> u32 {
-        self.moved_masks[longhand_index_of(property)]
-    }
-
-    /// The computed style groups which may change when `property`'s specified winner changes; none
-    /// for a longhand that feeds no group of its own.
-    pub(crate) fn dependencies(&self, property: u16) -> u32 {
-        Self::longhand_index(property)
-            .and_then(|index| self.masks.get(index))
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
-/// The computed style group which directly owns one longhand's output.
-pub(crate) fn computed_group_output_mask(property: u16) -> Option<u32> {
-    let masks = StyleGroupMasks::get();
-    StyleGroupMasks::longhand_index(property)
-        .and_then(|index| masks.output_masks.get(index))
-        .copied()
-        .filter(|mask| *mask != 0)
 }
 
 /// The most computed values one group holds, so that a read names each of a group's values by one bit
@@ -3307,166 +3049,6 @@ impl LonghandID {
         (self.0 - crate::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID) as usize
     }
 }
-
-/// The words of bits a style holds beside its groups.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BitWord {
-    /// The inherited bits beside the inherited set's groups.
-    Inherited,
-    /// The reset bits in the style's root.
-    Reset,
-}
-
-/// Declares the fields of the bits a style holds beside its groups: each field's word, its
-/// longhand, the CSS enum its codes are of, the code of its initial value, the mapping of keywords
-/// to codes, and the shift and width the C++ readers read it at.
-macro_rules! style_bit_fields {
-    ($($word:ident $field:ident: $property:ident, $enumeration:ident::$initial:ident, $code_of:ident, $shift:ident, $width:ident;)+) => {
-        /// One field of the bits a style holds beside its groups.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        pub(crate) enum StyleBitField {
-            $($field,)+
-        }
-
-        impl StyleBitField {
-            const ALL: &[Self] = &[$(Self::$field,)+];
-
-            /// The word of bits holding the field.
-            const fn word(self) -> BitWord {
-                match self {
-                    $(Self::$field => BitWord::$word,)+
-                }
-            }
-
-            /// The field holding `property`'s value, where the bits hold it.
-            pub(crate) const fn of(property: u16) -> Option<Self> {
-                match property {
-                    $(crate::css::property_metadata::property_id::$property => Some(Self::$field),)+
-                    _ => None,
-                }
-            }
-
-            /// The longhand the field holds.
-            const fn property(self) -> u16 {
-                match self {
-                    $(Self::$field => crate::css::property_metadata::property_id::$property,)+
-                }
-            }
-
-            const fn shift(self) -> u32 {
-                match self {
-                    $(Self::$field => crate::css::computed_value_types::$shift,)+
-                }
-            }
-
-            const fn width(self) -> u32 {
-                match self {
-                    $(Self::$field => crate::css::computed_value_types::$width,)+
-                }
-            }
-
-            /// The code of the field's initial value.
-            const fn initial(self) -> u8 {
-                match self {
-                    $(Self::$field => crate::css::css_enums::$enumeration::$initial,)+
-                }
-            }
-
-            /// The keyword of each code the field holds, by code.
-            const fn keywords(self) -> &'static [u16] {
-                match self {
-                    $(Self::$field => &crate::css::css_enums::$enumeration::KEYWORDS,)+
-                }
-            }
-
-            /// The code of `keyword` in the field's enum.
-            fn code_of(self, keyword: u16) -> Option<u8> {
-                match self {
-                    $(Self::$field => crate::css::css_enums::$code_of(keyword),)+
-                }
-            }
-        }
-    };
-}
-
-style_bit_fields! {
-    Inherited WritingMode: WRITING_MODE, writing_mode::HORIZONTAL_TB, keyword_to_writing_mode,
-        INHERITED_BITS_WRITING_MODE_SHIFT, INHERITED_BITS_WRITING_MODE_WIDTH;
-    Inherited Direction: DIRECTION, direction::LTR, keyword_to_direction,
-        INHERITED_BITS_DIRECTION_SHIFT, INHERITED_BITS_DIRECTION_WIDTH;
-    Inherited Visibility: VISIBILITY, visibility::VISIBLE, keyword_to_visibility,
-        INHERITED_BITS_VISIBILITY_SHIFT, INHERITED_BITS_VISIBILITY_WIDTH;
-    Inherited TextOrientation: TEXT_ORIENTATION, text_orientation::MIXED, keyword_to_text_orientation,
-        INHERITED_BITS_TEXT_ORIENTATION_SHIFT, INHERITED_BITS_TEXT_ORIENTATION_WIDTH;
-    Inherited PointerEvents: POINTER_EVENTS, pointer_events::AUTO, keyword_to_pointer_events,
-        INHERITED_BITS_POINTER_EVENTS_SHIFT, INHERITED_BITS_POINTER_EVENTS_WIDTH;
-    Inherited ListStylePosition: LIST_STYLE_POSITION, list_style_position::OUTSIDE, keyword_to_list_style_position,
-        INHERITED_BITS_LIST_STYLE_POSITION_SHIFT, INHERITED_BITS_LIST_STYLE_POSITION_WIDTH;
-    Inherited BorderCollapse: BORDER_COLLAPSE, border_collapse::SEPARATE, keyword_to_border_collapse,
-        INHERITED_BITS_BORDER_COLLAPSE_SHIFT, INHERITED_BITS_BORDER_COLLAPSE_WIDTH;
-    Inherited CaptionSide: CAPTION_SIDE, caption_side::TOP, keyword_to_caption_side,
-        INHERITED_BITS_CAPTION_SIDE_SHIFT, INHERITED_BITS_CAPTION_SIDE_WIDTH;
-    Inherited EmptyCells: EMPTY_CELLS, empty_cells::SHOW, keyword_to_empty_cells,
-        INHERITED_BITS_EMPTY_CELLS_SHIFT, INHERITED_BITS_EMPTY_CELLS_WIDTH;
-    Inherited TextAlign: TEXT_ALIGN, text_align::START, keyword_to_text_align,
-        INHERITED_BITS_TEXT_ALIGN_SHIFT, INHERITED_BITS_TEXT_ALIGN_WIDTH;
-    Inherited WhiteSpaceCollapse: WHITE_SPACE_COLLAPSE, white_space_collapse::COLLAPSE, keyword_to_white_space_collapse,
-        INHERITED_BITS_WHITE_SPACE_COLLAPSE_SHIFT, INHERITED_BITS_WHITE_SPACE_COLLAPSE_WIDTH;
-    Inherited TextWrapMode: TEXT_WRAP_MODE, text_wrap_mode::WRAP, keyword_to_text_wrap_mode,
-        INHERITED_BITS_TEXT_WRAP_MODE_SHIFT, INHERITED_BITS_TEXT_WRAP_MODE_WIDTH;
-    Inherited WordBreak: WORD_BREAK, word_break::NORMAL, keyword_to_word_break,
-        INHERITED_BITS_WORD_BREAK_SHIFT, INHERITED_BITS_WORD_BREAK_WIDTH;
-    Inherited TextAlignLast: TEXT_ALIGN_LAST, text_align_last::AUTO, keyword_to_text_align_last,
-        INHERITED_BITS_TEXT_ALIGN_LAST_SHIFT, INHERITED_BITS_TEXT_ALIGN_LAST_WIDTH;
-    Inherited Hyphens: HYPHENS, hyphens::MANUAL, keyword_to_hyphens,
-        INHERITED_BITS_HYPHENS_SHIFT, INHERITED_BITS_HYPHENS_WIDTH;
-    Reset Position: POSITION, positioning::STATIC, keyword_to_positioning,
-        RESET_BITS_POSITION_SHIFT, RESET_BITS_POSITION_WIDTH;
-    Reset Float: FLOAT, float::NONE, keyword_to_float,
-        RESET_BITS_FLOAT_SHIFT, RESET_BITS_FLOAT_WIDTH;
-    Reset Clear: CLEAR, clear::NONE, keyword_to_clear,
-        RESET_BITS_CLEAR_SHIFT, RESET_BITS_CLEAR_WIDTH;
-    Reset OverflowX: OVERFLOW_X, overflow::VISIBLE, keyword_to_overflow,
-        RESET_BITS_OVERFLOW_X_SHIFT, RESET_BITS_OVERFLOW_X_WIDTH;
-    Reset OverflowY: OVERFLOW_Y, overflow::VISIBLE, keyword_to_overflow,
-        RESET_BITS_OVERFLOW_Y_SHIFT, RESET_BITS_OVERFLOW_Y_WIDTH;
-    Reset BoxSizing: BOX_SIZING, box_sizing::CONTENT_BOX, keyword_to_box_sizing,
-        RESET_BITS_BOX_SIZING_SHIFT, RESET_BITS_BOX_SIZING_WIDTH;
-    Reset UnicodeBidi: UNICODE_BIDI, unicode_bidi::NORMAL, keyword_to_unicode_bidi,
-        RESET_BITS_UNICODE_BIDI_SHIFT, RESET_BITS_UNICODE_BIDI_WIDTH;
-    Reset TableLayout: TABLE_LAYOUT, table_layout::AUTO, keyword_to_table_layout,
-        RESET_BITS_TABLE_LAYOUT_SHIFT, RESET_BITS_TABLE_LAYOUT_WIDTH;
-}
-
-impl StyleBitField {
-    /// The bits of this field in StyleGroups::differing_bits().
-    pub(crate) const fn mask(self) -> u64 {
-        let shift = match self.word() {
-            BitWord::Inherited => self.shift(),
-            BitWord::Reset => u32::BITS + self.shift(),
-        };
-        ((1_u64 << self.width()) - 1) << shift
-    }
-
-    const fn from_index(index: u8) -> Self {
-        Self::ALL[index as usize]
-    }
-}
-
-// NB: Each field's codes fit its width, and the fields of a word do not overlap.
-const _: () = {
-    let mut field = 0;
-    let mut taken = [0_u32; 2];
-    while field < StyleBitField::ALL.len() {
-        let bits = StyleBitField::ALL[field];
-        assert!(bits.keywords().len() <= 1 << bits.width());
-        let mask = ((1 << bits.width()) - 1) << bits.shift();
-        let word = bits.word() as usize;
-        assert!(taken[word] & mask == 0);
-        taken[word] |= mask;
-        field += 1;
-    }
-};
 
 /// The codes of one word of bits a style holds beside its groups, by field.
 macro_rules! impl_bit_word {
@@ -3778,7 +3360,7 @@ const PAYLOAD_TYPED_LONGHANDS: [(u16, usize, usize, u8); 18] = {
 
 /// The longhands whose computed value a handle of their group's payload holds as it is, by the
 /// handle's offset: the group's values keep no second copy of them.
-const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 64] = {
+const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 68] = {
     use crate::css::computed_value_types::{BackgroundValues, EffectsValues, FontValues, MaskValues, SVGResetValues};
     use crate::css::property_metadata::property_id as p;
     use std::mem::offset_of;
@@ -3793,6 +3375,26 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 64] = {
             p::BLOCK_ELLIPSIS,
             group_index::INHERITED_TEXT,
             offset_of!(InheritedTextValues, block_ellipsis),
+        ),
+        (
+            p::WORD_SPACING,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, word_spacing_style_value),
+        ),
+        (
+            p::LETTER_SPACING,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, letter_spacing_style_value),
+        ),
+        (
+            p::TEXT_EMPHASIS_STYLE,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, text_emphasis_style),
+        ),
+        (
+            p::TEXT_EMPHASIS_POSITION,
+            group_index::INHERITED_TEXT,
+            offset_of!(InheritedTextValues, text_emphasis_position),
         ),
         (
             p::BACKGROUND_IMAGE,
@@ -3986,6 +3588,59 @@ pub(crate) struct GroupValueLayout {
 }
 
 const GROUP_VALUE_LAYOUT: GroupValueLayout = GroupValueLayout::compute();
+
+// NB: Styles sharing their inherited set hold the same inherited longhands, also those that are no field of a group.
+const _: () = {
+    let ungrouped = STYLE_GROUP_MASKS.ungrouped_inherited();
+    let mut index = 0;
+    while index < ungrouped.len() {
+        assert!(match StyleBitField::of(ungrouped[index]) {
+            Some(field) => matches!(field.word(), BitWord::Inherited),
+            None => {
+                let place = GROUP_VALUE_LAYOUT.places[longhand_index_of(ungrouped[index])];
+                (place.group as usize) < crate::css::computed_value_types::STYLE_GROUP_RARE_SET_START
+            }
+        });
+        index += 1;
+    }
+};
+
+/// The longhands a payload field holds the computed value of, with their places, group by group.
+struct PayloadHandles {
+    places: [(u16, LonghandPlace); PAYLOAD_HANDLE_LONGHANDS.len() + PAYLOAD_TYPED_LONGHANDS.len()],
+    /// Where the places of each group start in `places`, and at the end where those of the last one stop.
+    first_of_group: [usize; group_index::COUNT + 1],
+}
+
+static PAYLOAD_HANDLES: PayloadHandles = {
+    let mut handles = PayloadHandles {
+        places: [(0, LonghandPlace::NONE); PAYLOAD_HANDLE_LONGHANDS.len() + PAYLOAD_TYPED_LONGHANDS.len()],
+        first_of_group: [0; group_index::COUNT + 1],
+    };
+    let mut count = 0;
+    let mut group = 0;
+    while group < group_index::COUNT {
+        let mut longhand = 0;
+        while longhand < handles.places.len() {
+            let (property, group_of_longhand) = if longhand < PAYLOAD_HANDLE_LONGHANDS.len() {
+                let (property, group, _) = PAYLOAD_HANDLE_LONGHANDS[longhand];
+                (property, group)
+            } else {
+                let (property, group, _, _) = PAYLOAD_TYPED_LONGHANDS[longhand - PAYLOAD_HANDLE_LONGHANDS.len()];
+                (property, group)
+            };
+            if group_of_longhand == group {
+                handles.places[count] = (property, GROUP_VALUE_LAYOUT.places[longhand_index_of(property)]);
+                count += 1;
+            }
+            longhand += 1;
+        }
+        group += 1;
+        handles.first_of_group[group] = count;
+    }
+    assert!(count == handles.places.len());
+    handles
+};
 
 pub(crate) type LonghandMask = [u64; crate::css::property_metadata::LONGHAND_WORD_COUNT];
 
@@ -4328,17 +3983,8 @@ impl GroupValueLayout {
 
     /// The places of the payload handles holding values of `group`.
     pub(crate) fn handles_of(group: usize) -> impl Iterator<Item = (u16, LonghandPlace)> {
-        PAYLOAD_HANDLE_LONGHANDS
-            .iter()
-            .filter(move |(_, handle_group, _)| *handle_group == group)
-            .map(|&(property, _, _)| property)
-            .chain(
-                PAYLOAD_TYPED_LONGHANDS
-                    .iter()
-                    .filter(move |(_, typed_group, _, _)| *typed_group == group)
-                    .map(|&(property, _, _, _)| property),
-            )
-            .map(|property| (property, GROUP_VALUE_LAYOUT.place_of(property)))
+        let PayloadHandles { places, first_of_group } = &PAYLOAD_HANDLES;
+        places[first_of_group[group]..first_of_group[group + 1]].iter().copied()
     }
 }
 
@@ -4365,8 +4011,6 @@ impl crate::heap_size::HeapSize for InheritanceDependentValue {
 #[derive(Clone)]
 pub(crate) struct GroupValueFacts {
     inheritance_dependent_values: Option<std::sync::Arc<[InheritanceDependentValue]>>,
-    /// Computed background lists with entries beyond the image layers, for keyframe reflection.
-    uncoordinated_background_values: Option<std::sync::Arc<Vec<(u16, RetainedStyleValueData)>>>,
     effective_zoom: f32,
     display_before_box_type_transformation: u32,
     effective_color_scheme: i8,
@@ -4406,7 +4050,7 @@ fn read_in_place_bit(property: u16) -> u16 {
 
 impl crate::heap_size::HeapSize for GroupValueFacts {
     fn heap_size(&self, sizer: &mut crate::heap_size::HeapSizer) -> usize {
-        self.inheritance_dependent_values.heap_size(sizer) + self.uncoordinated_background_values.heap_size(sizer)
+        self.inheritance_dependent_values.heap_size(sizer)
     }
 }
 
@@ -4416,7 +4060,6 @@ impl GroupValueFacts {
     pub(crate) fn empty() -> Self {
         Self {
             inheritance_dependent_values: None,
-            uncoordinated_background_values: None,
             effective_zoom: 1.0,
             display_before_box_type_transformation: 0,
             effective_color_scheme: -1,
@@ -4424,18 +4067,6 @@ impl GroupValueFacts {
             read_in_place_bits: 0,
             current_color_groups: 0,
         }
-    }
-
-    pub(crate) fn uncoordinated_background_value(&self, property: u16) -> Option<&RetainedStyleValueData> {
-        self.uncoordinated_background_values
-            .as_ref()?
-            .iter()
-            .find(|(held, _)| *held == property)
-            .map(|(_, value)| value)
-    }
-
-    fn same_uncoordinated_background_values(&self, other: &Self) -> bool {
-        self.uncoordinated_background_values == other.uncoordinated_background_values
     }
 
     /// The groups holding colors resolved against `currentcolor`.
@@ -4526,16 +4157,17 @@ impl GroupValueFacts {
         use crate::css::style_value::retained_style_values_equal;
         let (mine, theirs) = (self.recorded_values(), other.recorded_values());
         let same_recorded_values = std::ptr::eq(mine, theirs);
-        self.same_uncoordinated_background_values(other)
-            && self.effective_zoom.to_bits() == other.effective_zoom.to_bits()
+        self.effective_zoom.to_bits() == other.effective_zoom.to_bits()
             && self.display_before_box_type_transformation == other.display_before_box_type_transformation
             && self.effective_color_scheme == other.effective_color_scheme
             && self.origin_facts == other.origin_facts
             && (same_recorded_values
                 || (mine.len() == theirs.len()
-                    && mine.iter().all(|held| {
-                        theirs
-                            .iter()
+                    && mine.iter().enumerate().all(|(index, held)| {
+                        // OPTIMIZATION: Both mostly hold their values in the same order, so the search starts there.
+                        let (before, from) = theirs.split_at(index);
+                        from.iter()
+                            .chain(before)
                             .find(|other| other.property == held.property)
                             .is_some_and(|other| retained_style_values_equal(&held.value, &other.value))
                     })))
@@ -4553,9 +4185,6 @@ impl GroupValueFacts {
             values.sort_unstable();
             values
         };
-        if !self.same_uncoordinated_background_values(other) {
-            return Some("the uncoordinated background values".into());
-        }
         if recorded(self) != recorded(other) {
             return Some("the recorded specified values".into());
         }
@@ -5101,7 +4730,6 @@ pub(crate) struct GroupValuesWriter<'a> {
     /// A bit for each recorded property modulo 64. Other properties can share its bit, so a clear
     /// bit rules out a record and removing a record leaves its bit set.
     recorded_property_bits: u64,
-    uncoordinated_background_values: Option<std::sync::Arc<Vec<(u16, RetainedStyleValueData)>>>,
     effective_zoom: f32,
     display_before_box_type_transformation: u32,
     effective_color_scheme: i16,
@@ -5181,7 +4809,6 @@ impl<'a> GroupValuesWriter<'a> {
                     .as_deref()
                     .unwrap_or_default(),
             ),
-            uncoordinated_background_values: initial.facts.uncoordinated_background_values.clone(),
             effective_zoom: parent.facts.effective_zoom,
             display_before_box_type_transformation: initial.facts.display_before_box_type_transformation,
             effective_color_scheme: parent.facts.effective_color_scheme(),
@@ -5340,24 +4967,6 @@ impl<'a> GroupValuesWriter<'a> {
             place,
             value: value.into_owned(),
         });
-    }
-
-    pub(crate) fn set_uncoordinated_background_value(&mut self, property: u16, value: Option<RetainedStyleValueData>) {
-        if self.uncoordinated_background_values.is_none() && value.is_none() {
-            return;
-        }
-        let values = self
-            .uncoordinated_background_values
-            .get_or_insert_with(Default::default);
-        let values = std::sync::Arc::make_mut(values);
-        values.retain(|(held, _)| *held != property);
-        if let Some(value) = value {
-            values.push((property, value));
-            values.sort_by_key(|(property, _)| *property);
-        }
-        if values.is_empty() {
-            self.uncoordinated_background_values = None;
-        }
     }
 
     /// Records `value` as the specified value of `property` where its computed value depends on
@@ -5609,7 +5218,6 @@ impl<'a> GroupValuesWriter<'a> {
                 bits: self.bits,
                 facts: GroupValueFacts {
                     inheritance_dependent_values,
-                    uncoordinated_background_values: self.uncoordinated_background_values,
                     effective_zoom: self.effective_zoom,
                     display_before_box_type_transformation: self.display_before_box_type_transformation,
                     effective_color_scheme: i8::try_from(self.effective_color_scheme)
@@ -6216,7 +5824,6 @@ impl BoxValues {
         use crate::css::css_enums::{
             baseline_source, field_sizing, resize, text_box_trim, text_overflow, vertical_align,
         };
-        use crate::css::display::FfiDisplay;
 
         Self {
             display: FfiDisplay::inline(),
@@ -6289,7 +5896,7 @@ impl TextResetValues {
 
         Self {
             text_decoration_lines: RetainedTextDecorationLineList::from_vec(Vec::new()),
-            text_decoration_thickness_kind: 0,
+            text_decoration_thickness_kind: text_decoration_thickness_kind::AUTO,
             text_decoration_thickness: ComputedStyleValueHandle::empty(),
             text_decoration_style: keyword_to_text_decoration_style(keyword::SOLID)
                 .expect("solid maps to TextDecorationStyle"),
@@ -6516,6 +6123,9 @@ impl InheritedTextValues {
                 horizontal: 0,
                 vertical: 0,
             },
+            text_emphasis_style: ComputedStyleValueHandle::keyword(css_enums::keyword::NONE),
+            text_emphasis_position: ComputedStyleValueHandle::keyword(css_enums::keyword::OVER),
+            text_emphasis_color: crate::css::computed_value_types::StyleColor::CURRENT_COLOR,
             text_box_edge: ComputedTextBoxEdge {
                 over: css_enums::text_box_edge_over::AUTO,
                 under: css_enums::text_box_edge_under::AUTO,
@@ -6527,10 +6137,11 @@ impl InheritedTextValues {
             },
             overflow_wrap: enum_value(css_enums::keyword_to_overflow_wrap(css_enums::keyword::NORMAL)),
             block_ellipsis: ComputedStyleValueHandle::keyword(css_enums::keyword::NO_ELLIPSIS),
-            word_spacing_style_value: ComputedStyleValueHandle::empty(),
-            letter_spacing_style_value: ComputedStyleValueHandle::empty(),
+            word_spacing_style_value: ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL),
+            letter_spacing_style_value: ComputedStyleValueHandle::keyword(css_enums::keyword::NORMAL),
             orphans: 2,
             widows: 2,
+            text_autospace: 0,
         }
     }
 }
@@ -6685,25 +6296,24 @@ impl ContentValues {
         }
     }
 
-    fn generated_content_facts(&self) -> u8 {
-        use crate::layout::counters::LIST_ITEM_COUNTER_NAME;
+    pub(super) fn defines_list_item_counter(&self) -> bool {
+        [&self.counter_increment, &self.counter_reset, &self.counter_set]
+            .into_iter()
+            .any(|counters| {
+                let Some(StyleValueData::CounterDefinitions(counter_definitions_payload)) = counters.data() else {
+                    return false;
+                };
+                let CounterDefinitionsPayload { counter_definitions } = &**counter_definitions_payload;
+                counter_definitions
+                    .as_slice()
+                    .iter()
+                    .any(|definition| definition.name().units() == crate::layout::counters::LIST_ITEM_COUNTER_NAME)
+            })
+    }
 
-        let mut facts = 0;
-        for counters in [&self.counter_increment, &self.counter_reset, &self.counter_set] {
-            let Some(StyleValueData::CounterDefinitions(counter_definitions_payload)) = counters.data() else {
-                continue;
-            };
-            let CounterDefinitionsPayload { counter_definitions } = &**counter_definitions_payload;
-            if counter_definitions
-                .as_slice()
-                .iter()
-                .any(|definition| definition.name().units() == LIST_ITEM_COUNTER_NAME)
-            {
-                facts |= GENERATED_CONTENT_DEFINES_LIST_ITEM_COUNTER;
-            }
-        }
+    pub(super) fn shows_list_item_counter(&self) -> bool {
         let Some(StyleValueData::Content(content_payload)) = self.content.data() else {
-            return facts;
+            return false;
         };
         let ContentPayload { content, alt_text } = &**content_payload;
         fn items(
@@ -6714,24 +6324,40 @@ impl ContentValues {
                 _ => &[],
             }
         }
-        if items(content).iter().chain(items(alt_text)).any(|item| {
-            matches!(item.data(), StyleValueData::Counter(counter) if counter.counter_name.units() == LIST_ITEM_COUNTER_NAME)
-        }) {
-            facts |= GENERATED_CONTENT_SHOWS_LIST_ITEM_COUNTER;
-        }
-        facts
+        items(content).iter().chain(items(alt_text)).any(|item| {
+            matches!(item.data(), StyleValueData::Counter(counter) if counter.counter_name.units() == crate::layout::counters::LIST_ITEM_COUNTER_NAME)
+        })
     }
 }
 
-/// What a content group's generated content involves, which the DOM asks to know which changes
-/// can renumber it: counter-increment, counter-reset or counter-set defines list-item, and the
-/// content or its alternative text shows list-item.
-pub const GENERATED_CONTENT_DEFINES_LIST_ITEM_COUNTER: u8 = 1 << 0;
-pub const GENERATED_CONTENT_SHOWS_LIST_ITEM_COUNTER: u8 = 1 << 1;
-
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_content_group_generated_content_facts(content: &ContentValues) -> u8 {
-    content.generated_content_facts()
+pub extern "C" fn rust_display_to_string(display: FfiDisplay) -> usize {
+    crate::css::serialize::display_to_string(display).into_raw()
+}
+
+/// https://drafts.csswg.org/css-fonts/#first-available-font
+/// The first available font as the document sees the cascade now. Asking for it loads no face.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_font_group_first_available_font(font: &FontValues) -> FfiFontOfStyle {
+    let fonts = font.frozen_font_list.list().expect("the style of a document has fonts");
+    FfiFontOfStyle::new(fonts.live_first_available_font())
+}
+
+/// Calls `visit` with each font of the cascade that is not a face waiting on its load.
+///
+/// # Safety
+/// `visit` must take the context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_font_group_visit_fonts(
+    font: &FontValues,
+    context: *mut c_void,
+    visit: unsafe extern "C" fn(*mut c_void, &FfiFontOfStyle),
+) {
+    let fonts = font.frozen_font_list.list().expect("the style of a document has fonts");
+    for font in fonts.own_fonts() {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { visit(context, &FfiFontOfStyle::new(font)) };
+    }
 }
 
 impl InheritedListTableValues {
@@ -7082,7 +6708,9 @@ pub(crate) fn rust_build_text_reset_group(
     let built = TextResetValues {
         text_decoration_lines: RetainedTextDecorationLineList::from_vec(lines.to_vec()),
         text_decoration_thickness_kind,
-        text_decoration_thickness: if text_decoration_thickness_kind == 2 {
+        text_decoration_thickness: if text_decoration_thickness_kind
+            == text_decoration_thickness_kind::LENGTH_PERCENTAGE
+        {
             ComputedStyleValueHandle::from_retained(text_decoration_thickness)
         } else {
             ComputedStyleValueHandle::empty()

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/GenericShorthands.h>
 #include <AK/HashMap.h>
 #include <AK/Math.h>
 #include <AK/QuickSort.h>
@@ -13,9 +14,9 @@
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Motion.h>
-#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Theme.h>
 
+#include <QFile>
 #include <QIconEngine>
 #include <QPainter>
 #include <QPainterPath>
@@ -32,13 +33,25 @@ namespace Ladybird {
 
 QIcon load_icon_from_uri(StringView uri)
 {
-    auto resource = MUST(Core::Resource::load_from_uri(uri));
-    auto path = qstring_from_ak_string(resource->filesystem_path());
+    auto resource_or_error = Core::Resource::load_from_uri(uri);
+    if (resource_or_error.is_error()) {
+        warnln("Unable to load the icon at '{}': {}", uri, resource_or_error.error());
+        return {};
+    }
+    auto resource = resource_or_error.release_value();
+    auto path = resource->filesystem_path();
+    auto name = QFile::decodeName(path.characters());
+    if (QFile::encodeName(name) == path.characters())
+        return QIcon { name };
 
-    return QIcon { path };
+    auto data = resource->data();
+    QPixmap pixmap;
+    if (!pixmap.loadFromData(data.data(), static_cast<uint>(data.size())))
+        return {};
+    return QIcon { pixmap };
 }
 
-QImage image_borrowing_bitmap(Gfx::Bitmap const& bitmap)
+QImage image_from_bitmap(Gfx::Bitmap const& bitmap)
 {
     auto is_premultiplied = bitmap.alpha_type() == Gfx::AlphaType::Premultiplied;
     // NB: The bytes of BGRA8888 pixels are those of ARGB32 on a little-endian machine, while the decoders of some
@@ -60,7 +73,8 @@ QImage image_borrowing_bitmap(Gfx::Bitmap const& bitmap)
     default:
         return {};
     }
-    return QImage(bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), static_cast<qsizetype>(bitmap.pitch()), format);
+    // NB: A QPixmap made from an image that only borrows the bitmap's pixels can go on using them, so this copies them.
+    return QImage(bitmap.scanline_u8(0), bitmap.width(), bitmap.height(), static_cast<qsizetype>(bitmap.pitch()), format).copy();
 }
 
 // Favicons get slightly rounded corners, so that square ones sit well in the round shapes of the chrome around them.
@@ -165,6 +179,15 @@ QIcon favicon_in_color(QIcon const& favicon, QColor const& color)
             return favicon;
     }
     return QIcon(new RecoloredIconEngine(favicon, color));
+}
+
+QIcon theme_icon_in_color(QString const& name, QColor const& color)
+{
+    // Qt falls back from a symbolic icon to one with a shorter name, which can be a full-color drawing that would be a
+    // blob in one color. Such an icon does not count as the theme's own.
+    if (!QIcon::hasThemeIcon(name))
+        return {};
+    return QIcon(new RecoloredIconEngine(QIcon::fromTheme(name), color));
 }
 
 // Parses the path data of an SVG <path> element. Only the commands used by the icons below are understood: moveto,
@@ -365,6 +388,8 @@ static constexpr auto SITE_SETTINGS_ICON_PATH = "M1.5 4.5h7M12.5 4.5h1M1.5 11.5h
 static constexpr auto MICROPHONE_ICON_PATH = "M7.5 1.5a2 2 0 0 1 2 2v4a2 2 0 0 1-4 0v-4a2 2 0 0 1 2-2zM2.5 7.5a5 5 0 0 0 10 0M7.5 12.5v2M5.5 14.5h4"sv;
 // A video camera: its body, and the hood of its lens to the right.
 static constexpr auto CAMERA_ICON_PATH = "M2.5 4.5h7a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1zM10.5 7l4-2.5v7l-4-2.5"sv;
+// A monitor on its stand.
+static constexpr auto DISPLAY_ICON_PATH = "M2.5 2.5h10a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM7.5 10.5v3M4.5 13.5h6"sv;
 static constexpr auto LOCATION_ICON_PATH = "M7.5 14.5C4.5 11.3 2.5 8.8 2.5 6.5a5 5 0 0 1 10 0c0 2.3-2 4.8-5 8zM9.5 6.5a2 2 0 1 1-4 0a2 2 0 1 1 4 0"sv;
 static constexpr auto NOTIFICATIONS_ICON_PATH = "M7.5 1.5a4 4 0 0 1 4 4v3l2 3h-12l2-3v-3a4 4 0 0 1 4-4zM5.5 14.5h4"sv;
 // A head over shoulders.
@@ -400,7 +425,7 @@ static constexpr auto IMAGE_ICON_PATH = "M2.5 2.5h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1
 static constexpr auto FOLDER_ICON_PATH = "M2.5 2.5h3l2 2h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z"sv;
 static constexpr auto FEEDBACK_ICON_PATH = "M4 1.5h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5H7l-2.5 2.5v-2.5H4a2.5 2.5 0 0 1-2.5-2.5V4a2.5 2.5 0 0 1 2.5-2.5zM7.5 4.25v1.6M7.5 8.75v.01"sv;
 // A puzzle piece, with a knob on its top and its right.
-static constexpr auto EXTENSIONS_ICON_PATH = "M2.5 4.5h3a1.5 1.5 0 1 1 3 0h3v3a1.5 1.5 0 1 1 0 3v3h-9z"sv;
+static constexpr auto EXTENSIONS_ICON_PATH = "M 5 3.25 H 6.7 C 7.1 3.25 7.24 2.95 7.15 2.6 A 1.9 1.9 0 1 1 10.85 2.6 C 10.76 2.95 10.9 3.25 11.3 3.25 H 13 A 1.75 1.75 0 0 1 14.75 5 V 6.7 C 14.75 7.1 14.45 7.24 14.1 7.15 A 1.9 1.9 0 1 0 14.1 10.85 C 14.45 10.76 14.75 10.9 14.75 11.3 V 13 A 1.75 1.75 0 0 1 13 14.75 H 11.3 C 10.9 14.75 10.76 15.05 10.85 15.4 A 1.9 1.9 0 1 1 7.15 15.4 C 7.24 15.05 7.1 14.75 6.7 14.75 H 5 A 1.75 1.75 0 0 1 3.25 13 V 11.3 C 3.25 10.9 3.55 10.76 3.9 10.85 A 1.9 1.9 0 1 0 3.9 7.15 C 3.55 7.24 3.25 7.1 3.25 6.7 V 5 A 1.75 1.75 0 0 1 5 3.25 Z"sv;
 static constexpr auto EXTERNAL_LINK_ICON_PATH = "M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3M9.5 1.5h4v4M13.5 1.5l-6 6"sv;
 
 // The window controls of Windows and Linux are drawn on a 10 px box in the middle of the icon.
@@ -480,6 +505,8 @@ static StringView chrome_icon_path(ChromeIcon icon)
         return MICROPHONE_ICON_PATH;
     case ChromeIcon::Camera:
         return CAMERA_ICON_PATH;
+    case ChromeIcon::Display:
+        return DISPLAY_ICON_PATH;
     case ChromeIcon::Location:
         return LOCATION_ICON_PATH;
     case ChromeIcon::Notifications:
@@ -819,7 +846,7 @@ static IconLines split_icon_lines(QPainterPath const& path)
 
 // The outline of an icon's lines. A one pixel line fills its pixels when it runs along them, but it spreads thin over a
 // slant or a curve, so these are drawn a little wider to match.
-static QPainterPath icon_outline(QPainterPath const& path, int stroke_width)
+static QPainterPath icon_outline(QPainterPath const& path, qreal stroke_width)
 {
     QPainterPathStroker stroker;
     stroker.setWidth(stroke_width);
@@ -888,6 +915,15 @@ static QPixmap create_chrome_icon_pixmap(QColor color, qreal device_pixel_ratio,
 static QPixmap create_chrome_icon_pixmap(ChromeIcon icon, QPainterPath const& path, QColor color, qreal device_pixel_ratio, int logical_size)
 {
     return create_chrome_icon_pixmap(color, device_pixel_ratio, logical_size, [&](qreal scale, int stroke_width, int canvas_size) {
+        if (icon == ChromeIcon::Extensions) {
+            // The puzzle piece uses an 18 px canvas and a diagonal stroke.
+            QTransform transform;
+            transform.scale(canvas_size / 18.0, canvas_size / 18.0);
+            transform.translate(9, 9);
+            transform.rotate(45);
+            transform.translate(-9, -9);
+            return icon_outline(transform.map(path), 1.5 * canvas_size / 18);
+        }
         auto fitted_path = fit_icon_path_to_pixels(path, scale, stroke_width, canvas_size);
         auto outline = icon_outline(fitted_path, stroke_width);
         if (icon == ChromeIcon::StarFilled)
@@ -1003,6 +1039,27 @@ QPixmap create_chrome_icon_pixmap(ChromeIcon icon, QColor color, qreal device_pi
 static ChromeIconEngine::Colors chrome_icon_colors(ChromeIcon icon, QPalette const& palette, ChromeStyle::WindowActivity activity)
 {
     auto const& chrome = Theme::chrome(palette);
+
+    if (chrome.field_icon.isValid() && first_is_one_of(icon, ChromeIcon::Star, ChromeIcon::StarFilled, ChromeIcon::SiteSettings)) {
+        auto normal = icon == ChromeIcon::StarFilled && activity == ChromeStyle::WindowActivity::Active ? chrome.field_icon : chrome.muted;
+        return { normal, chrome.field_icon, chrome.muted, chrome.field_icon };
+    }
+
+    // An extension can give the strip a different background from the toolbar.
+    if (chrome.tab_background_text.isValid()) {
+        auto color = chrome.tab_background_text;
+        // The square window controls have opaque hover fills from the panel palette.
+        if (icon == ChromeIcon::WindowClose)
+            return { color, ChromeStyle::chrome_destructive_text(), chrome.disabled, color };
+        if (first_is_one_of(icon, ChromeIcon::WindowMinimize, ChromeIcon::WindowMaximize, ChromeIcon::WindowRestore))
+            return { color, Theme::panel().text, chrome.disabled, color };
+        if (first_is_one_of(icon, ChromeIcon::NewTab, ChromeIcon::AllTabs, ChromeIcon::Bookmarks, ChromeIcon::Sidebar, ChromeIcon::SidebarRight))
+            return { color, color, chrome.disabled, color };
+        if (first_is_one_of(icon, ChromeIcon::Globe, ChromeIcon::TabClose, ChromeIcon::Volume, ChromeIcon::VolumeMuted))
+            return { color, color, chrome.disabled, chrome.tab_text };
+        // The muted color belongs to the field, which may be the opposite of the toolbar.
+        return { chrome.icon, chrome.icon, chrome.disabled, chrome.icon };
+    }
 
     // Toolbar buttons take the icon color. The controls inside the address field and the tabs are quieter.
     auto normal = chrome.icon;
@@ -1234,6 +1291,8 @@ QIcon create_reload_to_stop_icon(QPalette const& palette, ChromeStyle::WindowAct
 // NB: Pages are only translated on macOS, where the system draws the icon; see TranslateIconMac.mm.
 QIcon create_translate_icon(QPalette const& palette, bool)
 {
+    if (auto const& chrome = Theme::chrome(palette); chrome.field_icon.isValid())
+        return create_chrome_icon(ChromeIcon::Globe, chrome.muted);
     return create_chrome_icon(ChromeIcon::Globe, palette);
 }
 #endif
@@ -1251,24 +1310,32 @@ QSize physical_size_for_device_pixel_ratio(QSize size, qreal device_pixel_ratio)
     };
 }
 
-// The small-size master of the logomark, as three rings that overlap where its strands cross, with its lines made
-// 0.45 px heavier at the Ladybird button's size. The bounds are the master's.
-static constexpr auto LOGOMARK_PATH = "M33.60204 36.38532 33.81821 36.92661 34.2754 37.94527 34.91672 39.20163 35.74287 40.60021 36.75452 42.04555 37.68313 43.12823 38.10055 42.71086 39.34309 41.35354 40.53272 39.96262 41.63214 38.60384 42.60404 37.34296 43.25318 36.46043 42.60148 35.57787 41.62678 34.3177 40.5249 32.95997 39.33335 31.57033 38.08959 30.21441 37.61479 29.74033 36.73964 30.75962 35.72994 32.20141 34.90659 33.59504 34.26852 34.84478 33.81471 35.85495 33.60204 36.38532M39.25161 44.61722 39.33718 44.69462 40.90958 45.70743 42.67029 46.38512 44.62 46.63223 46.57007 46.38512 48.33161 45.70754 49.9052 44.69515 50.00038 44.60922 48.80476 43.36976 47.5572 41.9668 46.42428 40.60837 45.43898 39.36401 44.63429 38.30328 44.62276 38.28753 44.60252 38.31524 43.80248 39.37272 42.82202 40.61448 41.69379 41.97089 40.45041 43.37233 39.25161 44.61722M51.5986 43.08634 52.49086 42.04858 53.50407 40.60571 54.33166 39.21066 54.97418 37.95909 55.43222 36.94664 55.65343 36.39984 55.43297 35.85353 54.97693 34.84179 54.33713 33.59131 53.51246 32.19763 52.5018 30.75626 51.55881 29.65913 51.15301 30.06423 49.90963 31.42008 48.71904 32.80964 47.61872 34.16728 46.64618 35.42737 45.97443 36.34012 46.64603 37.25388 47.61799 38.51708 48.71747 39.87923 49.90716 41.27423 51.14974 42.63597 51.5986 43.08634M49.97429 28.16328 49.91811 28.11261 48.34286 27.10138 46.57719 26.42459 44.62 26.17777 42.66285 26.42484 40.89729 27.10227 39.32226 28.11435 39.24889 28.1806 40.41863 29.39357 41.66701 30.79691 42.80114 32.15541 43.78778 33.3994 44.5937 34.45925 44.60732 34.4778 44.63557 34.43929 45.44077 33.37944 46.42658 32.13545 47.55988 30.77695 48.80754 29.37361 49.97429 28.16328M44.62 48.82777 42.4628 48.59911 40.50912 47.96574 38.75523 47.00656 37.62482 46.13139 36.35584 47.15061 34.9783 48.03595 33.6488 48.61821 32.67891 48.78096 32.67258 48.79735 32.66681 48.80026 32.66452 48.80593 32.59116 48.83848 32.43793 48.91589 32.41497 48.91666 32.41291 48.91757 32.41285 48.91757 32.36604 48.91875 32.3193 48.91916 32.3017 48.91463 32.01991 48.90501 32.02204 48.84262 31.0513 48.59269 30.09842 47.76084 30.09638 47.75794 30.09439 47.75501 30.09441 47.75497 29.68606 46.89444 29.4634 45.86488 29.39878 44.71024 29.46457 43.47446 29.63313 42.20147 29.87682 40.93523 30.168 39.71966 30.47903 38.59871 30.78228 37.61632 31.05011 36.81642 31.20974 36.36935 31.02675 35.85136 30.72389 34.93877 30.38316 33.81678 30.04208 32.54475 29.73819 31.18208 29.50901 29.78812 29.39209 28.42227 29.42496 27.14388 29.64514 26.01234 30.03827 25.19496 30.03929 25.18834 30.08738 25.09059 30.0874 25.09061 30.08922 25.08902 30.09017 25.08703 30.21868 24.97449 30.21982 24.97421 31.035 24.25764 32.29911 23.93045 32.35196 23.93098 32.40427 23.93248 32.40418 23.9346 33.62606 24.14196 34.94723 24.72477 36.3203 25.61098 37.5858 26.62937 38.74081 25.73526 40.49777 24.77514 42.45618 24.14113 44.62 23.91223 46.7838 24.14106 48.74219 24.77489 50.49915 25.7347 51.63471 26.61342 52.90543 25.59101 54.27927 24.70479 55.60184 24.12198 56.79136 23.92047 56.8046 23.91387 56.82616 23.91319 56.82795 23.9124 56.82801 23.91241 56.87185 23.91137 56.91561 23.91102 58.18556 24.23713 59.14109 25.06847 59.14214 25.06993 59.14317 25.0714 59.14315 25.07143 59.57465 25.99875 59.78681 27.13172 59.81619 28.41107 59.69935 29.7775 59.47288 31.17175 59.17333 32.53452 58.83728 33.80653 58.5013 34.9285 58.20195 35.84114 58.01991 36.35959 58.20325 36.87832 58.50616 37.79013 58.84707 38.91106 59.18853 40.18194 59.49307 41.54357 59.72322 42.93678 59.84153 44.30237 59.81054 45.58116 59.59278 46.71397 59.20162 47.53493 59.20044 47.54249 59.15163 47.64082 59.15161 47.6408 59.15087 47.64144 59.15078 47.64162 59.02206 47.75512 59.0201 47.7556 58.19868 48.4727 57.21777 48.72525 57.21777 48.82777 56.85 48.82777 56.6289 48.79048 56.4699 48.78506 56.47062 48.76378 55.60742 48.6182 54.28154 48.03586 52.90534 47.15029 51.62945 46.12553 50.49055 47.00656 48.73509 47.96574 46.7795 48.59911 44.62 48.82777M36.06236 44.65834 35.8318 44.42634 34.65478 42.9631 33.66257 41.48965 32.85141 40.08487 32.5535 39.49397 32.31988 40.31491 32.01081 41.58367 31.76999 42.82109 31.61872 43.97805 31.57832 45.00545 31.67012 45.85418 31.91542 46.47512 31.91701 46.47845 31.91724 46.47804 32.08397 46.64659 32.32068 46.69594 32.34364 46.69551 32.36629 46.69384 32.38318 46.69266 32.4003 46.69226 32.4003 46.69226 33.34766 46.48917 34.42867 45.92373 35.60603 45.0617 36.06236 44.65834M32.54534 33.24763 32.83938 32.66191 33.6484 31.25648 34.63909 29.78209 35.81542 28.31775 35.95147 28.18076 35.59545 27.86626 34.42005 27.0053 33.3424 26.44059 32.40997 26.23991 32.33809 26.2964 32.29201 26.23777 32.03758 26.23777 31.92866 26.34977 31.92523 26.35503 31.92171 26.36018 31.92168 26.36016 31.67778 26.96247 31.58695 27.79651 31.62786 28.81347 31.77918 29.96451 32.01954 31.20081 32.32763 32.47353 32.54534 33.24763M53.21152 28.10166 53.4248 28.3163 54.60146 29.78007 55.59267 31.25382 56.40242 32.65855 56.69717 33.2444 56.92067 32.45157 57.22752 31.18062 57.46679 29.9415 57.61732 28.7838 57.65795 27.75714 57.56753 26.91112 57.32489 26.29533 57.32433 26.29418 57.32428 26.29426 57.16138 26.13122 56.93116 26.08384 56.90788 26.08429 56.88492 26.08605 56.86743 26.08731 56.84969 26.08774 56.84969 26.08774 55.90468 26.29056 54.82502 26.85525 53.6482 27.71618 53.21152 28.10166M56.69961 39.48726 56.39822 40.08487 55.58671 41.48965 54.59397 42.9631 53.41622 44.42634 53.22254 44.62108 53.64431 44.99527 54.82168 45.86062 55.90268 46.42831 56.85 46.63223 56.87347 46.64195 56.88385 46.63385 56.90643 46.63551 56.92932 46.63594 57.16604 46.58658 57.33277 46.41803 57.33474 46.415 57.33675 46.41204 57.33678 46.41206 57.57865 45.80683 57.66843 44.97109 57.62715 43.95344 57.47585 42.80249 57.23559 41.56683 56.92739 40.29505 56.69961 39.48726"sv;
-static constexpr QRectF LOGOMARK_BOUNDS { 29.73970463870569, 24.278783383741857, 29.75461092792729, 24.27260844701708 };
-static constexpr qreal LOGOMARK_ADDED_WEIGHT = 0.45;
+// The strand of the logomark's artwork, which the artwork strokes 109 units wide in a box of 2179 by 1774 units.
+static constexpr auto LOGOMARK_STRAND = "M-4-9c190 274 656 863 919 836s16-774-74-951S503-828-2-829-798-266-898 7s-245 814-5 823S-281 361-29 10s720-886 957-837S948-57 787 232 360 876-86 825-819 247-930-100s-184-752 57-728S-194-283-4-9z"sv;
+static constexpr QSizeF LOGOMARK_BOX { 2179, 1774 };
+
+// The artwork has a heavier strand at small sizes: 128 units up to a width of 30 px, and 109 units from 50 px.
+static qreal logomark_strand_width(qreal logomark_width)
+{
+    return clamp(156.5 - 0.95 * logomark_width, 109.0, 128.0);
+}
 
 void paint_logomark(QPainter& painter, QRectF const& rect, QBrush const& brush)
 {
-    static auto const path = parse_svg_path(LOGOMARK_PATH);
+    static auto const strand = parse_svg_path(LOGOMARK_STRAND);
+    static auto const strand_bounds = strand.boundingRect();
 
-    auto scale = min((rect.width() - LOGOMARK_ADDED_WEIGHT) / LOGOMARK_BOUNDS.width(), (rect.height() - LOGOMARK_ADDED_WEIGHT) / LOGOMARK_BOUNDS.height());
+    auto strand_width = logomark_strand_width(min(rect.width(), rect.height() * LOGOMARK_BOX.width() / LOGOMARK_BOX.height()));
+    auto scale = min(rect.width() / (strand_bounds.width() + strand_width), rect.height() / (strand_bounds.height() + strand_width));
+    QPainterPathStroker stroker;
+    stroker.setWidth(strand_width);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.translate(rect.center());
     painter.scale(scale, scale);
-    painter.translate(-LOGOMARK_BOUNDS.center());
-    painter.fillPath(path, brush);
+    painter.translate(-strand_bounds.center());
+    painter.fillPath(stroker.createStroke(strand), brush);
     painter.restore();
 }
 

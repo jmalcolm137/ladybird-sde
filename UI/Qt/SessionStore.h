@@ -7,9 +7,11 @@
 #pragma once
 
 #include <AK/Error.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
+#include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
@@ -36,6 +38,38 @@ struct SessionWindowGeometry {
     bool operator==(SessionWindowGeometry const&) const = default;
 };
 
+// Keep the Hub's in-memory values for as long as a closed tab or window is available for reopening.
+// A failed write can leave several copies of the same close in the session store.
+class SavedSessionValues final : public RefCounted<SavedSessionValues> {
+public:
+    explicit SavedSessionValues(u64 source, Function<void(Optional<u64>)> release)
+        : m_source(source)
+        , m_release(move(release))
+    {
+    }
+
+    ~SavedSessionValues()
+    {
+        if (m_release)
+            m_release({});
+    }
+
+    void restore(u64 destination)
+    {
+        if (auto release = move(m_release))
+            release(destination);
+    }
+
+    // A successful create_view request already transferred the tab's values in the Hub.
+    void did_restore() { m_release = nullptr; }
+
+    u64 source() const { return m_source; }
+
+private:
+    u64 m_source;
+    Function<void(Optional<u64>)> m_release;
+};
+
 struct ClosedSessionTab {
     URL::URL active_url;
     Optional<WebView::SessionHistorySnapshot> history;
@@ -43,6 +77,7 @@ struct ClosedSessionTab {
     // The tab's saved row, which stays in the database until a tab opened from it takes it over.
     Optional<SessionTabId> tab_id;
     size_t current_used_step_index { 0 };
+    RefPtr<SavedSessionValues> extension_values {};
 };
 
 struct ClosedSessionUnit {
@@ -59,6 +94,7 @@ struct ClosedSessionUnit {
     Optional<i64> source_tab_index;
     Origin origin { Origin::CloseAction };
     Optional<SessionWindowGeometry> geometry;
+    RefPtr<SavedSessionValues> extension_values {};
 };
 
 // A closed tab or window as a list of them shows it: the page its active tab was on, and when it closed.
@@ -70,9 +106,21 @@ struct RecentlyClosedSessionUnit {
     // Left open by the last run, which ended without closing it, rather than closed by the user.
     bool from_startup_recovery { false };
     UnixDateTime closed_at;
-    // Where the tab was in its window, if it was closed alone.
+    // Where the tab was, if it was closed alone.
+    Optional<SessionWindowId> source_window_id;
     Optional<i64> source_tab_index;
     bool pinned { false };
+    Optional<u64> source_view_id;
+
+    // Only the extension list needs details of each tab in a closed window.
+    struct Tab {
+        URL::URL url;
+        bool active;
+        bool pinned;
+        Optional<u64> source_view_id;
+    };
+    Vector<Tab> tabs {};
+    bool maximized { false };
 };
 
 // What startup recovery does with the windows the last run left open.
@@ -121,6 +169,14 @@ public:
         size_t current_used_step_index { 0 };
     };
 
+    // Register the prepared views in one transaction. A single tab goes into an existing
+    // window at the given index. A whole window requires an empty destination.
+    struct WindowRestore {
+        SessionWindowId window_id;
+        size_t tab_count;
+        Optional<size_t> insertion_index {};
+    };
+
     struct TabOpened {
         Optional<SessionWindowId> window_id;
         URL::URL initial_url;
@@ -143,6 +199,7 @@ public:
         SessionTabId tab_id { 0 };
         UnixDateTime closed_at;
         KeepForReopening keep_for_reopening { KeepForReopening::Yes };
+        RefPtr<SavedSessionValues> extension_values {};
     };
 
     struct TabMoved {
@@ -160,6 +217,8 @@ public:
         SessionWindowId window_id { 0 };
         i64 active_tab_index { 0 };
         UnixDateTime closed_at;
+        HashMap<SessionTabId, RefPtr<SavedSessionValues>> tab_extension_values {};
+        RefPtr<SavedSessionValues> extension_values {};
     };
 
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
@@ -206,8 +265,14 @@ public:
     bool has_closed_units() const;
     ErrorOr<Optional<ClosedSessionUnit>> take_most_recently_closed();
     // The closed units, most recently closed first.
-    Vector<RecentlyClosedSessionUnit> recently_closed_units(size_t limit) const;
-    ErrorOr<Optional<ClosedSessionUnit>> take_closed_unit(SessionWindowId);
+    enum class ClosedUnitsFor {
+        Browser,
+        ExtensionList,
+        ExtensionRestore,
+    };
+    Vector<RecentlyClosedSessionUnit> recently_closed_units(size_t limit, ClosedUnitsFor = ClosedUnitsFor::Browser) const;
+    ErrorOr<Optional<ClosedSessionUnit>> take_closed_unit(SessionWindowId, Optional<WindowRestore> = {});
+    ErrorOr<bool> forget_closed_unit(Optional<SessionWindowId> source_window_id, SessionWindowId unit_id, bool is_window);
     ErrorOr<void> remove_entries_accessed_since(UnixDateTime);
 
     // The windows startup recovery kept open, in activation order with the frontmost last. It's handed over once.
@@ -218,7 +283,7 @@ public:
 
     void flush_dirty_state();
 
-    // Fired when a flush completes a previously failed close.
+    // Fired when a flush completes a previously failed close or an entry is forgotten.
     Function<void()> on_closed_units_changed;
 
 private:
@@ -316,9 +381,12 @@ private:
         // Transient mode captures the snapshot at demotion; persisted mode loads it on reopen.
         Optional<WebView::SessionHistorySnapshot> history;
         bool pinned { false };
+        RefPtr<SavedSessionValues> extension_values {};
     };
 
     struct ClosedUnit {
+        bool is_available_to_extensions() const;
+
         i64 session_id { 0 };
         UnitKind kind { UnitKind::ClosedTab };
         UnixDateTime closed_time;
@@ -329,6 +397,7 @@ private:
         ClosedSessionUnit::Origin origin { ClosedSessionUnit::Origin::CloseAction };
         Vector<ClosedTab> tabs;
         Optional<SessionWindowGeometry> geometry;
+        RefPtr<SavedSessionValues> extension_values {};
     };
 
     enum class SnapshotDisposition {
@@ -463,7 +532,7 @@ private:
         ErrorOr<IdAllocators> create_id_allocators();
         ErrorOr<WebView::SessionHistorySnapshot> load_tab_snapshot(SessionTabId, size_t current_used_step_index);
         ErrorOr<Vector<ClosedUnit>> load_closed_units();
-        ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId);
+        ErrorOr<Vector<ClosedSessionTab>> take_closed_unit(SessionWindowId, Optional<WindowMetadataWrite> const& destination, Optional<size_t> insertion_index);
         ErrorOr<bool> compact_closed_unit(SessionWindowId);
 
         NonnullRefPtr<Database::Database> database;
@@ -497,6 +566,7 @@ private:
         SessionCloseSequence close_sequence { 0 };
         Optional<i64> source_tab_index;
         bool discard { false };
+        RefPtr<SavedSessionValues> extension_values {};
     };
 
     struct PendingWindowClose {
@@ -509,6 +579,7 @@ private:
         bool restore_at_launch { false };
         i64 activation_sequence { 0 };
         Optional<SessionWindowGeometry> geometry;
+        RefPtr<SavedSessionValues> extension_values {};
     };
 
     // Owns in-memory membership, ordering, and dirty state.

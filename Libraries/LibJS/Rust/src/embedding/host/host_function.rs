@@ -15,7 +15,6 @@
 )]
 
 use core::ffi::c_void;
-use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16FlyString;
@@ -23,7 +22,7 @@ use libgc_api::Trace;
 
 use crate::embedding::abi_types::{completion_from_abi, object_into_abi, vm_into_abi};
 use crate::embedding::host::class_table::{
-    copy_host_class_flags_into_object, lend_object_to_hook, object_completion_from_hook,
+    add_host_class_flags_to_object, lend_object_to_hook, object_completion_from_hook, object_flags_of_host_class,
 };
 use crate::embedding::host::registry::runtime_class_and_allocator_of_host_class;
 use crate::gc::class::{Class, Finalize, cast_ref, define_cell};
@@ -82,14 +81,6 @@ impl Finalize for HostFunction {
             // SAFETY: The hook takes a dying function of its class, which stays intact while it runs.
             unsafe { finalize(lend_object_to_hook(self)) };
         }
-    }
-}
-
-impl Deref for HostFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
     }
 }
 
@@ -183,7 +174,7 @@ impl HostFunction {
         let (class, allocator) = runtime_class_and_allocator_of_host_class(vm, table, JS_HOST_CLASS_FUNCTION);
         let prototype = prototype.unwrap_or_else(|| realm.function_prototype());
         let base = NativeFunction::new_with_prototype(vm, class, realm, prototype, Some(name));
-        copy_host_class_flags_into_object(vm, table, &base);
+        add_host_class_flags_to_object(vm, object_flags_of_host_class(table), &base);
         let function = HostFunction {
             base,
             host_class: table,

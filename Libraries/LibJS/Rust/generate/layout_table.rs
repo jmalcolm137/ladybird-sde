@@ -8,15 +8,18 @@
 //! out as a static assertion that the crate compiles, since the offsets are computed here with stand-ins for the types
 //! outside the layout module.
 
+use core::cell::Cell;
 use std::fmt::Write;
 
 use crate::layout::accessor::*;
 use crate::layout::buffer::*;
+use crate::layout::cell::Gc;
 use crate::layout::environment::*;
 use crate::layout::executable::*;
 use crate::layout::execution_context::*;
 use crate::layout::feedback::*;
 use crate::layout::function_object::*;
+use crate::layout::member::{Member, NullableMember, RecordedCell, ValueStorageSlot};
 use crate::layout::object::*;
 use crate::layout::primitive_string::*;
 use crate::layout::property_lookup_cache::*;
@@ -24,9 +27,10 @@ use crate::layout::realm::*;
 use crate::layout::shape::*;
 use crate::layout::value::*;
 use crate::layout::vm::*;
-use crate::layout_forward::Utf16StringDataHeader;
+use crate::layout_forward::{OwnedSlot, Utf16StringDataHeader};
 use libjs_abi::direct_getter::{DirectGetter, FieldKind};
-use libjs_abi::{PutKind, register, value as nan_box};
+use libjs_abi::feedback::arith_feedback;
+use libjs_abi::{INLINED_CALL_SITE_BIT, PutKind, register, value as nan_box};
 
 /// The imports the static assertions need to name the same types as the table.
 const STATIC_ASSERTIONS_PREAMBLE: &str = "\
@@ -84,26 +88,29 @@ impl LayoutWriter {
         let _ = writeln!(self.text, "const {name} = 0x{value:X}");
     }
 
-    fn field(&mut self, field: &str, flap_type: &str, offset: &str, storage: &str, representation: &str) {
-        let _ = writeln!(
-            self.text,
-            "field {field} {flap_type} {offset} {storage} {representation}"
-        );
-    }
-
-    fn paired_field(
+    #[allow(clippy::too_many_arguments)]
+    fn field(
         &mut self,
         field: &str,
         flap_type: &str,
         offset: &str,
         storage: &str,
         representation: &str,
-        pair: &str,
+        pair: Option<&str>,
+        recorded: bool,
     ) {
-        let _ = writeln!(
+        let _ = write!(
             self.text,
-            "field {field} {flap_type} {offset} {storage} {representation} {pair}"
+            "field {field} {flap_type} {offset} {storage} {representation}"
         );
+        if let Some(pair) = pair {
+            let _ = write!(self.text, " {pair}");
+        }
+        // NB: flapc rejects every store into a compressed field.
+        if recorded && representation != "compressed" {
+            self.text.push_str(" recorded");
+        }
+        self.text.push('\n');
     }
 
     fn assert_offset(&mut self, type_path: &str, field_path: &str, offset: usize) {
@@ -118,6 +125,62 @@ impl LayoutWriter {
             self.static_assertions,
             "const _: () = assert!(size_of::<{type_path}>() == {size});"
         );
+    }
+}
+
+/// Tells from the Rust type of a field whether every store into it takes a write barrier. The interpreter may not store
+/// into such a field: flapc rejects it.
+struct FieldStores<F>(core::marker::PhantomData<F>);
+
+fn stores_of_field<T, F>(_: fn(&T) -> &F) -> FieldStores<F> {
+    FieldStores(core::marker::PhantomData)
+}
+
+/// The answer for the types that record nothing. A type that is in neither list has no `are_recorded()`, and does not
+/// compile as the type of a field.
+trait PlainFieldStores {
+    fn are_recorded(&self) -> bool {
+        false
+    }
+}
+
+// NB: A type that wraps one of the recorded types below must not be here.
+impl<T> PlainFieldStores for FieldStores<Cell<T>> {}
+impl<T> PlainFieldStores for FieldStores<Option<Gc<T>>> {}
+impl<T> PlainFieldStores for FieldStores<&T> {}
+impl<T> PlainFieldStores for FieldStores<*const T> {}
+impl<T> PlainFieldStores for FieldStores<BlockSlice<T>> {}
+
+macro_rules! plain_field_types {
+    ($($type:ty),+) => {
+        $(impl PlainFieldStores for FieldStores<$type> {})+
+    };
+}
+
+plain_field_types!(u8, u16, u32, u64, FieldKind, PropertyLookupCacheEntryType);
+
+macro_rules! recorded_field_types {
+    ($($type:ident),+) => {
+        $(impl<T> FieldStores<$type<T>> {
+            fn are_recorded(&self) -> bool {
+                true
+            }
+        })+
+    };
+}
+
+recorded_field_types!(Member, NullableMember, OwnedSlot, RecordedCell);
+
+impl FieldStores<ScriptOrModuleSlot> {
+    fn are_recorded(&self) -> bool {
+        true
+    }
+}
+
+#[allow(dead_code, reason = "the interpreter reads no field of this type yet")]
+impl FieldStores<ValueStorageSlot> {
+    fn are_recorded(&self) -> bool {
+        true
     }
 }
 
@@ -153,7 +216,8 @@ macro_rules! field {
             $field
         );
         offset!($writer, $name, $type, $($member).+);
-        $writer.field($field, $flap_type, $name, $storage, $representation);
+        let recorded = stores_of_field(|object: &$type| &object.$($member).+).are_recorded();
+        $writer.field($field, $flap_type, $name, $storage, $representation, None, recorded);
     }};
     ($writer:expr, $name:literal, $field:literal, $flap_type:literal, $type:path, $member:ident, $size:expr, $storage:literal, $representation:literal, $pair:literal) => {{
         assert_eq!(
@@ -163,7 +227,8 @@ macro_rules! field {
             $field
         );
         offset!($writer, $name, $type, $member);
-        $writer.paired_field($field, $flap_type, $name, $storage, $representation, $pair);
+        let recorded = stores_of_field(|object: &$type| &object.$member).are_recorded();
+        $writer.field($field, $flap_type, $name, $storage, $representation, Some($pair), recorded);
     }};
 }
 
@@ -204,10 +269,11 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("DIRECT_GETTER_RECEIVER_MASK", object_flag::IS_PLATFORM_OBJECT | object_flag::IS_FUNCTION | object_flag::HAS_MAGICAL_LENGTH_PROPERTY);
     w.constant("OBJECT_FLAG_IS_GLOBAL_OBJECT", object_flag::IS_GLOBAL_OBJECT);
     w.constant("OBJECT_FLAG_IS_HTMLDDA", object_flag::IS_HTMLDDA);
+    w.constant("OBJECT_FLAG_HAS_PROPERTIES_BEYOND_SHAPE", object_flag::HAS_PROPERTIES_BEYOND_SHAPE);
 
     w.section("Shape layout");
     field!(w, "SHAPE_REALM", "Shape.realm", "Realm", Shape, realm, 4, "nonnull", "compressed");
-    offset!(w, "SHAPE_PROTOTYPE", Shape, prototype);
+    field!(w, "SHAPE_PROTOTYPE", "Shape.prototype", "Object", Shape, prototype, 4, "nullable", "compressed");
     field!(w, "SHAPE_DICTIONARY_GENERATION", "Shape.dictionary_generation", "u32", Shape, dictionary_generation, 4, "nullable", "scalar");
     w.constant("SHAPE_SIZE", size_of::<Shape>());
 
@@ -216,16 +282,16 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.hex_constant("PROPERTY_LOOKUP_CACHE_DATA_POINTER_MASK", !(PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK as u64));
     w.constant("PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK", PROPERTY_LOOKUP_CACHE_DATA_TAG_MASK);
     w.constant("PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG", PROPERTY_LOOKUP_CACHE_POLYMORPHIC_DATA_TAG);
-    w.constant("PROPERTY_LOOKUP_CACHE_KEYED_GENERIC", PROPERTY_LOOKUP_CACHE_KEYED_GENERIC_DATA);
     size!(w, "PROPERTY_LOOKUP_CACHE_SIZE", PropertyLookupCache);
 
     w.section("PropertyLookupCache::Entry layout");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_TYPE", "PropertyLookupCache.entry_type", "u32", PropertyLookupCacheEntry, entry_type, 4, "nullable", "scalar");
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_ADD_OWN_PROPERTY", PropertyLookupCacheEntryType::AddOwnProperty as u32);
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY", PropertyLookupCacheEntryType::GetMissingProperty as u32);
-    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_DICTIONARY_GENERATION", "PropertyLookupCache.shape_dictionary_generation", "u32", PropertyLookupCacheEntry, shape_dictionary_generation, 4, "nullable", "scalar", "cache_details");
+    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_WRITES_DATA_PROPERTY", "PropertyLookupCache.writes_data_property", "bool", PropertyLookupCacheEntry, writes_data_property, 1, "nullable", "scalar");
+    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_BASE_IS_OBJECT", "PropertyLookupCache.base_is_object", "bool", PropertyLookupCacheEntry, base_is_object, 1, "nullable", "scalar");
     offset!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_NEW_SHAPE", PropertyLookupCacheEntry, new_shape);
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_SHAPE", "PropertyLookupCache.shape", "Shape", PropertyLookupCacheEntry, shape, 8, "nullable", "cell", "cache_target");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROTOTYPE", "PropertyLookupCache.prototype", "Object", PropertyLookupCacheEntry, prototype, 8, "nullable", "cell", "cache_target");
@@ -234,17 +300,6 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_GETTER", "PropertyLookupCache.getter", "FunctionObject", PropertyLookupCacheEntry, getter, 8, "nullable", "cell");
     size!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_SIZE", PropertyLookupCacheEntry);
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_OWN_PROPERTY", PropertyLookupCacheEntryType::GetOwnProperty as u32);
-
-    w.section("KeyedPropertyLookupCacheEntry layout");
-    field!(w, "KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_TYPE", "KeyedPropertyLookupCacheEntry.entry_type", "u32", KeyedPropertyLookupCacheEntryLayout, entry_type, 4, "nullable", "scalar");
-    field!(w, "KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "KeyedPropertyLookupCacheEntry.property_offset", "u32", KeyedPropertyLookupCacheEntryLayout, property_offset, 4, "nullable", "scalar");
-    field!(w, "KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_DICTIONARY_GENERATION", "KeyedPropertyLookupCacheEntry.shape_dictionary_generation", "u32", KeyedPropertyLookupCacheEntryLayout, shape_dictionary_generation, 4, "nullable", "scalar");
-    field!(w, "KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_SHAPE", "KeyedPropertyLookupCacheEntry.shape", "Shape", KeyedPropertyLookupCacheEntryLayout, shape, 8, "nullable", "cell");
-    field!(w, "KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_NAME", "KeyedPropertyLookupCacheEntry.property_name", "u64", KeyedPropertyLookupCacheEntryLayout, property_name, 8, "nullable", "scalar");
-    w.constant("KEYED_PROPERTY_LOOKUP_CACHE_ENTRY_SIZE_SHIFT", size_of::<KeyedPropertyLookupCacheEntryLayout>().trailing_zeros());
-    w.constant("KEYED_PROPERTY_LOOKUP_CACHE_INDEX_SHIFT", 32 - KEYED_PROPERTY_LOOKUP_CACHE_INTERPRETER_INDEX_BITS);
-    // NB: As a signed value, which x86-64 multiplies with as an immediate. The low 32 bits of the product are the same.
-    w.constant("KEYED_PROPERTY_LOOKUP_CACHE_HASH_MULTIPLIER", KEYED_PROPERTY_LOOKUP_CACHE_INTERPRETER_HASH_MULTIPLIER as i32);
 
     w.section("ObjectPropertyIteratorCacheData layout");
     offset!(w, "OBJECT_PROPERTY_ITERATOR_CACHE_DATA_PROPERTIES", ObjectPropertyIteratorCacheData, storage);
@@ -291,15 +346,12 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("ARITH_FEEDBACK_BOOLEAN", arith_feedback::BOOLEAN);
     w.constant("ARITH_FEEDBACK_INT32_AND_DOUBLE", arith_feedback::INT32 | arith_feedback::DOUBLE);
     w.constant("ARITH_FEEDBACK_INT32_AND_OTHER", arith_feedback::INT32 | arith_feedback::OTHER);
-    offset!(w, "CALL_FEEDBACK_TARGET", CallFeedback, target);
     offset!(w, "CALL_FEEDBACK_FLAGS", CallFeedback, flags);
-    assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.target), 8);
     assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.flags), 1);
     w.line(&format!(
-        "field CallFeedback.target u64 CALL_FEEDBACK_TARGET nullable scalar stride {}",
+        "field CallFeedback.flags u8 CALL_FEEDBACK_FLAGS nullable scalar stride {}",
         size_of::<CallFeedback>()
     ));
-    w.line("field CallFeedback.flags u8 CALL_FEEDBACK_FLAGS nullable scalar");
     offset!(w, "CALL_FEEDBACK_VALUE_BUCKET", CallFeedback, value_bucket);
     assert_eq!(size_of_field(|feedback: &CallFeedback| &feedback.value_bucket), 2);
     w.line("field CallFeedback.value_bucket u16 CALL_FEEDBACK_VALUE_BUCKET nullable scalar");
@@ -322,12 +374,12 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("KEYED_FEEDBACK_INT32_INDEX_PACKED", keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::PACKED);
     w.constant("KEYED_FEEDBACK_INT32_INDEX_HOLEY", keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::HOLEY);
     w.constant(
-        "KEYED_FEEDBACK_PRIMITIVE_BASE",
-        keyed_feedback_bits::OTHER_KEY | keyed_feedback_bits::OTHER_ELEMENTS,
+        "KEYED_FEEDBACK_INT32_INDEX_HOLE",
+        keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::HOLEY | keyed_feedback_bits::OUT_OF_BOUNDS,
     );
     w.constant(
-        "KEYED_FEEDBACK_MULTIPLE_STRING_KEYS",
-        keyed_feedback_bits::STRING_KEY | keyed_feedback_bits::MULTIPLE_KEYS | keyed_feedback_bits::OTHER_ELEMENTS,
+        "KEYED_FEEDBACK_PRIMITIVE_BASE",
+        keyed_feedback_bits::OTHER_KEY | keyed_feedback_bits::OTHER_ELEMENTS,
     );
     w.constant("KEYED_FEEDBACK_TYPED_ARRAY_SHIFT", keyed_feedback_bits::TYPED_ARRAY_SHIFT);
 
@@ -385,6 +437,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "REALM_GLOBAL_ENVIRONMENT", "Realm.global_environment", "GlobalEnvironment", Realm, global_environment, 8, "nonnull", "cell");
     field!(w, "REALM_GLOBAL_OBJECT", "Realm.global_object", "Object", Realm, global_object, 8, "nullable", "cell", "global_state");
     field!(w, "REALM_GLOBAL_DECLARATIVE_ENVIRONMENT", "Realm.global_declarative_environment", "DeclarativeEnvironment", Realm, global_declarative_environment, 8, "nullable", "cell", "global_state");
+    field!(w, "REALM_STRING_PROTOTYPE", "Realm.string_prototype", "Object", Realm, string_prototype, 8, "nullable", "cell");
     field!(w, "REALM_ARRAY_ITERATOR_RETURN_WATCHPOINT_SET", "Realm.array_iterator_return_watchpoint_set", "WatchpointSet", Realm, array_iterator_return_watchpoint_set, 8, "nullable", "cell");
 
     w.section("VM layout");
@@ -397,7 +450,6 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "VM_CARD_TABLE", VmHead, card_table);
     offset!(w, "VM_NATIVE_FUNCTION_TABLE_DATA", VmHead, native_function_table_data);
     offset!(w, "VM_BREAKPOINT_CONTROLLER", VmHead, debugger);
-    field!(w, "VM_KEYED_PROPERTY_LOOKUP_CACHE_ENTRIES", "VM.keyed_property_lookup_cache_entries", "u64", VmHead, keyed_property_lookup_cache_entries, 8, "nonnull", "scalar");
     w.line("field VM.primitive_storage_cage_base u64 VM_PRIMITIVE_STORAGE_CAGE_BASE nonnull scalar");
     w.line("field VM.heap_region_base u64 VM_HEAP_REGION_BASE nonnull scalar");
     w.line("field VM.card_table u64 VM_CARD_TABLE nonnull scalar");
@@ -407,6 +459,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "VM_CURRENT_REALM", "VM.current_realm", "Realm", VmHead, current_realm, 8, "nullable", "cell");
     field!(w, "VM_UTF16_STATIC_STRING_DATA", "VM.utf16_static_string_data", "u64", VmHead, utf16_static_string_data, 8, "nonnull", "scalar");
     w.constant("DISPATCH_TABLE_INDEX_MASK", DISPATCH_TABLE_INDEX_MASK);
+    w.constant("INLINED_CALL_SITE_BIT", INLINED_CALL_SITE_BIT);
     offset!(w, "VM_INTERPRETER_STACK_TOP", VmHead, interpreter_stack.top);
     offset!(w, "VM_INTERPRETER_STACK_LIMIT", VmHead, interpreter_stack.limit);
     offset!(w, "VM_INTERPRETER_STACK_NEXT_FRAME_ID", VmHead, interpreter_stack.next_frame_id);
@@ -454,9 +507,11 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.section("CallCache layout");
     offset!(w, "CALL_CACHE_CALLEE", CallCache, callee);
     offset!(w, "CALL_CACHE_TARGET", CallCache, target);
+    offset!(w, "CALL_CACHE_FIRST_CALLEE", CallCache, first_callee);
     size!(w, "CALL_CACHE_SIZE", CallCache);
     w.line("field CallCache.callee u64 CALL_CACHE_CALLEE nullable scalar");
     w.line("field CallCache.target u64 CALL_CACHE_TARGET nullable scalar");
+    w.line("field CallCache.first_callee u64 CALL_CACHE_FIRST_CALLEE nullable scalar");
     w.constant("CALL_CACHE_TARGET_TAG_MASK", CALL_CACHE_TARGET_TAG_MASK);
     w.constant("CALL_CACHE_TARGET_NATIVE_FUNCTION", CALL_CACHE_TARGET_NATIVE_FUNCTION);
     w.constant("CALL_CACHE_TARGET_INDEX_SHIFT", CALL_CACHE_TARGET_INDEX_SHIFT);
@@ -484,8 +539,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_DICTIONARY_GENERATION", GlobalVariableCache, entry.shape_dictionary_generation);
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_SHAPE", GlobalVariableCache, entry.shape);
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_WRITES_DATA_PROPERTY", GlobalVariableCache, entry.writes_data_property);
-    w.line("field GlobalVariableCache.property_offset u32 GLOBAL_VARIABLE_CACHE_ENTRY_PROPERTY_OFFSET nullable scalar global_cache_details stride GLOBAL_VARIABLE_CACHE_SIZE");
     w.line("field GlobalVariableCache.shape_dictionary_generation u32 GLOBAL_VARIABLE_CACHE_ENTRY_DICTIONARY_GENERATION nullable scalar global_cache_details");
+    w.line("field GlobalVariableCache.property_offset u32 GLOBAL_VARIABLE_CACHE_ENTRY_PROPERTY_OFFSET nullable scalar global_cache_details stride GLOBAL_VARIABLE_CACHE_SIZE");
     w.line("field GlobalVariableCache.shape Shape GLOBAL_VARIABLE_CACHE_ENTRY_SHAPE nullable cell");
     w.line("field GlobalVariableCache.writes_data_property bool GLOBAL_VARIABLE_CACHE_ENTRY_WRITES_DATA_PROPERTY nullable scalar");
     w.line("field GlobalVariableCache.environment_serial_number u64 GLOBAL_VARIABLE_CACHE_ENVIRONMENT_SERIAL nullable scalar");
@@ -525,9 +580,9 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("ECMAScriptFunctionObject layout");
     w.constant("ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA", ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA_OFFSET);
-    w.field("ECMAScriptFunctionObject.shared_data", "SharedFunctionInstanceData", "ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA", "nonnull", "compressed");
+    w.field("ECMAScriptFunctionObject.shared_data", "SharedFunctionInstanceData", "ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA", "nonnull", "compressed", None, true);
     w.constant("ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT", ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT_OFFSET);
-    w.field("ECMAScriptFunctionObject.environment", "Environment", "ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT", "nullable", "compressed");
+    w.field("ECMAScriptFunctionObject.environment", "Environment", "ECMASCRIPT_FUNCTION_OBJECT_ENVIRONMENT", "nullable", "compressed", None, true);
     field!(w, "ECMASCRIPT_FUNCTION_OBJECT_PRIVATE_ENVIRONMENT", "ECMAScriptFunctionObject.private_environment", "PrivateEnvironment", EcmascriptFunctionObjectWithRareData, private_environment, 4, "nullable", "compressed");
     w.constant("ECMASCRIPT_FUNCTION_FLAG_HAS_RARE_DATA", ecmascript_function_flags::HAS_RARE_DATA);
 
@@ -557,22 +612,26 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("PRIMITIVE_STRING_DEFERRED_KIND_MASK", DEFERRED_KIND_MASK);
     w.constant("PRIMITIVE_STRING_INTERNED_FLAG", INTERNED_FLAG);
 
-    // A short AK string is stored inline in the string's word: a tag byte holding the flag and the byte count, then
-    // the bytes themselves. That puts the tag in the word's lowest byte on the little-endian targets the
-    // interpreter supports.
+    // A short AK string holds its length and width in the low byte. On our little-endian targets
+    // the first byte follows the tag directly, while UTF-16 starts at the next aligned u16.
     w.section("Utf16String layout");
     w.constant("UTF16_SHORT_STRING_FLAG", 1);
-    // The tag byte of a static string has this flag too, which no short string has: its byte count is 7 at most.
+    // Only static strings have the high bit of the tag set.
     w.constant("UTF16_STATIC_STRING_FLAG", 0x80);
     // Above its tag byte, the word of a static string holds the offset of its data in the table of static strings,
     // in 8-byte words (see ak::STATIC_STRING_OFFSET_SHIFT).
     w.constant("UTF16_STATIC_STRING_OFFSET_SHIFT", 8);
-    w.constant("UTF16_SHORT_STRING_BYTE_COUNT_SHIFT_COUNT", 2);
-    w.constant("UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG", 0);
+    w.constant("UTF16_SHORT_STRING_LENGTH_SHIFT", 2);
+    w.constant("UTF16_SHORT_STRING_LENGTH_MASK", 0x1c);
+    w.constant("UTF16_SHORT_STRING_HAS_UTF16_STORAGE", 0x40);
+    w.constant("UTF16_SHORT_STRING_TAG", 0);
     w.constant("UTF16_SHORT_STRING_STORAGE", 1);
-    w.constant("PRIMITIVE_STRING_UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG", utf16_string_offset);
+    w.constant("UTF16_SHORT_UTF16_STORAGE", 2);
+    w.constant("PRIMITIVE_STRING_UTF16_SHORT_STRING_TAG", utf16_string_offset);
     w.constant("PRIMITIVE_STRING_UTF16_SHORT_STRING_STORAGE", utf16_string_offset + 1);
-    w.line("field PrimitiveString.utf16_short_string_byte_count_and_flag u8 PRIMITIVE_STRING_UTF16_SHORT_STRING_BYTE_COUNT_AND_FLAG nullable scalar");
+    w.constant("PRIMITIVE_STRING_UTF16_SHORT_UTF16_STORAGE", utf16_string_offset + 2);
+    w.line("field PrimitiveString.utf16_short_string_tag u8 PRIMITIVE_STRING_UTF16_SHORT_STRING_TAG nullable scalar");
+    w.line("field PrimitiveString.utf16_short_utf16_storage Sequence<u16> PRIMITIVE_STRING_UTF16_SHORT_UTF16_STORAGE embedded scalar");
     w.line("field PrimitiveString.utf16_short_string_storage Sequence<u8> PRIMITIVE_STRING_UTF16_SHORT_STRING_STORAGE embedded scalar");
 
     w.section("Utf16StringData layout");
@@ -609,22 +668,14 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("TypedArrayBase layout");
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, array_length);
-    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, byte_offset);
+    field!(w, "TYPED_ARRAY_INDEXABLE_LENGTH", "Object.typed_array_indexable_length", "u32", TypedArrayBase, window.indexable_length, 4, "nullable", "scalar");
+    offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
     field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
-    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, cached_data_offset, 8, "nullable", "scalar");
-    w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
+    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, window.cached_data_offset, 8, "nullable", "scalar");
     w.hex_constant("HEAP_REGION_OFFSET_MASK", configuration.heap_region_offset_mask);
     let card_shift = 9;
     w.constant("CARD_SHIFT", card_shift);
     let _ = writeln!(w.static_assertions, "const _: () = assert!(libgc_api::layout::CARD_SHIFT == {card_shift});");
-
-    w.section("ByteLength layout");
-    w.constant("BYTE_LENGTH_LENGTH_INDEX", BYTE_LENGTH_LENGTH_INDEX);
-    size!(w, "BYTE_LENGTH_SIZE", ByteLengthSlot);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, array_length.length);
-    w.line("field Object.typed_array_array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, array_length.alternative_index);
 
     w.section("TypedArrayBase::Kind values");
     w.constant("TYPED_ARRAY_KIND_UINT8", typed_array_kind::UINT8);

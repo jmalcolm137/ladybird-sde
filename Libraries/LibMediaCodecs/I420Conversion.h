@@ -6,35 +6,28 @@
 
 #pragma once
 
-#include <AK/Error.h>
-#include <AK/Span.h>
-#include <LibGfx/YUVData.h>
-#include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
+#include <AK/Types.h>
+#include <LibGfx/Size.h>
 #include <LibMediaCodecs/Export.h>
-#include <LibMediaCodecs/VideoFrameMetadata.h>
 
 // Writing pictures as a plane of luma and two planes of chroma at half its resolution each way, with 8 bits per sample
-// and rows without padding (I420). This is what video encoders take, and what cameras give or come close to giving.
+// (I420). This is what video encoders take.
 
 namespace Media {
 
-// What the conversions below make of pixels in sRGB.
-inline constexpr CodingIndependentCodePoints SRGB_AS_BT601_LIMITED_RANGE {
-    ColorPrimaries::BT709,
-    TransferCharacteristics::SRGB,
-    MatrixCoefficients::BT601,
-    VideoFullRangeFlag::Studio,
+struct PlaneToFill {
+    u8* samples { nullptr };
+    size_t bytes_per_row { 0 };
 };
 
-MEDIACODECS_API VideoFrameMetadata i420_frame_metadata(Gfx::IntSize, CodingIndependentCodePoints const&);
+struct I420PlanesToFill {
+    PlaneToFill y;
+    PlaneToFill u;
+    PlaneToFill v;
+};
 
-// From rows of pixels that are each a byte of blue, green, red and alpha, into planes of the same size. The alpha is
-// taken to have been multiplied into the colors already, which leaves the picture as it looks on black.
-MEDIACODECS_API ErrorOr<void> write_bgra_as_i420(ReadonlyBytes pixels, size_t bytes_per_row, Gfx::YUVData& destination);
-// The same, with the red first and the blue third.
-MEDIACODECS_API ErrorOr<void> write_rgba_as_i420(ReadonlyBytes pixels, size_t bytes_per_row, Gfx::YUVData& destination);
-
-// Black in limited range.
-MEDIACODECS_API ErrorOr<void> fill_i420_with_black(Gfx::YUVData& destination);
+// From full-range planes of green, blue and red, with a byte per pixel and rows without padding, into limited range by
+// the BT.601 matrix.
+MEDIACODECS_API void write_rgb_planes_as_i420(Gfx::IntSize, u8 const* green, u8 const* blue, u8 const* red, I420PlanesToFill const&);
 
 }

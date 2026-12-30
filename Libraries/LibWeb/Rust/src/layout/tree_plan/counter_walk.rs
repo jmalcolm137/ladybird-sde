@@ -252,7 +252,7 @@ pub(crate) struct ResolvedCounters {
 struct Level {
     /// The set of the owner.
     set: WalkSet,
-    /// The counters the siblings before the next child instantiated, whose names `set` lacks.
+    /// The counters the siblings before the next child instantiated which `set` does not hide from it.
     layer: Vec<WalkCounter>,
     /// The set including the siblings' counters, cached only for a nonempty layer.
     inherited: WalkSet,
@@ -617,12 +617,7 @@ impl<'a> CounterWalk<'a> {
         for (id, value) in created {
             self.record(TapeEntry::Create { id, value });
         }
-        // NB: A pseudo-element has no children of its own.
-        let last = if owner.generated_for == 0 {
-            crate::layout::counters::last_owner_in_tree_order_within(arena, engine, owner.element)
-        } else {
-            owner
-        };
+        let last = crate::layout::counters::last_owner_in_tree_order_within(arena, engine, owner);
         let values = sets.retained_counters_of(engine, last);
         for walked in counters_of(&following) {
             if let Some(counter) = values
@@ -913,6 +908,8 @@ impl CounterPlan {
     pub(crate) fn replay<'a>(&mut self, plan_for_job: impl Fn(usize) -> Option<&'a CounterPlan>) {
         let mut values: crate::css::style::fast_hash::FastMap<u32, Value> = Default::default();
         self.entry_values = vec![0; self.entries.len()];
+        // The common case is one value per snapshot, with more for nested counters and job boundaries.
+        self.replayed_values.reserve_exact(self.snapshots.len());
         for root in 0..self.roots.len() {
             values.clear();
             let entries = self.roots[root].entries.clone();

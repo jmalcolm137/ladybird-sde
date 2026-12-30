@@ -18,6 +18,7 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FetchController.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
@@ -27,7 +28,7 @@ namespace WebView::ExtensionIdentity {
 struct Flow {
     RefPtr<WebContentPage> page;
     Web::HTML::CrossProcessId document_id;
-    u64 request_id;
+    ExtensionAPIReply reply;
     String extension_uuid;
     String redirect;
     Optional<u64> view_id;
@@ -39,7 +40,7 @@ struct Flow {
     {
         auto recipient = exchange(page, nullptr);
         if (recipient && recipient->is_open())
-            recipient->async_deliver_extension_api_response(document_id, {}, request_id, move(error), move(result));
+            reply(move(error), move(result));
     }
 
     void close()
@@ -155,11 +156,11 @@ static NonnullRefPtr<FetchController> start_silent_flow(u64 id, URL::URL url)
     return WebView::fetch(session, request, move(loader), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed, move(algorithms));
 }
 
-void launch(Extension const& extension, WebContentPage& page, Web::HTML::CrossProcessId document_id, u64 request_id, Optional<ViewImplementation&> opener, String const& details)
+void launch(Extension const& extension, WebContentPage& page, Web::HTML::CrossProcessId document_id, ExtensionAPIReply reply, Optional<ViewImplementation&> opener, String const& details)
 {
     auto options = MUST(JsonValue::from_string(details)).as_object();
     auto url = URL::Parser::basic_parse(*options.get_string("url"sv)).release_value();
-    Flow flow { &page, document_id, request_id, extension.uuid(), *options.get_string("redirect"sv), {}, {}, {} };
+    Flow flow { &page, document_id, move(reply), extension.uuid(), *options.get_string("redirect"sv), {}, {}, {} };
     if (is_redirect_endpoint(url)) {
         flow.answer("details.url is invalid"_string);
         return;
@@ -223,9 +224,10 @@ void page_did_close(WebContentPage& page)
     detach_caller([&](Flow const& flow) { return flow.page == &page; });
 }
 
-void document_did_go_away(Web::HTML::CrossProcessId document_id)
+void document_did_go_away(WebContentPage const& page, Web::HTML::CrossProcessId document_id)
 {
-    detach_caller([&](Flow const& flow) { return flow.document_id == document_id; });
+    detach_caller([&](Flow const& flow) { return flow.page == &page && flow.document_id == document_id; });
+    ExtensionWebRequests::documents_may_have_gone_away();
 }
 
 void cancel_for_extension(String const& uuid)

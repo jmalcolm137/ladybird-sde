@@ -5,7 +5,6 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -13,6 +12,7 @@ use libgc_api::Trace;
 use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::runtime::abstract_operations::OptionType;
 use crate::runtime::common_property_names::NAMES;
@@ -42,7 +42,7 @@ pub struct Collator {
     ignore_punctuation: Cell<bool>, // [[IgnorePunctuation]]
     #[gc(untraced)]
     numeric: Cell<bool>, // [[Numeric]]
-    bound_compare: Cell<Option<Gc<CollatorCompareFunction>>>, // [[BoundCompare]]
+    bound_compare: RecordedCell<Option<Gc<CollatorCompareFunction>>>, // [[BoundCompare]]
 
     // Non-standard. Stores the ICU collator for the Intl object's collation options.
     #[gc(untraced)]
@@ -56,14 +56,6 @@ define_cell!(
     finalize: finalize,
     external_memory_size: external_memory_size
 );
-
-impl Deref for Collator {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Finalize for Collator {
     fn finalize(&self) {
@@ -97,7 +89,7 @@ impl Collator {
             collation: RefCell::default(),
             ignore_punctuation: Cell::new(false),
             numeric: Cell::new(false),
-            bound_compare: Cell::new(None),
+            bound_compare: RecordedCell::new(None),
             collator: RefCell::new(None),
         }
     }
@@ -190,6 +182,9 @@ impl Collator {
 
     pub fn set_collator(&self, vm: &Vm, collator: unicode::Collator) {
         vm.heap().did_allocate_external_memory(collator.memory_size());
+        // NB: LibGC keeps the external memory sizes of old cells until their cards get dirty.
+        // SAFETY: The cell is live and of the heap of this thread.
+        unsafe { libgc_api::member::remember(self) };
         self.collator.replace(Some(collator));
     }
 }

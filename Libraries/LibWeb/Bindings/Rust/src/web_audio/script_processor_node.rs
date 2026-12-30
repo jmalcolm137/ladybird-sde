@@ -16,24 +16,24 @@ use ak::Utf16String;
 use libjs_rust::api::Trace;
 use libjs_rust::api::Vm;
 use libjs_rust::api::{EmbedderCell, GcWeak};
-use libweb_rust::web_audio::rendering::script_processor_pipe::{
+use libweb_webaudio::rendering::script_processor_pipe::{
     ScriptProcessorPipe, ScriptProcessorPipeClient, ScriptProcessorPipeConfig,
 };
-use libweb_rust::web_audio::rendering::script_processor_render_node::create_script_processor_render_node;
+use libweb_webaudio::rendering::script_processor_render_node::create_script_processor_render_node;
 
 use super::audio_buffer::AudioBuffer;
 use super::audio_node::{AnyAudioNode, AudioNode, ChannelCountMode};
 use super::audio_processing_event::AudioProcessingEvent;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::event::{Event, EventInit};
 
 // https://webaudio.github.io/web-audio-api/#ScriptProcessorNode
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct ScriptProcessorNode {
     node: AudioNode,
     #[gc(untraced)]
@@ -43,11 +43,7 @@ pub(crate) struct ScriptProcessorNode {
     number_of_output_channels: u8,
 }
 
-impl Inherits<AudioNode> for ScriptProcessorNode {
-    fn parent(&self) -> &AudioNode {
-        &self.node
-    }
-}
+inherits!(ScriptProcessorNode, AudioNode, node);
 
 impl Wrappable for ScriptProcessorNode {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
@@ -62,12 +58,6 @@ impl Wrappable for ScriptProcessorNode {
             pipe.shut_down();
         }
         node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for ScriptProcessorNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -92,7 +82,7 @@ fn block_count_for_context(context: AnyBaseAudioContext, buffer_size: usize) -> 
         return 2;
     }
     let quantum_size = BaseAudioContext::RENDER_QUANTUM_SIZE as usize;
-    let sizing = libweb_rust::web_audio::rendering::audio_worklet_pipe::ring_sizing_for_device_latency(
+    let sizing = libweb_webaudio::rendering::audio_worklet_pipe::ring_sizing_for_device_latency(
         100,
         context.sample_rate_value(),
         quantum_size,
@@ -194,11 +184,8 @@ impl ScriptProcessorNode {
             (start_frame + (config.block_count * config.buffer_size) as u64) as f64 / f64::from(sample_rate);
         let realm = self.node.context_value().realm();
         with_temporary_execution_context_and_callbacks(realm, || {
-            let event = Event::new::<AudioProcessingEvent>(
-                realm,
-                &Utf16String::from_ascii(b"audioprocess"),
-                &EventInit::default(),
-            );
+            let event =
+                Event::new::<AudioProcessingEvent>(&Utf16String::from_ascii(b"audioprocess"), &EventInit::default());
             let event = AudioProcessingEvent::create(vm, event, playback_time, input_buffer, output_buffer);
             self.node.event_target().dispatch_event(event);
         });
@@ -232,30 +219,22 @@ impl ScriptProcessorNode {
         // It is invalid for both numberOfInputChannels and numberOfOutputChannels to be zero. In this case an
         // IndexSizeError MUST be thrown.
         if number_of_input_channels == 0 && number_of_output_channels == 0 {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(
-                    b"Number of input and output channels cannot both be zero in a ScriptProcessorNode",
-                ),
+                "Number of input and output channels cannot both be zero in a ScriptProcessorNode",
             ));
         }
 
         // This parameter determines the number of channels for this node’s input. The default value is 2. Values of up to
         // 32 must be supported. A NotSupportedError must be thrown if the number of channels is not supported.
         if number_of_input_channels > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"Invalid number of input channels"),
-            ));
+            return Err(Exception::dom("NotSupportedError", "Invalid number of input channels"));
         }
 
         // This parameter determines the number of channels for this node’s output. The default value is 2. Values of up to
         // 32 must be supported. A NotSupportedError must be thrown if the number of channels is not supported.
         if number_of_output_channels > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"Invalid number of output channels"),
-            ));
+            return Err(Exception::dom("NotSupportedError", "Invalid number of output channels"));
         }
 
         // The size of the buffer (in sample-frames) which needs to be processed each time audioprocess is fired. Legal
@@ -265,9 +244,9 @@ impl ScriptProcessorNode {
         // If the value of this parameter is not one of the allowed power-of-2 values listed above, an IndexSizeError MUST
         // be thrown.
         if !matches!(buffer_size, 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "IndexSizeError",
-                Utf16String::from_ascii(b"Unsupported buffer size for a ScriptProcessorNode"),
+                "Unsupported buffer size for a ScriptProcessorNode",
             ));
         }
         Ok(())
@@ -289,9 +268,9 @@ impl ScriptProcessorNode {
     pub(crate) fn set_channel_count_override(&self, _: &BrandedCallContext<'_>, _: u32) -> WebIdlResult<()> {
         // ScriptProcessorNode: The channel count cannot be changed, and an NotSupportedError exception MUST be thrown for
         // any attempt to change the value.
-        Err(Exception::Dom(
+        Err(Exception::dom(
             "InvalidStateError",
-            Utf16String::from_ascii(b"Cannot modify channel count in a ScriptProcessorNode"),
+            "Cannot modify channel count in a ScriptProcessorNode",
         ))
     }
 
@@ -304,9 +283,9 @@ impl ScriptProcessorNode {
         // ScriptProcessorNode: The channel count mode cannot be changed from "explicit" and an NotSupportedError exception
         // MUST be thrown for any attempt to change the value.
         if channel_count_mode != ChannelCountMode::Explicit {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"Channel count mode must be 'explicit'"),
+                "Channel count mode must be 'explicit'",
             ));
         }
 

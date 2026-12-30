@@ -7,6 +7,7 @@
 #include <LibCore/ForeignCallbackContext.h>
 #include <LibMediaCodecs/DecoderFFI.h>
 #include <LibMediaCodecs/FFmpeg/BundledFFmpeg.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegAudioEncoder.h>
 #include <LibMediaCodecs/FFmpeg/FFmpegVideoEncoder.h>
 
 static_assert(sizeof(LadybirdMediaBytes) == 16);
@@ -161,6 +162,37 @@ u32 ladybird_media_video_frame_pool_held_slot_count(VideoFramePool const* pool)
     return pool->held_slot_count();
 }
 
+DecoderError* ladybird_media_audio_encoder_create(CodecID codec_id, Audio::SampleSpecification const* specification, int bitrate, FFmpeg::FFmpegAudioEncoder** encoder, int* frame_size)
+{
+    auto result = FFmpeg::FFmpegAudioEncoder::try_create(codec_id, *specification, bitrate);
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    *encoder = result.release_value().leak_ptr();
+    *frame_size = (*encoder)->frame_size();
+    return nullptr;
+}
+
+DecoderError* ladybird_media_audio_encoder_encode(FFmpeg::FFmpegAudioEncoder* encoder, AudioBlock const* block, void* context, void (*receive_packet)(void*, LadybirdMediaBytes))
+{
+    auto result = encoder->receive_pcm_data(block->media_time_start(), *block);
+    if (result.is_error())
+        return to_ffi_decoder_error(result.release_error());
+    for (;;) {
+        FFmpeg::FFmpegAudioEncoder::Packet packet;
+        auto received = encoder->write_next_packet(packet);
+        if (received.is_error())
+            return to_ffi_decoder_error(received.release_error());
+        if (!received.value())
+            return nullptr;
+        receive_packet(context, { packet.data.data(), packet.data.size() });
+    }
+}
+
+void ladybird_media_audio_encoder_destroy(FFmpeg::FFmpegAudioEncoder* encoder)
+{
+    delete encoder;
+}
+
 DecoderError* ladybird_media_video_encoder_create(CodecID codec_id, u32 width, u32 height, int bitrate, FFmpeg::FFmpegVideoEncoder** encoder)
 {
     auto result = FFmpeg::FFmpegVideoEncoder::try_create(codec_id, width, height, bitrate);
@@ -170,12 +202,14 @@ DecoderError* ladybird_media_video_encoder_create(CodecID codec_id, u32 width, u
     return nullptr;
 }
 
-DecoderError* ladybird_media_video_encoder_load_picture(FFmpeg::FFmpegVideoEncoder* encoder, i32 width, i32 height, u8 bit_depth, bool subsampled_x, bool subsampled_y, u8 const* planes, size_t size)
+DecoderError* ladybird_media_video_encoder_load_picture(FFmpeg::FFmpegVideoEncoder* encoder, i32 width, i32 height, u8 bit_depth, bool subsampled_x, bool subsampled_y, u8 matrix_coefficients, u8 video_full_range_flag, u8 const* planes, size_t size)
 {
     VideoFrameMetadata metadata;
     metadata.size = { width, height };
     metadata.bit_depth = bit_depth;
     metadata.subsampling = { subsampled_x, subsampled_y };
+    metadata.color_metadata.cicp.set_matrix_coefficients(matrix_coefficients_from_code_point(matrix_coefficients));
+    metadata.color_metadata.cicp.set_video_full_range_flag(video_full_range_flag_from_code_point(video_full_range_flag));
     auto result = encoder->load_picture(metadata, { planes, size });
     if (result.is_error())
         return to_ffi_decoder_error(result.release_error());

@@ -70,6 +70,11 @@ Request::Request(RequestClient& client, u64 request_id, Optional<RequestTransfer
 
 Request::~Request() = default;
 
+RefPtr<RequestClient> Request::client() const
+{
+    return m_client.strong_ref();
+}
+
 int Request::request_server_client_id() const
 {
     return m_client->request_server_client_id();
@@ -340,10 +345,11 @@ void Request::did_finish(Badge<RequestClient>, u64 total_size, RequestTimingInfo
         on_finish(total_size, timing_info, effective_network_error);
 }
 
-void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version)
+void Request::did_receive_headers(Badge<RequestClient>, URL::URL url, NonnullRefPtr<HTTP::HeaderList> response_headers, Optional<u32> response_code, Optional<String> const& reason_phrase, CacheState cache_state, ByteString http_version, bool redirected_by_extension)
 {
     m_response_url = move(url);
     m_http_version = move(http_version);
+    m_redirected_by_extension = redirected_by_extension;
     CallbackScope scope { *this };
     if (on_headers_received)
         on_headers_received(move(response_headers), response_code, reason_phrase, cache_state);

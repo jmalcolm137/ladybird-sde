@@ -7,10 +7,14 @@
 //! The details element, https://html.spec.whatwg.org/multipage/interactive-elements.html#the-details-element
 //!
 //! A details element keeps the slots of its internal shadow tree and its details toggle task tracker in its payload.
-//! C++ builds that shadow tree, styles it, and queues and fires the toggle events, which the steps here reach through
-//! hooks.
+//! C++ builds that shadow tree and styles it, which the steps here reach through hooks.
 
-use core::cell::Cell;
+use crate::css::selector::PseudoElementType;
+use crate::css::style::arrival_walk::note_awaiting_preparation_for_style_computation;
+use crate::dom::entry_node::EntryNode;
+use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
+use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
+use crate::dom::shadow_root::create_user_agent_shadow_root;
 
 use libgc_api::Trace;
 
@@ -24,11 +28,6 @@ use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
-use crate::dom::hooks;
-use crate::dom::hooks::DetailsStep;
-use crate::dom::hooks::ShadowHostPseudoElement;
-use crate::dom::hooks::ToggleTaskTracker;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_core::NodeType;
@@ -42,12 +41,11 @@ use crate::html::html_element::set_attribute_value;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select_rendering::append;
+use crate::html::toggle_task_tracker::{ToggleTaskTracker, queue_a_toggle_event_task};
 use crate::stage::MainThread;
 
-crate::stage::main_thread_ffi_entries!(without_host);
-
 /// The raw word of the interned string of the open attribute of details elements.
-const OPEN: usize = ak::fly_string_raw!("open");
+const OPEN: BorrowedString<'static> = BorrowedString::constant("open");
 
 /// The state of a details element.
 #[derive(Trace)]
@@ -58,15 +56,9 @@ pub struct DetailsCore {
     summary_slot: NodeMember,
     /// The slot of the internal shadow tree that takes the other children of the element.
     descendants_slot: NodeMember,
-    /// The task of the details toggle task tracker, as the id of the task in its task queue, or 0 where the tracker is
-    /// null.
     /// https://html.spec.whatwg.org/multipage/interactive-elements.html#details-toggle-task-tracker
-    #[gc(untraced = "a task id holds no cells")]
-    toggle_task_id: Cell<u64>,
-    /// Whether the old state of the details toggle task tracker is "open", rather than "closed".
-    /// https://html.spec.whatwg.org/multipage/interaction.html#toggle-task-old-state
-    #[gc(untraced = "a flag holds no cells")]
-    toggle_old_state_is_open: Cell<bool>,
+    #[gc(untraced = "a task id and a flag hold no cells")]
+    toggle_task_tracker: ToggleTaskTracker,
 }
 
 impl RustPayload for DetailsCore {
@@ -79,8 +71,7 @@ impl RustPayload for DetailsCore {
             descendants_slot: NodeMember::null(),
             // Every details element has a details toggle task tracker, which is a toggle task tracker or null,
             // initially null.
-            toggle_task_id: Cell::new(0),
-            toggle_old_state_is_open: Cell::new(false),
+            toggle_task_tracker: ToggleTaskTracker::default(),
         }
     }
 }
@@ -109,9 +100,7 @@ fn non_empty_name(main_thread: &MainThread<'_>, details: NodeRef) -> Option<ak::
 
 /// Removes the open attribute on `details`.
 fn remove_open_attribute(main_thread: &mut MainThread<'_>, details: NodeRef) {
-    // SAFETY: The interned local name lives for as long as the program does.
-    let open = unsafe { BorrowedString::from_raw(OPEN) };
-    remove_an_attribute_by_name(main_thread, details, open);
+    remove_an_attribute_by_name(main_thread, details, OPEN);
 }
 
 /// The first element, in tree order, of the details name group that contains `details`, but for `details` itself,
@@ -193,43 +182,17 @@ fn ensure_details_exclusivity_by_closing_the_given_element_if_needed(
 fn queue_a_details_toggle_event_task(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    mut old_state_is_open: bool,
+    old_state_is_open: bool,
     new_state_is_open: bool,
 ) {
-    let core = details_core(&element);
-
-    // 1. If element's details toggle task tracker is not null, then:
-    let task_id = core.toggle_task_id.get();
-    if task_id != 0 {
-        // 1. Set oldState to element's details toggle task tracker's old state.
-        old_state_is_open = core.toggle_old_state_is_open.get();
-
-        // 2. Remove element's details toggle task tracker's task from its task queue.
-        hooks::remove_task(main_thread, task_id);
-
-        // 3. Set element's details toggle task tracker to null.
-        core.toggle_task_id.set(0);
-    }
-
-    // 2. Queue an element task given the DOM manipulation task source and element to run the following steps:
-    //     1. Fire an event named toggle at element, using ToggleEvent, with the oldState attribute initialized to
-    //        oldState and the newState attribute initialized to newState.
-    //     2. Set element's details toggle task tracker to null.
-    // NB: C++ runs the task, whose second step calls rust_html_toggle_task_ran().
-    let task_id = hooks::queue_toggle_event_task(
+    queue_a_toggle_event_task(
         main_thread,
         element,
-        ToggleTaskTracker::Details,
         old_state_is_open,
         new_state_is_open,
         None,
+        |element| &details_core(element).toggle_task_tracker,
     );
-
-    // 3. Set element's details toggle task tracker to a struct with task set to the just-queued task and old state set
-    //    to oldState.
-    let core = details_core(&element);
-    core.toggle_task_id.set(task_id);
-    core.toggle_old_state_is_open.set(old_state_is_open);
 }
 
 /// The attribute change steps of details elements.
@@ -298,7 +261,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     //               steps again. An element in the contents of a template, or in a fragment it never left, has none.
     if inserted_node.shadow_root().is_none() && inserted_node.is_connected() {
         let document = inserted_node.document();
-        let shadow_root = hooks::create_user_agent_shadow_root(main_thread, inserted_node, true);
+        let shadow_root = create_user_agent_shadow_root(main_thread, inserted_node, true);
 
         // - The first child element is a slot that is expected to take the details element's first summary
         //   element child, if any. This element has a single child summary element called the default summary
@@ -315,11 +278,7 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
         //   This element is expected to match the '::details-content' pseudo-element.
         let descendants_slot = element_factory::create_html_element(main_thread, document, CreatedElementName::Slot);
         append(main_thread, shadow_root, descendants_slot);
-        hooks::set_associated_shadow_host_pseudo_element(
-            main_thread,
-            descendants_slot,
-            ShadowHostPseudoElement::DetailsContent,
-        );
+        set_associated_shadow_host_pseudo_element(main_thread, descendants_slot, PseudoElementType::DetailsContent);
 
         let core = details_core(&inserted_node);
         core.summary_slot.set(Some(summary_slot.pointer()));
@@ -334,8 +293,16 @@ pub(crate) fn children_changed_steps(
     details: NodeRef,
     _: ChildrenChangeKind,
     _: Option<NodeRef>,
+    _: Option<NodeRef>,
 ) {
     update_shadow_tree_slots(main_thread, details);
+}
+
+/// Whether `node` is slotted into the second slot of `details`, a details element.
+pub(super) fn is_slotted_into_second_slot(node: NodeRef, details: NodeRef) -> bool {
+    // SAFETY: The element keeps its slot alive.
+    let descendants_slot = unsafe { NodeRef::from_member(&details_core(&details).descendants_slot) };
+    descendants_slot.is_some() && node.assigned_slot() == descendants_slot
 }
 
 /// Assigns the first summary element child of `details` to the summary slot of its internal shadow tree, and its other
@@ -363,8 +330,8 @@ fn update_shadow_tree_slots(main_thread: &mut MainThread<'_>, details: NodeRef) 
     // OPTIMIZATION: The default summary only shows where the element has no summary element child, so it is made only
     //               then, as the element is prepared for style computation. That waits for the parser, which inserts
     //               the element before its children. Once made, the default summary is kept.
-    if summary.is_none() && summary_slot.first_child().is_none() {
-        hooks::details_step(main_thread, details, DetailsStep::DefaultSummaryMayBeNeeded);
+    if summary.is_none() && summary_slot.first_child().is_none() && details.is_connected() {
+        note_awaiting_preparation_for_style_computation(main_thread, details);
     }
 
     // NB: Only the details element's children can be assigned to its slots.
@@ -406,9 +373,8 @@ fn needs_default_summary(details: NodeRef) -> bool {
 ///
 /// The element must be a live details element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_details_create_default_summary_if_needed(details: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, details) = unsafe { main_thread_and_node(details) };
+pub unsafe extern "C" fn rust_html_details_create_default_summary_if_needed(details: EntryNode<'_>) {
+    let (mut main_thread, details) = details.enter();
     if !needs_default_summary(details) {
         return;
     }
@@ -456,9 +422,9 @@ const DEFAULT_SUMMARY_STYLE: &str = r#"
 /// open or closed.
 /// https://html.spec.whatwg.org/multipage/rendering.html#the-details-and-summary-elements:the-details-element-6
 fn update_shadow_tree_style(main_thread: &mut MainThread<'_>, details: NodeRef) {
-    if details.shadow_root().is_none() {
+    let Some(shadow_root) = details.shadow_root() else {
         return;
-    }
+    };
     let is_open = has_open_attribute(main_thread, details);
     // SAFETY: The element keeps its slots alive.
     let descendants_slot = unsafe { NodeRef::from_member(&details_core(&details).descendants_slot) }
@@ -475,16 +441,12 @@ fn update_shadow_tree_style(main_thread: &mut MainThread<'_>, details: NodeRef) 
     set_attribute_value(
         main_thread,
         descendants_slot,
-        ak::fly_string_raw!("style"),
+        const { BorrowedString::constant("style") },
         ak::Utf16String::from_ascii(style.as_bytes()),
     );
-    hooks::details_step(main_thread, details, DetailsStep::ShadowTreeStyleChanged);
-}
-
-/// The second step of the task that a details toggle event task queued, which sets the details toggle task tracker of
-/// `details` to null.
-/// https://html.spec.whatwg.org/multipage/interactive-elements.html#queue-a-details-toggle-event-task
-pub(crate) fn toggle_task_ran(details: NodeRef) {
-    // 2. Set element's details toggle task tracker to null.
-    details_core(&details).toggle_task_id.set(0);
+    set_needs_layout_tree_update(
+        main_thread,
+        shadow_root,
+        LayoutTreeUpdateReason::DetailsElementOpenedOrClosed,
+    );
 }

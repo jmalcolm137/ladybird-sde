@@ -43,6 +43,7 @@ enum class CollectionTrigger : u8 {
     IdlePolicy,
     SteadyBudget,
     AbandonedObjectGraph,
+    EventLoopGap,
     Compaction,
     DeferralEnded,
 };
@@ -202,6 +203,8 @@ public:
     AK::JsonObject census();
 
     void register_sweep_callback(AK::Function<void()>);
+    // The callback runs before every collection that a timer starts, and may allocate.
+    void register_before_timer_collection_callback(AK::Function<void()>);
 
     void register_cell_allocator(Badge<CellAllocator>, CellAllocator&);
 
@@ -227,9 +230,8 @@ public:
 
     void did_sweep_blocks_for_allocation(Badge<CellAllocator>, size_t swept_blocks, i64 duration_ns);
 
-    // A sweep runs the destructors of dead cells between these, see will_allocate().
-    void will_destroy_swept_cell(Badge<CellAllocator>) { ++m_block_sweeps_in_progress; }
-    void did_destroy_swept_cell(Badge<CellAllocator>) { --m_block_sweeps_in_progress; }
+    // Sweeps count themselves here while they run the destructors of dead cells, see will_allocate().
+    size_t& block_sweeps_in_progress(Badge<CellAllocator>) { return m_block_sweeps_in_progress; }
 
     template<typename Callback>
     void for_each_block(Callback callback)
@@ -248,6 +250,9 @@ public:
     WeakImpl* create_weak_impl(void*);
 
     void did_allocate_external_memory(size_t);
+    // Counts the memory towards the next collection like did_allocate_external_memory(), but leaves that collection to
+    // the next allocation, for code that cannot let one happen.
+    void did_allocate_external_memory_without_collecting(size_t);
     void did_free_external_memory(size_t);
 
     // Tells the heap that a large graph of objects, such as a page that went away, has likely just become garbage.
@@ -337,7 +342,9 @@ private:
     void stabilize_for_walk();
 
     void will_allocate(size_t, TriggersCollection = TriggersCollection::Yes);
+    void pace_sweeping_and_schedule_collections(TriggersCollection);
     void update_allocation_rate();
+    void did_start_collection();
     CollectionType collection_type_for_allocation() const;
     size_t old_generation_growth() const;
     double next_growth_factor(size_t live_cell_bytes);
@@ -395,6 +402,8 @@ private:
 
     void start_idle_gc_timer();
     void idle_gc_on_timer();
+    void start_gap_collection_timer();
+    void gap_collection_on_timer();
     void on_abandoned_object_graph_timer();
     void schedule_release_of_abandoned_object_graph_memory();
     void schedule_release_of_allocator_memory();
@@ -403,6 +412,7 @@ private:
         AK_ALLOC_WITH_KMALLOC;
 
         u64 collections { 0 };
+        CollectionTrigger last_trigger { CollectionTrigger::Explicit };
         u64 minor_collections { 0 };
         u64 completed_collections { 0 };
         u64 total_duration_ns { 0 };
@@ -460,6 +470,7 @@ private:
     Vector<AK::Function<void()>> m_post_move_tasks;
     Vector<AK::Function<void()>> m_post_gc_tasks;
     Vector<AK::Function<void()>> m_sweep_callbacks;
+    Vector<AK::Function<void()>> m_before_timer_collection_callbacks;
 
     WeakBlock::List m_usable_weak_blocks;
     WeakBlock::List m_full_weak_blocks;
@@ -467,7 +478,7 @@ private:
     bool m_incremental_sweep_active { false };
     size_t m_blocks_to_sweep { 0 };
     size_t m_blocks_swept { 0 };
-    // How many destructors of swept cells are running, see will_allocate().
+    // How many sweeps are running the destructors of a block's dead cells, see will_allocate().
     size_t m_block_sweeps_in_progress { 0 };
     size_t m_marked_cell_bytes { 0 };
     size_t m_marked_external_bytes { 0 };
@@ -475,6 +486,11 @@ private:
     RefPtr<Core::Timer> m_incremental_sweep_timer;
 
     RefPtr<Core::Timer> m_idle_gc_timer;
+    // Looks for a gap of the event loop to collect in once a share of the allocation budget is used, see
+    // gap_collection_on_timer().
+    RefPtr<Core::Timer> m_gap_collection_timer;
+    u64 m_total_allocated_bytes_at_last_gap_check { 0 };
+    bool m_last_gap_check_was_quiet { false };
     RefPtr<Core::Timer> m_moving_collection_timer;
     // Whether the moving collection timer already let queued events go, see schedule_collection_that_moves_cells().
     bool m_moving_collection_postponed { false };
@@ -498,7 +514,8 @@ private:
     // Whether the idle timer already let queued events go before a collection it decided on, see idle_gc_on_timer().
     bool m_idle_collection_postponed { false };
     bool m_did_abandon_old_subgraph { false };
-    void collect_garbage_from_timer(CollectionTrigger);
+    void collect_garbage_from_timer(CollectionTrigger, CollectionType = CollectionType::CollectGarbage);
+    bool can_collect_only_young_garbage() const;
     enum class AbandonedObjectGraphState : u8 {
         None,
         WaitingToCollect,
@@ -507,7 +524,16 @@ private:
     AbandonedObjectGraphState m_abandoned_object_graph_state { AbandonedObjectGraphState::None };
     RefPtr<Core::Timer> m_abandoned_object_graph_timer;
     RefPtr<Core::Timer> m_allocator_memory_release_timer;
-    u64 m_total_allocated_bytes { 0 };
+    // Every byte ever allocated in this heap.
+    // OPTIMIZATION: Allocations only count towards the next collection. What that count has lost since is kept here, so
+    //               that no allocation has a second counter to update.
+    u64 total_allocated_bytes() const { return m_allocated_bytes_not_counted_since_last_gc + m_allocated_bytes_since_last_gc; }
+    void set_allocated_bytes_since_last_gc(size_t bytes)
+    {
+        m_allocated_bytes_not_counted_since_last_gc = total_allocated_bytes() - bytes;
+        m_allocated_bytes_since_last_gc = bytes;
+    }
+    u64 m_allocated_bytes_not_counted_since_last_gc { 0 };
     // The context a heap created through LibGC/CAPI.h was created with.
     void* m_foreign_context { nullptr };
     IdleCollectionPolicy m_idle_collection_policy;
@@ -520,12 +546,22 @@ private:
     size_t m_external_bytes_at_last_full_collection { 0 };
     size_t m_promoted_bytes { 0 };
     size_t m_minor_collections_since_full { 0 };
+    // Whether the last minor collection promoted most of what was allocated before it, so that the next collection on
+    // allocation is a full one, and whether the cycle before the last full collection ended that way.
+    bool m_minor_collections_are_unproductive { false };
+    bool m_should_probe_minor_collections { false };
+    // What a cycle may allocate before its full collection when minor collections do not pay.
+    size_t m_full_collection_budget { 0 };
+    u64 m_total_allocated_bytes_at_last_full_collection { 0 };
     i64 m_last_full_mark_duration_ns { 0 };
+    i64 m_last_minor_mark_duration_ns { 0 };
 
     // What decides the next collection budget. See next_growth_factor().
     double m_allocation_bytes_per_second { 0 };
     Optional<double> m_wanted_growth_factor;
     u64 m_total_allocated_bytes_at_last_collection { 0 };
+    u64 m_allocated_bytes_before_last_collection { 0 };
+    u64 m_total_allocated_bytes_at_start_of_last_collection { 0 };
     i64 m_last_collection_end_ns { 0 };
     i64 m_mark_duration_ns { 0 };
     i64 m_sweep_duration_ns { 0 };

@@ -7,7 +7,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Loading HTML, XML and text documents,
+//! Loading HTML, XML, text and media documents,
 //! https://html.spec.whatwg.org/multipage/document-lifecycle.html#loading-documents
 
 use core::cell::RefCell;
@@ -23,23 +23,25 @@ use liburl_rust::Url;
 use liburl_rust::url::ExcludeFragment;
 use libweb_rust::dom::bindings::{self as dom_bindings, DocumentParser};
 use libweb_rust::dom::document_loading::{
-    decode_xml, determine_xml_encoding, parse_xml_document, populate, replace_with_xml_error_document,
-    set_document_encoding, sniff_document_encoding,
+    MediaDocumentKind, XmlScriptingSupport, decode_xml, determine_xml_encoding, parse_xml_document, populate,
+    populate_media_document, replace_with_xml_error_document, set_document_encoding, sniff_document_encoding,
+    wrap_lines_of_text_document,
 };
-use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_core::{DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED, DocumentLoadingFlag};
+use libweb_rust::html::html_image_element::set_resource_from_navigation_response;
 use libweb_rust::incremental_document_parser::start_incremental_document_parser;
 use libwebcommon_rust::fetch::mime::extract_mime_type;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::promise::{pending_steps, run_pending_steps};
+use crate::bindings::promise::{OnceSteps, TaskSource, pending_steps, queue_a_global_task, run_pending_steps};
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::fetch::body::{ProcessBody, fully_read};
 use crate::fetch::infrastructure::http::response_view::{InfrastructureResponse, mime_type_if_not_null};
 use crate::html::html_link_element::{LinkHeaderPhase, process_link_headers};
 use crate::html::navigation_params::CppNavigationParams;
+use crate::html::shared_resource_request::create_from_image_response_body;
 
 unsafe extern "C" {
     /// Runs `steps` with `cell` once scripts may run for the document.
@@ -48,11 +50,6 @@ unsafe extern "C" {
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
-    fn web_dom_document_set_parser_cannot_change_the_mode(document: *mut c_void, parser_cannot_change_the_mode: bool);
-    fn web_dom_document_set_no_quirks_mode(document: *mut c_void);
-    fn web_dom_document_support_light_and_dark_color_schemes(document: *mut c_void);
-    /// Gives `element` the inline style `declarations`, which no Content-Security-Policy blocks.
-    fn web_dom_element_set_inline_style_declarations(element: &NodeCell, declarations: usize);
 }
 
 fn navigation_parser_was_aborted(vm: &Vm, document: &CppDocument) -> bool {
@@ -144,8 +141,7 @@ fn load_html_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     if url == "about:blank" && response.body_length().unwrap_or(0) == 0 {
         populate(on_main_thread(vm), document.cell());
         if navigable.is_some_and(|navigable| navigable.is_top_level_traversable()) {
-            // SAFETY: The document is live.
-            unsafe { web_dom_document_support_light_and_dark_color_schemes(document.as_ptr()) };
+            dom_bindings::document_support_light_and_dark_color_schemes(on_main_thread(vm), document.cell());
         }
         dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
     }
@@ -296,7 +292,12 @@ impl ProcessBody for LoadXmlDocumentSteps {
                 return;
             }
             set_navigation_parser_is_pending(vm, &document, false);
-            if let Err(error) = parse_xml_document(on_main_thread(vm), document.cell(), &source.take()) {
+            if let Err(error) = parse_xml_document(
+                on_main_thread(vm),
+                document.cell(),
+                &source.take(),
+                XmlScriptingSupport::Enabled,
+            ) {
                 // FIXME: Insert error message into the document.
                 let error = format!("Failed to parse XML document: {error}");
                 ak::dbgln!("{}", error);
@@ -318,13 +319,11 @@ fn load_text_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNa
     // 1. Let document be the result of creating and initializing a Document object given "html", type, and navigationParams.
 
     // 2. Set document's parser cannot change the mode flag to true.
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_parser_cannot_change_the_mode(document.as_ptr(), true) };
+    dom_bindings::set_parser_cannot_change_the_mode(on_main_thread(vm), document.cell());
     set_navigation_parser_is_pending(vm, document, true);
 
     // 3. Set document's mode to "no-quirks".
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_set_no_quirks_mode(document.as_ptr()) };
+    dom_bindings::set_document_to_no_quirks_mode(on_main_thread(vm), document.cell());
 
     // 4. Create an HTML parser and associate it with the document. Act as if the tokenizer had emitted a start tag token
     //    with the tag name "pre" followed by a single U+000A LINE FEED (LF) character, and switch the HTML parser's tokenizer
@@ -417,16 +416,7 @@ impl ProcessBody for LoadTextDocumentSteps {
             //         style that wraps long lines, so a line of text never runs off the side of the page. The
             //         Content-Security-Policy of the response must not block that style, so set it directly rather than
             //         through a style attribute.
-            // SAFETY: The document keeps the body element and its child alive, as no script runs before they are used.
-            let pre = unsafe {
-                dom_bindings::document_body(on_main_thread(vm), document.cell())
-                    .and_then(|body| dom_bindings::first_element_child(on_main_thread(vm), body))
-            };
-            if let Some(pre) = pre {
-                let declarations = Utf16String::from_utf8("word-wrap: break-word; white-space: pre-wrap;");
-                // SAFETY: The element and the string are live.
-                unsafe { web_dom_element_set_inline_style_declarations(pre, declarations.raw_identity()) };
-            }
+            wrap_lines_of_text_document(on_main_thread(vm), document.cell());
 
             parser.switch_the_tokenizer_to_the_plaintext_state();
             parser.insert_input_at_insertion_point(&decoded);
@@ -446,6 +436,91 @@ impl ProcessBody for LoadTextDocumentSteps {
     fn process_body_error(&self, _vm: &Vm, _error: Value) {
         ak::dbgln!("FIXME: Load html page with an error if read of body failed.");
     }
+}
+
+/// https://html.spec.whatwg.org/multipage/document-lifecycle.html#navigate-media
+fn load_media_document(vm: &Vm, document: &CppDocument, navigation_params: &CppNavigationParams, r#type: &MimeType) {
+    // To load a media document, given navigationParams and a string type:
+
+    // 1. Let document be the result of creating and initializing a Document object given "html", type, and
+    //    navigationParams.
+
+    // 2. Set document's mode to "no-quirks".
+    dom_bindings::set_document_to_no_quirks_mode(on_main_thread(vm), document.cell());
+
+    // Steps 3 to 6 populate the document.
+    let essence = r#type.essence();
+    let kind = if essence.is_image() {
+        MediaDocumentKind::Image
+    } else {
+        assert!(essence.is_audio_or_video());
+        // An application/ogg resource may contain video as well as audio.
+        match essence.type_ {
+            "audio" => MediaDocumentKind::Audio,
+            _ => MediaDocumentKind::Video,
+        }
+    };
+    let url = document.url();
+    let host = populate_media_document(
+        on_main_thread(vm),
+        document.cell(),
+        kind,
+        url.serialize(ExcludeFragment::No),
+    );
+
+    // 7. Process link headers given document, navigationParams's response, and "media".
+    // AD-HOC: document has no navigable until it is activated, so media queries would be evaluated against an empty
+    //         viewport. Process the link headers in a networking task instead, which runs once document is fully active
+    //         and before the task that step 8 queues when the body has been read.
+    let response = navigation_params.response();
+    let fields = response.describe();
+    let realm = document.relevant_settings_object().realm();
+    let captures = (document.clone(), ResponseLinkHeaders::of(&fields));
+    queue_a_global_task(
+        vm,
+        realm.global_object(),
+        TaskSource::Networking,
+        captures,
+        |vm, (document, link_headers)| link_headers.process(vm, &document),
+    );
+
+    // 8. Act as if the user agent had stopped parsing document.
+    // FIXME: We should not need to force the media file to load before saying that parsing has completed!
+    //        However, if we don't, then we get stuck in HTMLParser::the_end() waiting for the media file to load, which
+    //        never happens.
+    let body = fields.body.expect("the response of a navigation has a body");
+    if kind == MediaDocumentKind::Image {
+        // INTEROP: All major engines present the image from the response that was navigated to rather than fetching it
+        //          again. A second fetch would be subject to the Content-Security-Policy of that same response.
+        let stop_parsing = OnceSteps::new(vm, document.clone(), |vm, document| {
+            dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), document.cell());
+        });
+        let request = create_from_image_response_body(vm, document, document.url(), &body, false, Some(stop_parsing));
+        set_resource_from_navigation_response(on_main_thread(vm), host.cell(), request);
+    } else {
+        let steps = StopParsingMediaDocument {
+            document: document.clone(),
+        };
+        fully_read(vm, realm, &body, steps, realm);
+    }
+
+    // 9. Return document.
+
+    // Before any script execution occurs, the user agent must wait for scripts may run for the newly-created document
+    // to be true for the Document.
+}
+
+#[derive(Trace)]
+struct StopParsingMediaDocument {
+    document: CppDocument,
+}
+
+impl ProcessBody for StopParsingMediaDocument {
+    fn process_body(&self, vm: &Vm, _data: Vec<u8>) {
+        dom_bindings::document_run_the_end_without_an_html_parser(on_main_thread(vm), self.document.cell());
+    }
+
+    fn process_body_error(&self, _vm: &Vm, _error: Value) {}
 }
 
 #[unsafe(no_mangle)]
@@ -491,6 +566,25 @@ pub unsafe extern "C" fn web_dom_load_text_document(
     // SAFETY: Guaranteed by the caller.
     let mime_type = unsafe { mime_type_if_not_null(r#type) }.expect("the caller hands over a MIME type");
     load_text_document(
+        document.vm(),
+        &CppDocument::from_lent(document),
+        &CppNavigationParams::from_lent(navigation_params),
+        &mime_type,
+    );
+}
+
+/// # Safety
+///
+/// `type` must be the raw serialization of a MIME type that the caller hands over.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_dom_load_media_document(
+    document: &LentCppCell<cpp_class::Document>,
+    navigation_params: &LentCppCell<cpp_class::NavigationParams>,
+    r#type: usize,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let mime_type = unsafe { mime_type_if_not_null(r#type) }.expect("the caller hands over a MIME type");
+    load_media_document(
         document.vm(),
         &CppDocument::from_lent(document),
         &CppNavigationParams::from_lent(navigation_params),

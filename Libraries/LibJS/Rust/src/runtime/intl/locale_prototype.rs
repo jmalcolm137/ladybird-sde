@@ -5,9 +5,7 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -21,8 +19,7 @@ use crate::runtime::intl::locale::{
     numbering_systems_of_locale, text_direction_of_locale, time_zones_of_locale, week_info_of_locale,
 };
 use crate::runtime::native_function::{RawNativeFunctionPointer, raw_native};
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -30,43 +27,18 @@ use crate::runtime::realm::Realm;
 use crate::unicode::intl as unicode;
 use crate::utf16::Utf16View;
 
-/// 15.3 Properties of the Intl.Locale Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-locale-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct LocalePrototype {
-    base: Object,
-}
-
-define_object_class!(LocalePrototype, extends: [Object], methods: {
-    initialize: LocalePrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+// 15.3 Properties of the Intl.Locale Prototype Object, https://tc39.es/ecma402/#sec-properties-of-intl-locale-prototype-object
+define_prototype!(LocalePrototype);
 
 fn typed_this_locale(vm: &Vm) -> ThrowCompletionOr<Gc<Locale>> {
     typed_this_object::<Locale>(vm, "Intl.Locale")
 }
 
-fn string_value(vm: &Vm, string: Utf16String) -> Value {
-    Value::from_string(PrimitiveString::create(vm, string))
-}
-
 fn optional_string_value(vm: &Vm, string: Option<Utf16String>) -> Value {
-    string.map_or(Value::UNDEFINED, |string| string_value(vm, string))
+    string.map_or(Value::UNDEFINED, |string| Value::from_utf16_string(vm, string))
 }
 
 impl LocalePrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<LocalePrototype> {
-        realm.create_prototype_object(vm, |_| LocalePrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
@@ -89,12 +61,7 @@ impl LocalePrototype {
         define_native_function(&names.getWeekInfo, raw_native!(LocalePrototype::get_week_info));
 
         // 15.3.16 Intl.Locale.prototype [ %Symbol.toStringTag% ], https://tc39.es/ecma402/#sec-intl.locale.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Intl.Locale")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Intl.Locale");
 
         let define_native_accessor = |name: &PropertyKey, getter: RawNativeFunctionPointer| {
             object.define_native_accessor(
@@ -127,7 +94,7 @@ impl LocalePrototype {
         let locale_object = typed_this_locale(vm)?;
 
         // 3. Return GetLocaleBaseName(loc.[[Locale]]).
-        Ok(string_value(
+        Ok(Value::from_utf16_string(
             vm,
             locale_object.locale_id().language_id.to_utf16_string(),
         ))
@@ -175,7 +142,7 @@ impl LocalePrototype {
             .language_id
             .language
             .expect("the [[Locale]] of an Intl.Locale has a language");
-        Ok(string_value(vm, language))
+        Ok(Value::from_utf16_string(vm, language))
     }
 
     // 15.3.9 Intl.Locale.prototype.maximize ( ), https://tc39.es/ecma402/#sec-Intl.Locale.prototype.maximize
@@ -253,7 +220,7 @@ impl LocalePrototype {
         let locale_object = typed_this_locale(vm)?;
 
         // 3. Return loc.[[Locale]].
-        Ok(string_value(vm, locale_object.locale()))
+        Ok(Value::from_utf16_string(vm, locale_object.locale()))
     }
 
     // 15.3.16 Intl.Locale.prototype.getCalendars ( ), https://tc39.es/ecma402/#sec-Intl.Locale.prototype.getCalendars
@@ -299,7 +266,7 @@ impl LocalePrototype {
 
         // 4. Let dir be TextDirectionOfLocale(loc).
         let direction = text_direction_of_locale(&locale_object)
-            .map(|direction| Value::from_string(PrimitiveString::create_from_utf8(vm, direction)))
+            .map(|direction| Value::from_utf8(vm, direction))
             .unwrap_or(Value::UNDEFINED);
 
         // 5. Perform ! CreateDataPropertyOrThrow(info, "direction", dir).

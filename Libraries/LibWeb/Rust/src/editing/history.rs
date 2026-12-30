@@ -38,6 +38,7 @@
 //! which keeps it consistent while script or the collector run in between; the step that undo or redo is replaying
 //! stays in the history, which traces it, while its edit steps run.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -48,10 +49,10 @@ use libgc_api::{Trace, Visitor};
 
 use crate::dom::character_data;
 use crate::dom::clone::{Cloning, clone_a_node};
+use crate::dom::dispatch::{PlatformInputEvent, create_beforeinput_event, fire_input_event, fire_user_input_event};
 use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::hooks::{self, HookException};
 use crate::dom::insert::insert;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_HAS_EDITING_HISTORY, NodeMember, NodeType};
 use crate::dom::node_ref::NodeRef;
@@ -63,13 +64,12 @@ use crate::dom::strings::{BorrowedString, units_equal, units_slice};
 use crate::dom::trace::WrappableMember;
 use crate::editing::command_values::Command;
 use crate::editing::formatting::attribute_value;
-use crate::html::text_area;
+use crate::html::html_text_area_element;
+use crate::html::key_input::{InputType, TargetRange};
 use crate::html::text_control::{self, SelectionMode, SelectionSource};
 use crate::selection::caret_navigation::deep_equivalent_for_editing;
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 // INTEROP: Blink caps its undo stack at 1000 steps; the oldest step is dropped beyond that.
 const MAXIMUM_UNDO_STACK_DEPTH: usize = 1000;
@@ -90,6 +90,15 @@ pub enum UndoStepCategory {
 pub enum HistoryAction {
     Undo,
     Redo,
+}
+
+impl HistoryAction {
+    fn input_type(self) -> InputType {
+        match self {
+            Self::Undo => InputType::HistoryUndo,
+            Self::Redo => InputType::HistoryRedo,
+        }
+    }
 }
 
 /// A node the history holds, which it traces.
@@ -496,7 +505,7 @@ fn replay_replace_data(
     assert!(replaced.is_ok(), "the replaced range is ordered");
     // NB: History edits also create a pending change, while its input event is dispatched once by the history.
     if control.class_id().is_a(NodeClassId::HTMLTextAreaElement) {
-        text_area::record_user_edit(control, &current_data);
+        html_text_area_element::record_user_edit(control, &current_data);
     }
     true
 }
@@ -513,10 +522,10 @@ fn set_or_remove_attribute(
             crate::dom::attributes::set_an_attribute_value(
                 main_thread,
                 element,
-                local_name.raw_identity(),
+                BorrowedString::of(local_name),
                 value,
-                0,
-                0,
+                None,
+                None,
             );
         }
         None => {
@@ -1057,7 +1066,10 @@ impl EditingHistory {
         };
 
         self.notify_state_if_changed(main_thread, document);
-        hooks::dispatch_history_input_event(main_thread, editing_host, action, false);
+        // INTEROP: Chromium fires a non-cancelable input event with inputType "historyUndo" or "historyRedo" at the
+        //          undo step's editing host after applying it, for both execCommand() and the keyboard shortcuts.
+        let input_type = action.input_type().name();
+        fire_input_event(main_thread, editing_host, input_type.raw_identity(), None);
         true
     }
 
@@ -1180,12 +1192,12 @@ fn restore_selection(main_thread: &mut MainThread<'_>, document: NodeRef, snapsh
 
 /// Marks the mutations of the proxy functions, so that the DOM mutation notifications and selection changes they cause
 /// are known to come from a recorded editing command.
-struct ProxyMutationScope<'a> {
+pub(crate) struct ProxyMutationScope<'a> {
     history: Option<&'a EditingHistory>,
 }
 
 impl<'a> ProxyMutationScope<'a> {
-    fn new(document: &'a NodeRef) -> Self {
+    pub(crate) fn new(document: &'a NodeRef) -> Self {
         let history = history_of(document);
         if let Some(history) = history {
             history.state.borrow_mut().proxy_mutation_depth += 1;
@@ -1256,6 +1268,13 @@ pub(crate) fn insert_node_before(
                 old_next_sibling: HeldNode::new(old_next_sibling),
             });
         }
+    }
+
+    // AD-HOC: The editing specification does not say what happens to a node that cannot be inserted. Leave it out.
+    if ensure_pre_insert_validity_of(main_thread, node, parent, child, ChildrenToExclude::Nothing)
+        != PreInsertValidity::Valid
+    {
+        return;
     }
 
     insert_node(main_thread, node, parent, child);
@@ -1751,48 +1770,11 @@ pub(crate) fn end_recording(main_thread: &mut MainThread<'_>, document: NodeRef)
     }
 }
 
-/// Brackets mutations that C++ editing code makes itself as mutations of the proxy, see ProxyMutationScope.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread. Every call with `enter` set must be
-/// followed by one without, while the document has a history.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_history_proxy_mutation_scope(document: &NodeCell, enter: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    if let Some(history) = history_of(&document) {
-        let mut state = history.state.borrow_mut();
-        if enter {
-            state.proxy_mutation_depth += 1;
-        } else {
-            state.proxy_mutation_depth -= 1;
-        }
-    }
-}
-
 /// Tells the editing history of `document` that its selection changed, see EditingHistory::selection_changed().
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_history_selection_changed(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_editing_history_selection_changed(document: EntryNode<'_>) {
+    let (mut main_thread, document) = document.enter();
     selection_changed(&mut main_thread, document);
-}
-
-/// Tells the editing history of `document` that the DOM changed, see EditingHistory::notify_dom_mutation().
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_history_notify_dom_mutation(document: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, document) = unsafe { main_thread_and_node(document) };
-    notify_dom_mutation(document);
 }
 
 /// Whether the editing history of `document` has a step to undo, or to redo.
@@ -1812,14 +1794,9 @@ pub(crate) fn apply_history_action(main_thread: &mut MainThread<'_>, document: N
 //          "historyRedo" at the step's editing host before touching anything; a canceled event means no mutation
 //          happens and no history entry is consumed. With nothing to undo or redo, no events fire at all.
 //          execCommand("undo") takes the command path instead, which never fires beforeinput.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_perform_history_action(document: &NodeCell, action: HistoryAction) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+pub extern "C" fn rust_editing_perform_history_action(document: EntryNode<'_>, action: HistoryAction) {
+    let (mut main_thread, document) = document.enter();
     perform_history_action(&mut main_thread, document, action);
 }
 
@@ -1832,7 +1809,16 @@ pub(crate) fn perform_history_action(main_thread: &mut MainThread<'_>, document:
     let Some(editing_host) = history.next_step_editing_host(action) else {
         return;
     };
-    if !hooks::dispatch_history_input_event(main_thread, editing_host, action, true) {
+    let beforeinput_event = PlatformInputEvent {
+        input_type: action.input_type(),
+        data: 0,
+        has_data: false,
+        is_composition: false,
+        target_range: TargetRange::none(),
+    };
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = create_beforeinput_event(main_thread, editing_host, &beforeinput_event);
+    if !fire_user_input_event(main_thread, event, editing_host).not_canceled {
         return;
     }
     history.apply(main_thread, document, action);

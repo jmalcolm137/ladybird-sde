@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -16,7 +15,7 @@ use crate::gc::defer_gc::DeferGc;
 use crate::gc::heap_function::create_heap_function;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::member::NullableMember;
+use crate::layout::member::{NullableMember, RecordedCell};
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
@@ -25,7 +24,7 @@ use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::TypeError;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
-use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
+use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, allocate_object};
 use crate::runtime::promise_capability::{PromiseCapability, new_promise_capability};
 use crate::runtime::promise_jobs::{
     PromiseJob, ThenAction, create_promise_resolve_thenable_job, perform_promise_resolve_thenable,
@@ -34,6 +33,7 @@ use crate::runtime::promise_reaction::{PromiseReaction, PromiseReactionHandlers,
 use crate::runtime::promise_resolving_function::PromiseResolvingFunction;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
+use crate::runtime::realm_watchpoints;
 use crate::runtime::shape::Shape;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::value::same_value;
@@ -41,6 +41,17 @@ use crate::runtime::value::same_value;
 // 27.2.4.7.1 PromiseResolve ( C, x ), https://tc39.es/ecma262/#sec-promise-resolve
 pub fn promise_resolve(vm: &Vm, constructor: Gc<Object>, value: Value) -> ThrowCompletionOr<Gc<Object>> {
     let realm = vm.current_realm().expect("there is a current realm");
+
+    // OPTIMIZATION: See try_promise_resolve().
+    if let Some(promise) = try_promise_resolve(
+        vm,
+        realm,
+        Value::from_object(constructor),
+        value,
+        FastPathCaller::Builtin,
+    ) {
+        return Ok(promise);
+    }
 
     // 1. If IsPromise(x) is true, then
     if value.is_object()
@@ -71,6 +82,100 @@ pub fn promise_resolve(vm: &Vm, constructor: Gc<Object>, value: Value) -> ThrowC
 
     // 4. Return promiseCapability.[[Promise]].
     Ok(promise_capability.promise())
+}
+
+/// Who takes a fast path of promises.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FastPathCaller {
+    /// A builtin, in its native frame, which may start watching the intrinsics of its realm.
+    Builtin,
+    /// A JIT helper, which runs in the frame of the code that calls the builtin, and only asks what the realm knows of
+    /// its intrinsics: starting to watch them changes their shapes, and helpers make no shapes. Neither may it make the
+    /// shape of new promises.
+    JitHelper,
+}
+
+impl FastPathCaller {
+    #[inline]
+    fn promise_species_is_unchanged(self, vm: &Vm, realm: Gc<Realm>) -> bool {
+        match self {
+            FastPathCaller::Builtin => realm_watchpoints::promise_species_is_unchanged(vm, realm),
+            FastPathCaller::JitHelper => realm_watchpoints::promise_species_is_known_unchanged(realm),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn promise_then_is_unchanged(self, vm: &Vm, realm: Gc<Realm>) -> bool {
+        match self {
+            FastPathCaller::Builtin => realm_watchpoints::promise_then_is_unchanged(vm, realm),
+            FastPathCaller::JitHelper => realm_watchpoints::promise_then_is_known_unchanged(realm),
+        }
+    }
+
+    /// A new promise of the realm, which a JIT helper only makes once the realm has the shape of new promises.
+    #[inline]
+    fn new_promise(self, vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Promise>> {
+        if self == FastPathCaller::JitHelper {
+            realm.intrinsics().new_promise_shape_if_created()?;
+        }
+        Some(Promise::create(vm, realm))
+    }
+}
+
+/// Whether `promise` has the shape that `realm` gives new promises, while SpeciesConstructor(promise, %Promise%) gives
+/// %Promise% for promises of the realm without an own constructor. That shape has no own properties and
+/// %Promise.prototype% as its prototype, so Get of the promise's "constructor" and "then" run no code.
+#[inline]
+pub(crate) fn is_plain_promise(vm: &Vm, realm: Gc<Realm>, promise: &Promise, caller: FastPathCaller) -> bool {
+    // NB: Cheapest test first.
+    Some(promise.shape()) == realm.intrinsics().new_promise_shape_if_created()
+        && caller.promise_species_is_unchanged(vm, realm)
+}
+
+/// is_plain_promise() of a promise that PerformPromiseThen adds reactions to. A JIT helper declines a rejected promise
+/// that nothing has handled: PerformPromiseThen performs HostPromiseRejectionTracker(promise, "handle") for it, which
+/// looks at the running execution context, and that is not the builtin's without its native frame.
+#[inline]
+pub(crate) fn is_plain_promise_to_then(vm: &Vm, realm: Gc<Realm>, promise: &Promise, caller: FastPathCaller) -> bool {
+    is_plain_promise(vm, realm, promise, caller)
+        && !(caller == FastPathCaller::JitHelper && promise.state() == PromiseState::Rejected && !promise.is_handled())
+}
+
+/// The promise `value` is, if it is one.
+#[inline]
+pub(crate) fn as_promise(value: Value) -> Option<Gc<Promise>> {
+    if !value.is_object() {
+        return None;
+    }
+    value.as_object().downcast::<Promise>()
+}
+
+/// PromiseResolve(C, x) where C is %Promise% of `realm` and the steps run no code: x itself for a promise that
+/// is_plain_promise() holds for, whose constructor is C, else a new promise fulfilled with x, for a primitive x and an
+/// object whose "then" the special property cache knows is no function. None, having done nothing, otherwise.
+#[inline(always)]
+pub(crate) fn try_promise_resolve(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    constructor: Value,
+    value: Value,
+    caller: FastPathCaller,
+) -> Option<Gc<Object>> {
+    if !constructor.is_object() || constructor.as_object() != realm.intrinsics().promise_constructor(vm).upcast() {
+        return None;
+    }
+    if value.is_object() {
+        let object = value.as_object();
+        if let Some(promise) = object.downcast::<Promise>() {
+            return is_plain_promise(vm, realm, &promise, caller).then(|| promise.upcast());
+        }
+        if special_property_cache::known(&object, SpecialPropertyKey::Then).is_none_or(|then| then.is_function()) {
+            return None;
+        }
+    }
+    let promise = caller.new_promise(vm, realm)?;
+    promise.fulfill_without_reactions(value);
+    Some(promise.upcast())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,25 +360,18 @@ pub struct Promise {
     has_resolver: Cell<bool>,
     /// [[PromiseFulfillReactions]] and [[PromiseRejectReactions]], as a list that starts at the reactions added last.
     reactions: NullableMember<PromiseReaction>,
-    result: Cell<Value>, // [[PromiseResult]]
+    result: RecordedCell<Value>, // [[PromiseResult]]
 }
 
 const _: () = assert!(size_of::<Promise>() == 48);
 
 define_cell!(Promise, Object, extends: [Object]);
 
-impl Deref for Promise {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
-
 impl Promise {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<Promise> {
         let shape = realm.intrinsics().new_promise_shape(vm);
-        realm.create_object(vm, |_| Promise::new_with_shape(shape))
+        // NB: Promises have nothing to initialize.
+        allocate_object(vm, |_| Promise::new_with_shape(shape))
     }
 
     pub fn new(_: &DeferGc<'_>, vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> Promise {
@@ -287,7 +385,7 @@ impl Promise {
             is_handled: Cell::new(false),
             has_resolver: Cell::new(false),
             reactions: NullableMember::null(),
-            result: Cell::new(Value::UNDEFINED),
+            result: RecordedCell::new(Value::UNDEFINED),
         }
     }
 

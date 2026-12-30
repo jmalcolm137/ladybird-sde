@@ -4,56 +4,36 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::weak_set::WeakSet;
 
-/// %WeakSet.prototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct WeakSetPrototype {
-    base: Object,
-}
+/// %WeakSet.prototype.add%, which JIT code calls through a runtime helper.
+pub(crate) static ADD_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakSetPrototype::add);
+/// %WeakSet.prototype.has%, which JIT code calls through a runtime helper.
+pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakSetPrototype::has);
 
-define_object_class!(WeakSetPrototype, extends: [Object], methods: {
-    initialize: WeakSetPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(WeakSetPrototype);
 
 fn typed_this_weak_set(vm: &Vm) -> ThrowCompletionOr<Gc<WeakSet>> {
     typed_this_object::<WeakSet>(vm, "WeakSet")
 }
 
 impl WeakSetPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<WeakSetPrototype> {
-        realm.create_prototype_object(vm, |_| WeakSetPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -61,17 +41,12 @@ impl WeakSetPrototype {
             object.define_native_function(vm, realm, name, function, length, attr, None);
         };
 
-        define_native_function(&names.add, raw_native!(WeakSetPrototype::add), 1);
+        define_native_function(&names.add, ADD_FUNCTION, 1);
         define_native_function(&names.delete_, raw_native!(WeakSetPrototype::delete_), 1);
-        define_native_function(&names.has, raw_native!(WeakSetPrototype::has), 1);
+        define_native_function(&names.has, HAS_FUNCTION, 1);
 
         // 24.4.3.5 WeakSet.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-weakset.prototype-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.WeakSet.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "WeakSet");
     }
 
     // 24.4.3.1 WeakSet.prototype.add ( value ), https://tc39.es/ecma262/#sec-weakset.prototype.add

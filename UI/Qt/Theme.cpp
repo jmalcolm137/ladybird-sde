@@ -5,12 +5,16 @@
  */
 
 #include <AK/Array.h>
+#include <AK/JsonArray.h>
+#include <AK/JsonObject.h>
 #include <AK/Math.h>
 #include <LibWebView/Settings.h>
+#include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/Theme.h>
 
 #include <QAccessibilityHints>
 #include <QGuiApplication>
+#include <QHash>
 #include <QPalette>
 #include <QStyleHints>
 #include <QWidget>
@@ -43,14 +47,17 @@ bool is_dark()
     case WebView::ThemePreference::Dark:
         return true;
     case WebView::ThemePreference::System:
-        break;
+        return system_is_dark(QGuiApplication::styleHints()->colorScheme());
     }
+    VERIFY_NOT_REACHED();
+}
 
-    auto color_scheme = QGuiApplication::styleHints()->colorScheme();
-    if (color_scheme != Qt::ColorScheme::Unknown)
-        return color_scheme == Qt::ColorScheme::Dark;
+bool system_is_dark(Qt::ColorScheme color_scheme)
+{
     if (s_desktop_prefers_dark.has_value())
         return *s_desktop_prefers_dark;
+    if (color_scheme != Qt::ColorScheme::Unknown)
+        return color_scheme == Qt::ColorScheme::Dark;
     return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
 }
 
@@ -72,7 +79,7 @@ static QColor rgba(int red, int green, int blue, qreal alpha)
 static ChromeColors const light_chrome {
     .strip = rgb(0xdcdce0),
     .toolbar = rgb(0xffffff),
-    .sidebar = rgb(0xdcdce0),
+    .sidebar_active_tab = rgb(0xe2e2e6),
     .field = rgba(0, 0, 0, 0.08),
     .field_focused = rgb(0xffffff),
     .text = rgb(0x1d1d1f),
@@ -94,7 +101,7 @@ static ChromeColors const light_chrome {
 static ChromeColors const dark_chrome {
     .strip = rgb(0x141416),
     .toolbar = rgb(0x2e2e31),
-    .sidebar = rgb(0x2e2e31),
+    .sidebar_active_tab = rgb(0x46464a),
     .field = rgba(255, 255, 255, 0.08),
     .field_focused = rgb(0x3a3a3e),
     .text = rgb(0xf2f2f5),
@@ -116,7 +123,7 @@ static ChromeColors const dark_chrome {
 static ChromeColors const private_chrome {
     .strip = rgb(0x110a20),
     .toolbar = rgb(0x2f2347),
-    .sidebar = rgb(0x2f2347),
+    .sidebar_active_tab = rgb(0x483e5a),
     .field = rgba(255, 255, 255, 0.09),
     .field_focused = rgb(0x3b2e55),
     .text = rgb(0xf3f0fa),
@@ -139,7 +146,7 @@ static ChromeColors const private_chrome {
 static ChromeColors const light_increased_contrast_chrome {
     .strip = rgb(0xcfcfd4),
     .toolbar = rgb(0xffffff),
-    .sidebar = rgb(0xcfcfd4),
+    .sidebar_active_tab = rgb(0xffffff),
     .field = rgb(0xffffff),
     .field_focused = rgb(0xffffff),
     .text = rgb(0x000000),
@@ -161,7 +168,7 @@ static ChromeColors const light_increased_contrast_chrome {
 static ChromeColors const dark_increased_contrast_chrome {
     .strip = rgb(0x000000),
     .toolbar = rgb(0x1c1c1e),
-    .sidebar = rgb(0x1c1c1e),
+    .sidebar_active_tab = rgb(0x1c1c1e),
     .field = rgb(0x000000),
     .field_focused = rgb(0x000000),
     .text = rgb(0xffffff),
@@ -302,7 +309,7 @@ static ChromeColors derive_chrome(ChromeColors const& neutral, Optional<QColor> 
     auto colors = neutral;
     if (!tint_color.has_value())
         return colors;
-    for (auto* surface : { &colors.strip, &colors.toolbar, &colors.sidebar, &colors.field_focused, &colors.separator, &colors.divider })
+    for (auto* surface : { &colors.strip, &colors.toolbar, &colors.sidebar_active_tab, &colors.field_focused, &colors.separator, &colors.divider })
         tint(*surface, *tint_color, surface_saturation);
     for (auto* ink : { &colors.text, &colors.muted, &colors.icon, &colors.disabled })
         tint(*ink, *tint_color, INK_TINT_SATURATION);
@@ -374,8 +381,29 @@ void set_color_theme(WebView::ColorTheme theme)
 // NB: With increased contrast, the chrome stays neutral whatever the color theme.
 ChromeColors const& chrome()
 {
-    if (has_increased_contrast())
+    if (has_increased_contrast()) {
+#if defined(AK_OS_MACOS)
         return is_dark() ? dark_increased_contrast_chrome : light_increased_contrast_chrome;
+#else
+        // A system contrast theme supplies its own surface and foreground colors.
+        auto palette = QGuiApplication::palette();
+        static QPalette previous_palette;
+        static ChromeColors colors;
+        if (colors.toolbar.isValid() && previous_palette == palette)
+            return colors;
+        previous_palette = palette;
+        colors = palette.color(QPalette::Window).lightness() < 128 ? dark_increased_contrast_chrome : light_increased_contrast_chrome;
+        colors.strip = palette.color(QPalette::Window);
+        colors.toolbar = colors.sidebar_active_tab = palette.color(QPalette::Button);
+        colors.field = colors.field_focused = palette.color(QPalette::Base);
+        colors.text = palette.color(QPalette::Text);
+        colors.muted = palette.color(QPalette::WindowText);
+        colors.icon = palette.color(QPalette::ButtonText);
+        colors.disabled = palette.color(QPalette::Disabled, QPalette::ButtonText);
+        colors.divider = colors.active_tab_edge = colors.field_edge = colors.separator = colors.muted;
+        return colors;
+#endif
+    }
     return is_dark() ? s_dark_chrome : s_light_chrome;
 }
 
@@ -388,12 +416,156 @@ void mark_private_window(QWidget& window)
     window.setProperty(PRIVATE_WINDOW_PROPERTY, true);
 }
 
+// Keep the colors with the window. A copy of the palette lets paint functions that take just a palette
+// recover those colors even for a child widget with its own style sheet.
+struct ExtensionTheme {
+    QPalette palette;
+    ChromeColors colors;
+    String json;
+    bool dark { false };
+};
+
+static QHash<QWidget const*, ExtensionTheme> s_extension_themes;
+
+void clear_extension_colors(QWidget& window)
+{
+    s_extension_themes.remove(&window);
+}
+
+static QColor readable(QColor ink, QColor const& background, float ratio = 4.5f)
+{
+    ink = ChromeStyle::over(ink, background);
+    if (contrast_ratio(ink, background) >= ratio)
+        return ink;
+    auto dark = contrast_ratio(Qt::white, background) > contrast_ratio(Qt::black, background);
+    auto adjusted = with_contrast(ink, background, ratio, dark ? Adjustment::Lighten : Adjustment::Darken);
+    if (contrast_ratio(adjusted, background) < ratio)
+        return dark ? Qt::white : Qt::black;
+    return adjusted;
+}
+
+static void update_palette(QWidget const& window, ExtensionTheme& theme, JsonObject const& values)
+{
+    auto color = [&](StringView name, QColor fallback) {
+        auto parts = values.get_array(name);
+        if (!parts.has_value() || parts->size() != 4)
+            return fallback;
+        for (auto const& part : parts->values()) {
+            if (!part.get_integer<u8>().has_value())
+                return fallback;
+        }
+        return QColor(parts->at(0).as_integer<u8>(), parts->at(1).as_integer<u8>(), parts->at(2).as_integer<u8>(), parts->at(3).as_integer<u8>());
+    };
+    // The address and the browser controls must remain legible on arbitrary extension colors.
+    auto scheme = values.get_string("color_scheme"sv).value_or({});
+    auto dark = scheme == "dark"sv || (scheme != "light"sv && is_dark());
+    auto colors = dark ? s_dark_chrome : s_light_chrome;
+    colors.strip = ChromeStyle::over(color("frame"sv, colors.strip), colors.strip);
+    colors.toolbar = ChromeStyle::over(color("toolbar"sv, colors.toolbar), colors.toolbar);
+    colors.tab_selected = ChromeStyle::over(color("tab_selected"sv, colors.toolbar), colors.toolbar);
+    colors.sidebar = ChromeStyle::over(color("sidebar"sv, colors.toolbar), colors.toolbar);
+    colors.sidebar_active_tab = colors.tab_selected;
+    colors.field = ChromeStyle::over(color("toolbar_field"sv, colors.field), colors.toolbar);
+    colors.field_edge = color("toolbar_field_border"sv, colors.field_edge);
+    colors.separator = color("tab_background_separator"sv, colors.separator);
+    colors.divider = color("toolbar_bottom_separator"sv, colors.divider);
+
+    colors.toolbar_text = readable(color("toolbar_text"sv, color("bookmark_text"sv, colors.text)), colors.toolbar);
+    colors.tab_text = readable(color("tab_text"sv, colors.toolbar_text), colors.tab_selected);
+    // A theme that sets only the toolbar color gives the sidebar and selected tab the same fill.
+    if (contrast_ratio(colors.sidebar_active_tab, colors.sidebar) < 1.25f)
+        colors.active_tab_edge = ChromeStyle::mix(colors.sidebar_active_tab, colors.tab_text, 0.5);
+    colors.tab_background_text = readable(color("tab_background_text"sv, colors.toolbar_text), colors.strip);
+    if (contrast_ratio(colors.tab_background_text, colors.sidebar) < 4.5f)
+        colors.tab_background = colors.strip;
+
+    // The tab strip's buttons can also appear on the toolbar, including in the sidebar's footer.
+    colors.header_button_background = colors.tab_background;
+    if (!colors.header_button_background.isValid() && contrast_ratio(colors.tab_background_text, colors.toolbar) < 3.0f)
+        colors.header_button_background = colors.strip;
+
+    colors.icon = readable(color("icons"sv, colors.toolbar_text), colors.toolbar, 3.0f);
+    // The general hover fill is also drawn behind the URL and vertical tab titles.
+    // Only toolbar buttons should take the theme's button background.
+    auto button_hover = color("button_background_hover"sv, colors.hover);
+    if (contrast_ratio(colors.icon, ChromeStyle::over(button_hover, colors.toolbar)) >= 3.0f)
+        colors.toolbar_button_hover = button_hover;
+    colors.disabled = readable(colors.disabled, colors.toolbar, 2.0f);
+    colors.text = readable(color("toolbar_field_text"sv, colors.text), colors.field);
+    colors.muted = readable(colors.muted, colors.field);
+    colors.field_focused = ChromeStyle::over(color("toolbar_field_focus"sv, colors.field), colors.field);
+    if (contrast_ratio(colors.text, colors.field_focused) < 4.5f)
+        colors.field_focused = colors.field;
+
+    // The address field can have the opposite lightness from the toolbar. Its buttons keep
+    // their icons as the field is hovered or focused, so choose an ink that works on all three.
+    colors.field_hover = ChromeStyle::over(colors.hover, colors.field);
+    if (contrast_ratio(colors.text, colors.field_hover) < 4.5f)
+        colors.field_hover = colors.field;
+    auto readable_in_field = [&](QColor const& ink, float minimum) {
+        return contrast_ratio(ink, colors.field) >= minimum
+            && contrast_ratio(ink, colors.field_hover) >= minimum
+            && contrast_ratio(ink, colors.field_focused) >= minimum;
+    };
+    if (!readable_in_field(colors.muted, 4.5f))
+        colors.muted = colors.text;
+    colors.field_icon = readable_in_field(colors.icon, 3.0f) ? colors.icon : colors.text;
+
+    auto palette = window.palette();
+    palette.setColor(QPalette::Window, colors.strip);
+    palette.setColor(QPalette::Button, colors.toolbar);
+    palette.setColor(QPalette::ButtonText, colors.toolbar_text);
+    palette.setColor(QPalette::Base, colors.field);
+    palette.setColor(QPalette::Text, colors.text);
+    theme.palette = move(palette);
+    theme.colors = move(colors);
+    theme.dark = dark;
+}
+
+bool set_extension_colors(QWidget& window, StringView colors_json)
+{
+    if (window.property(PRIVATE_WINDOW_PROPERTY).toBool())
+        return false;
+    auto old = s_extension_themes.constFind(&window);
+    if (old != s_extension_themes.cend() && old->json == colors_json)
+        return false;
+
+    auto parsed = JsonValue::from_string(colors_json);
+    if (parsed.is_error() || !parsed.value().is_object() || parsed.value().as_object().is_empty())
+        return s_extension_themes.remove(&window);
+
+    auto& theme = s_extension_themes[&window];
+    theme.json = MUST(String::from_utf8(colors_json));
+    update_palette(window, theme, parsed.value().as_object());
+    return true;
+}
+
+void refresh_extension_colors()
+{
+    // An extension can leave any of the colors up to the browser. Reapply its choices on top of the new palette.
+    for (auto it = s_extension_themes.begin(); it != s_extension_themes.end(); ++it) {
+        auto parsed = MUST(JsonValue::from_string(it->json));
+        update_palette(*it.key(), it.value(), parsed.as_object());
+    }
+}
+
 // NB: A palette is marked as private by its color for visited links, which nothing in the chrome uses.
-QPalette chrome_palette(QWidget const& widget)
+QPalette base_chrome_palette(QWidget const& widget)
 {
     auto palette = widget.palette();
     if (auto const* window = widget.window(); window && window->property(PRIVATE_WINDOW_PROPERTY).toBool())
         palette.setColor(QPalette::LinkVisited, private_chrome.strip);
+    return palette;
+}
+
+QPalette chrome_palette(QWidget const& widget)
+{
+    auto palette = base_chrome_palette(widget);
+    if (!s_extension_themes.isEmpty() && !is_private(palette) && !has_increased_contrast()) {
+        auto theme = s_extension_themes.constFind(widget.window());
+        if (theme != s_extension_themes.cend())
+            return theme->palette;
+    }
     return palette;
 }
 
@@ -404,7 +576,18 @@ bool is_private(QPalette const& palette)
 
 ChromeColors const& chrome(QPalette const& palette)
 {
-    return is_private(palette) ? private_chrome : chrome();
+    if (is_private(palette)) {
+#if defined(AK_OS_MACOS)
+        return has_increased_contrast() ? dark_increased_contrast_chrome : private_chrome;
+#else
+        return has_increased_contrast() ? chrome() : private_chrome;
+#endif
+    }
+    for (auto const& theme : std::as_const(s_extension_themes)) {
+        if (palette.isCopyOf(theme.palette) && !has_increased_contrast())
+            return theme.colors;
+    }
+    return chrome();
 }
 
 ChromeColors const& chrome(QWidget const& widget)
@@ -414,7 +597,15 @@ ChromeColors const& chrome(QWidget const& widget)
 
 bool is_dark(QPalette const& palette)
 {
-    return is_private(palette) || is_dark();
+    if (is_private(palette))
+        return true;
+    if (!has_increased_contrast()) {
+        for (auto const& theme : std::as_const(s_extension_themes)) {
+            if (palette.isCopyOf(theme.palette))
+                return theme.dark;
+        }
+    }
+    return is_dark();
 }
 
 bool is_dark(QWidget const& widget)
@@ -455,6 +646,21 @@ PanelColors const& panel(QPalette const& palette)
 PanelColors const& panel(QWidget const& widget)
 {
     return panel(chrome_palette(widget));
+}
+
+SuggestionColors suggestion_colors(QPalette const& palette, bool hovered)
+{
+    auto const& colors = chrome(palette);
+    auto const& panel_colors = panel(palette);
+    if (!colors.field_hover.isValid())
+        return { panel_colors.text, panel_colors.muted };
+
+    // The list shares the focused address field's background, even when the theme
+    // gives it the opposite lightness from the rest of the interface.
+    if (!hovered)
+        return { colors.text, colors.muted };
+    auto background = ChromeStyle::over(panel_colors.control, colors.field_focused);
+    return { readable(colors.text, background), readable(colors.muted, background) };
 }
 
 struct AccentColor {

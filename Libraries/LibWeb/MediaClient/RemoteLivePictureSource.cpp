@@ -4,15 +4,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibIPC/TransportHandleFFI.h>
+#include <LibMediaCodecs/Limits.h>
 #include <LibWeb/MediaClient/Client.h>
-#include <LibWeb/MediaClient/HeldVideoPicture.h>
 #include <LibWeb/MediaClient/RemoteLivePictureSource.h>
+
+class PictureFeedClientEndpoint;
 
 namespace MediaClient {
 
-NonnullOwnPtr<RemoteLivePictureSource> RemoteLivePictureSource::create(Client const& client)
+NonnullOwnPtr<RemoteLivePictureSource> RemoteLivePictureSource::create(Client const& client, Function<void()> on_connection_lost)
 {
-    auto* source = RustFFI::media_client_live_picture_source_create(client.m_client);
+    auto* source = RustFFI::media_client_live_picture_source_create(
+        client.m_client, new Function<void()>(move(on_connection_lost)),
+        [](void* context) { (*static_cast<Function<void()>*>(context))(); },
+        [](void* context) { delete static_cast<Function<void()>*>(context); });
     return adopt_own(*new RemoteLivePictureSource(source, client.generation()));
 }
 
@@ -32,12 +38,20 @@ bool RemoteLivePictureSource::has_lost_connection() const
     return RustFFI::media_client_live_picture_source_has_lost_connection(m_source);
 }
 
-void RemoteLivePictureSource::add_picture(Media::VideoFrame const& picture, MonotonicTime captured_at, Function<void()> on_released)
+ErrorOr<IPC::ChannelEnd<PictureFeedServerEndpoint>> RemoteLivePictureSource::create_feed()
 {
-    VERIFY(HeldVideoPicture::can_lend(picture));
-    auto* held = new HeldVideoPicture { picture, move(on_released) };
-    auto ffi_picture = held->to_ffi();
-    RustFFI::media_client_live_picture_source_add_picture(m_source, captured_at.nanoseconds(), &ffi_picture, held, HeldVideoPicture::release);
+    auto channel = TRY((IPC::create_channel<PictureFeedClientEndpoint, PictureFeedServerEndpoint>()));
+    TRY(channel.first.handle().hand_over_to_rust([this](LadybirdIPCTransportHandle handle) {
+        RustFFI::media_client_live_picture_source_set_feed(m_source, handle);
+    }));
+    return move(channel.second);
+}
+
+void RemoteLivePictureSource::add_black_picture(Gfx::IntSize size)
+{
+    if (size.is_empty() || Media::video_frame_exceeds_limits(size.width(), size.height()))
+        return;
+    RustFFI::media_client_live_picture_source_add_black_picture(m_source, size.width(), size.height());
 }
 
 }

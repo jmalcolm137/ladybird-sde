@@ -743,6 +743,7 @@ impl Generator<'_> {
         if test != 0 {
             self.jump(test_label);
         }
+        self.context.stream.loop_depth += 1;
         self.bind_reachable_label(body_label);
         self.push_control(Control::Loop {
             continue_label,
@@ -770,6 +771,7 @@ impl Generator<'_> {
         } else {
             self.jump(body_label);
         }
+        self.context.stream.loop_depth -= 1;
         self.bind_label(end_label);
 
         self.end_disposal();
@@ -1196,7 +1198,9 @@ impl Generator<'_> {
             break_label: end_label,
             kind: LoopKind::Ordinary,
         });
+        self.context.stream.loop_depth += 1;
         self.sweep_loop_body(statement, target, bindings, value)?;
+        self.context.stream.loop_depth -= 1;
         self.pop_control();
         self.jump(update_label);
         self.bind_label(end_label);
@@ -1228,6 +1232,8 @@ impl Generator<'_> {
             .local_for_loop_values(target)
             .unwrap_or_else(|| self.held_register());
         let cache = self.next_property_lookup_cache();
+        // NB: GetIterator records the kind of iterator it got where IteratorNextUnpack reads it.
+        let keyed_feedback = self.next_keyed_feedback();
         self.put(op::GetIterator {
             dst_iterator_object: object,
             dst_iterator_next: next,
@@ -1239,6 +1245,7 @@ impl Generator<'_> {
                 GetIteratorMode::SyncAllowFastArray
             } as u8,
             cache,
+            keyed_feedback,
         });
 
         let outer_handler = self.handler();
@@ -1282,13 +1289,16 @@ impl Generator<'_> {
                 iterator_object: object,
                 iterator_next: next,
                 iterator_done,
+                keyed_feedback,
             });
             self.jump_if(iterator_done, end_label);
         }
 
         // NB: What goes wrong in the iterator itself is no reason to close it.
         self.set_handler(Some(close_handler));
+        self.context.stream.loop_depth += 1;
         self.sweep_loop_body(statement, target, bindings, value)?;
+        self.context.stream.loop_depth -= 1;
         self.jump(update_label);
         self.pop_control();
         self.set_handler(outer_handler);
@@ -1794,6 +1804,8 @@ impl Generator<'_> {
         let next = self.held_register();
         let done = self.held_register();
         let cache = self.next_property_lookup_cache();
+        // NB: GetIterator records the kind of iterator it got where the steps below read it.
+        let keyed_feedback = self.next_keyed_feedback();
         self.put(op::GetIterator {
             dst_iterator_object: object,
             dst_iterator_next: next,
@@ -1801,6 +1813,7 @@ impl Generator<'_> {
             iterable: value,
             mode: GetIteratorMode::SyncAllowFastArray as u8,
             cache,
+            keyed_feedback,
         });
 
         let outer_handler = self.handler();
@@ -1847,6 +1860,7 @@ impl Generator<'_> {
                     iterator_object: object,
                     iterator_next: next,
                     iterator_done: done,
+                    keyed_feedback,
                 });
                 self.set_handler(element_handler);
                 self.bind_label(after_step);
@@ -1875,6 +1889,7 @@ impl Generator<'_> {
                 iterator_object: object,
                 iterator_next: next,
                 iterator_done: done,
+                keyed_feedback,
             });
             self.set_handler(element_handler);
             self.bind_pattern_element(item, row, element_value, mode)?;

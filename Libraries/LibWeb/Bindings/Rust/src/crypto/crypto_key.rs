@@ -17,10 +17,11 @@ use libjs_rust::api::{
 
 use crate::bindings::conversions::create_uint8_array;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, create_dictionary_object};
-use crate::bindings::realm_data::{WrapperWorld, wrapper_world_of};
+use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::crypto::crypto_algorithms::hybrid_kem_kind_from_name;
 
@@ -119,7 +120,6 @@ impl InternalAlgorithmData {
 /// keeps the realm of the object alive, and with it the world.
 #[derive(Trace)]
 struct CachedAlgorithmObject {
-    #[gc(untraced)]
     world: WrapperWorld,
     object: StoredValue,
 }
@@ -147,7 +147,7 @@ fn create_key_algorithm_object(cx: &BrandedCallContext<'_>, name: &Utf16String) 
     object.create_data_property_or_throw(
         cx.vm(),
         const { &PropertyKey::from_constant_string("name") },
-        Value::from_string(PrimitiveString::create(cx.vm(), name.clone())),
+        Value::from_utf16_string(cx.vm(), name.clone()),
     )?;
     Ok(object)
 }
@@ -203,7 +203,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             object.create_data_property_or_throw(
                 vm,
                 &PropertyKey::from_utf8("namedCurve"),
-                Value::from_string(PrimitiveString::create(vm, named_curve.clone())),
+                Value::from_utf16_string(vm, named_curve.clone()),
             )?;
             Ok(object)
         }
@@ -388,10 +388,6 @@ const ALGORITHM_AES: u8 = 4;
 const ALGORITHM_HMAC: u8 = 5;
 const ALGORITHM_KMAC: u8 = 6;
 
-fn data_clone_error(message: &[u8]) -> Exception {
-    Exception::Dom("DataCloneError", Utf16String::from_ascii(message))
-}
-
 fn encode_identifier(serialized: &mut SerializationWriter, identifier: &[u8]) {
     serialized.write_utf16_string(&Utf16String::from_ascii(identifier));
 }
@@ -400,14 +396,14 @@ fn encode_identifier(serialized: &mut SerializationWriter, identifier: &[u8]) {
 fn decode_identifier(
     serialized: &mut SerializationReader,
     identifiers: &[&[u8]],
-    unknown_message: &[u8],
+    unknown_message: &str,
 ) -> WebIdlResult<u8> {
     let identifier = serialized.read_utf16_string()?;
     identifiers
         .iter()
         .position(|candidate| identifier == Utf16String::from_ascii(candidate))
         .map(|index| u8::try_from(index).expect("an identifier list is short"))
-        .ok_or_else(|| data_clone_error(unknown_message))
+        .ok_or_else(|| Exception::dom("DataCloneError", unknown_message))
 }
 
 impl Serializable for CryptoKey {
@@ -495,12 +491,12 @@ impl Serializable for CryptoKey {
 
         // 1. Initialize the [[type]] internal slot of value to serialized.[[Type]].
         let r#type = if for_storage {
-            decode_identifier(serialized, &KEY_TYPES, b"Unknown structured serialize key type")?
+            decode_identifier(serialized, &KEY_TYPES, "Unknown structured serialize key type")?
         } else {
             u8::try_from(serialized.read_i32()?)
                 .ok()
                 .filter(|&r#type| usize::from(r#type) < KEY_TYPES.len())
-                .ok_or_else(|| data_clone_error(b"Invalid structured serialize key type"))?
+                .ok_or_else(|| Exception::dom("DataCloneError", "Invalid structured serialize key type"))?
         };
 
         // 2. Initialize the [[extractable]] internal slot of value to serialized.[[Extractable]].
@@ -509,7 +505,7 @@ impl Serializable for CryptoKey {
         // 3. Initialize the [[algorithm]] internal slot of value to the sub-deserialization of serialized.[[Algorithm]].
         let algorithm_type = serialized.read_u8()?;
         if algorithm_type > ALGORITHM_KMAC {
-            return Err(data_clone_error(b"Invalid CryptoKey algorithm"));
+            return Err(Exception::dom("DataCloneError", "Invalid CryptoKey algorithm"));
         }
         let name = serialized.read_utf16_string()?;
         let (mut modulus_length, mut public_exponent, mut hash, mut named_curve, mut length) =
@@ -538,18 +534,18 @@ impl Serializable for CryptoKey {
         let mut usages = Vec::new();
         for _ in 0..usage_count {
             let usage = if for_storage {
-                decode_identifier(serialized, &KEY_USAGES, b"Unknown structured serialize key usage")?
+                decode_identifier(serialized, &KEY_USAGES, "Unknown structured serialize key usage")?
             } else {
                 Some(serialized.read_u8()?)
                     .filter(|&usage| usize::from(usage) < KEY_USAGES.len())
-                    .ok_or_else(|| data_clone_error(b"Invalid structured serialize key usage"))?
+                    .ok_or_else(|| Exception::dom("DataCloneError", "Invalid structured serialize key usage"))?
             };
             usages.push(KEY_USAGE_VALUES[usize::from(usage)]);
         }
 
         // 5. Initialize the [[handle]] internal slot of value to serialized.[[Handle]].
         let Ok(handle_tag) = HandleTag::try_from(serialized.read_u8()?) else {
-            return Err(data_clone_error(b"Invalid CryptoKey handle tag"));
+            return Err(Exception::dom("DataCloneError", "Invalid CryptoKey handle tag"));
         };
         let mut buffers: Vec<&[u8]> = Vec::new();
         let (mut has_ec_parameters, mut ec_parameters, mut has_ec_public_key) = (false, Vec::new(), false);
@@ -588,7 +584,7 @@ impl Serializable for CryptoKey {
             _ => false,
         };
         if has_handle_of_another_type {
-            return Err(data_clone_error(b"Invalid CryptoKey handle components"));
+            return Err(Exception::dom("DataCloneError", "Invalid CryptoKey handle components"));
         }
         let Ok(handle) = KeyHandle::from_stored(
             handle_tag,
@@ -598,7 +594,7 @@ impl Serializable for CryptoKey {
             okp_curve,
             hybrid_kem_kind_from_name(&name),
         ) else {
-            return Err(data_clone_error(b"Invalid CryptoKey handle components"));
+            return Err(Exception::dom("DataCloneError", "Invalid CryptoKey handle components"));
         };
         let key = Self::create(cx.vm(), handle);
 

@@ -56,21 +56,6 @@ impl From<Utf16View<'_>> for RustFfiHtmlUtf16View {
     }
 }
 
-#[cfg(test)]
-impl RustFfiHtmlUtf16View {
-    /// What a test's stand-in for the host was handed, as text.
-    pub(crate) fn to_test_string(self) -> String {
-        let code_units = if self.length == 0 {
-            Vec::new()
-        } else if !self.latin1.is_null() {
-            Utf16View::Latin1(unsafe { ak::slice_from_raw_parts(self.latin1, self.length) }).to_utf16()
-        } else {
-            unsafe { ak::slice_from_raw_parts(self.utf16, self.length) }.to_vec()
-        };
-        String::from_utf16(&code_units).unwrap()
-    }
-}
-
 /// Whether any code unit is something other than the ASCII whitespace the tree builder ignores for "frameset-ok".
 pub fn contains_non_whitespace(view: Utf16View<'_>) -> bool {
     match view {
@@ -143,24 +128,23 @@ impl CodeUnits {
         self.insert(self.len(), code_units);
     }
 
-    pub fn insert(&mut self, offset: usize, code_units: Utf16View<'_>) {
+    pub fn insert(&mut self, offset: usize, view: Utf16View<'_>) {
         // NB: Input given as UTF-16, such as a string that a script writes, mostly has only code units that fit in a
         //     byte, and then stays at a byte each.
-        let fits_in_bytes = |code_units: &[u16]| code_units.iter().all(|&code_unit| code_unit <= 0xFF);
         if self.is_empty() {
-            *self = match code_units {
-                Utf16View::Utf16(code_units) if fits_in_bytes(code_units) => {
+            *self = match view {
+                Utf16View::Utf16(code_units) if view.fits_in_latin1() => {
                     Self::Latin1(code_units.iter().map(|&code_unit| code_unit as u8).collect())
                 }
-                _ => Self::from(code_units),
+                _ => Self::from(view),
             };
             return;
         }
-        match (&mut *self, code_units) {
+        match (&mut *self, view) {
             (Self::Latin1(input), Utf16View::Latin1(code_units)) => {
                 input.insert_many(offset, code_units.iter().copied());
             }
-            (Self::Latin1(input), Utf16View::Utf16(code_units)) if fits_in_bytes(code_units) => {
+            (Self::Latin1(input), Utf16View::Utf16(code_units)) if view.fits_in_latin1() => {
                 input.insert_many(offset, code_units.iter().map(|&code_unit| code_unit as u8));
             }
             (Self::Utf16(input), Utf16View::Latin1(code_units)) => {
@@ -228,8 +212,8 @@ impl CodeUnits {
     }
 
     /// Appends code units as they are. Unlike `append()`, a string that is empty keeps its buffer.
-    pub fn push_slice(&mut self, code_units: Utf16View<'_>) {
-        match (&mut *self, code_units) {
+    pub fn push_slice(&mut self, view: Utf16View<'_>) {
+        match (&mut *self, view) {
             (Self::Latin1(string), Utf16View::Latin1(code_units)) => string.extend_from_slice(code_units),
             (Self::Utf16(string), Utf16View::Utf16(code_units)) => string.extend_from_slice(code_units),
             (Self::Utf16(string), Utf16View::Latin1(code_units)) => {
@@ -237,9 +221,7 @@ impl CodeUnits {
             }
             // NB: Input stored as UTF-16 is mostly code units that fit in a byte, which keeps this at a byte each
             //     and in the buffer it already has.
-            (Self::Latin1(string), Utf16View::Utf16(code_units))
-                if code_units.iter().all(|&code_unit| code_unit <= 0xFF) =>
-            {
+            (Self::Latin1(string), Utf16View::Utf16(code_units)) if view.fits_in_latin1() => {
                 string.extend(code_units.iter().map(|&code_unit| code_unit as u8));
             }
             (Self::Latin1(string), Utf16View::Utf16(code_units)) => {
@@ -251,7 +233,6 @@ impl CodeUnits {
         }
     }
 
-    /// Appends a code point. A surrogate is replaced with U+FFFD REPLACEMENT CHARACTER.
     #[inline(always)]
     pub fn push_code_point(&mut self, code_point: u32) {
         if let Self::Latin1(code_units) = self
@@ -270,15 +251,7 @@ impl CodeUnits {
         let Self::Utf16(code_units) = self else {
             unreachable!();
         };
-        match code_point {
-            0xD800..=0xDFFF => code_units.push(0xFFFD),
-            0..=0xFFFF => code_units.push(code_point as u16),
-            _ => {
-                let offset = code_point - 0x10000;
-                code_units.push(0xD800 | (offset >> 10) as u16);
-                code_units.push(0xDC00 | (offset & 0x3FF) as u16);
-            }
-        }
+        ak::unicode_utils::code_point_to_utf16(code_point, |unit| code_units.push(unit));
     }
 }
 
@@ -336,6 +309,19 @@ mod tests {
     }
 
     #[test]
+    fn appending_utf16_widens_at_the_first_non_latin1_chunk() {
+        let mut input = CodeUnits::new();
+        let mut chunk = [0xff; 129];
+        input.push_slice(Utf16View::Utf16(&chunk));
+        assert!(matches!(input, CodeUnits::Latin1(_)));
+        chunk[128] = 0x100;
+        input.push_slice(Utf16View::Utf16(&chunk));
+        assert!(matches!(input, CodeUnits::Utf16(_)));
+        assert_eq!(input.slice(0..chunk.len()), Utf16View::Latin1(&[0xff; 129]));
+        assert_eq!(input.slice_from(chunk.len()), Utf16View::Utf16(&chunk));
+    }
+
+    #[test]
     fn wide_code_units_widen_the_input_in_place() {
         let mut input = CodeUnits::default();
         input.append(Utf16View::Latin1(b"<p>caf\xe9</p>"));
@@ -354,12 +340,11 @@ mod tests {
         assert!(matches!(string, CodeUnits::Latin1(_)));
         string.push_code_point(0x2014);
         string.push_code_point(0x1f600);
-        string.push_code_point(0xd83d);
         string.push_ascii_str("ok");
         string.push_slice(Utf16View::Latin1(b"\xe9"));
         string.push_slice(Utf16View::Utf16(&code_units("\u{2014}")));
         assert!(matches!(string, CodeUnits::Utf16(_)));
-        assert_eq!(string, "a\u{e9}\u{2014}\u{1f600}\u{fffd}ok\u{e9}\u{2014}");
+        assert_eq!(string, "a\u{e9}\u{2014}\u{1f600}ok\u{e9}\u{2014}");
         string.clear();
         string.push_slice(Utf16View::Latin1(b"a"));
         assert!(matches!(string, CodeUnits::Latin1(_)));

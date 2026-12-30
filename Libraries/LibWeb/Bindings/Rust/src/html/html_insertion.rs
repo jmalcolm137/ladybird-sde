@@ -8,16 +8,16 @@
 //! https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Utf16View, Vm};
+use libjs_rust::api::{Utf16View, Vm};
 use libweb_rust::dom::bindings::{
-    self as dom_bindings, ElementNamePart, HookException, OnMainThread, OnMainThreadByContract, ParserScriptingMode,
-    TreeLink, XmlSerializationException,
+    self as dom_bindings, ElementNamePart, OnMainThread, OnMainThreadByContract, ParserScriptingMode, TreeLink,
+    XmlSerializationException,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::dom_node::{DomNode, check_validity, dom_exception, hook_exception_in_realm};
+use crate::bindings::dom_node::{DomNode, check_validity};
 use crate::bindings::interface::Ref;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::element::relevant_global_object_of_node_document;
@@ -30,22 +30,6 @@ use crate::trusted_types::trusted_html_parser_options::{
 };
 use crate::trusted_types::trusted_type_policy::{DocumentType, get_trusted_type_compliant_input};
 use crate::trusted_types::trusted_type_policy_factory::{HTML_NAMESPACE, SVG_NAMESPACE};
-
-unsafe extern "C" {
-    fn web_html_insertion_parse_xml_fragment(
-        exception: *mut HookException,
-        target: &NodeCell,
-        markup: usize,
-        result: *mut *const NodeCell,
-    ) -> bool;
-    fn web_html_insertion_node_document_is_xml_document(node: &NodeCell) -> bool;
-    fn web_html_insertion_create_body_element(
-        exception: *mut HookException,
-        node: &NodeCell,
-        result: *mut *const NodeCell,
-    ) -> bool;
-    fn web_html_insertion_insert(parent: &NodeCell, node: &NodeCell, child: Option<&NodeCell>);
-}
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-parser-mode
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,16 +114,14 @@ fn is_template_element(node: &DomNode, cx: impl OnMainThread) -> bool {
 
 /// The host of a DocumentFragment node.
 fn host(fragment: &DomNode, cx: impl OnMainThread) -> Option<DomNode> {
-    // SAFETY: The node is wrapped before anything calls into C++.
-    unsafe { dom_bindings::document_fragment_host(cx, fragment.cell()) }.map(node_of)
+    dom_bindings::document_fragment_host(cx, fragment.cell()).map(node_of)
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#target-for-html-insertion
 pub(crate) fn target_for_html_insertion(element: &DomNode, cx: impl OnMainThread) -> DomNode {
     // 1. If element is a template element, then return element's template contents.
     if is_template_element(element, cx) {
-        // SAFETY: The node is wrapped before anything calls into C++.
-        return node_of(unsafe { dom_bindings::template_contents(cx, element.cell()) });
+        return node_of(dom_bindings::template_contents(cx, element.cell()));
     }
 
     // 2. Return element.
@@ -149,8 +131,7 @@ pub(crate) fn target_for_html_insertion(element: &DomNode, cx: impl OnMainThread
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parent-for-html-insertion
 pub(crate) fn parent_for_html_insertion(node: &DomNode, cx: impl OnMainThread) -> WebIdlResult<Option<DomNode>> {
     // 1. Let parent be node's parent.
-    // SAFETY: The node is wrapped before anything calls into C++.
-    let parent = unsafe { dom_bindings::tree_link(cx, node.cell(), TreeLink::Parent) }.map(node_of);
+    let parent = dom_bindings::tree_link(cx, node.cell(), TreeLink::Parent).map(node_of);
 
     // 2. If parent is null, then return null.
     let Some(parent) = parent else {
@@ -159,7 +140,7 @@ pub(crate) fn parent_for_html_insertion(node: &DomNode, cx: impl OnMainThread) -
 
     // 3. If parent is a template element, then throw a "HierarchyRequestError" DOMException.
     if is_template_element(&parent, cx) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "HierarchyRequestError",
             "Cannot insert HTML into the children of a template element",
         ));
@@ -174,7 +155,7 @@ pub(crate) fn parent_for_html_insertion(node: &DomNode, cx: impl OnMainThread) -
     }
 
     // 5. Throw a "HierarchyRequestError" DOMException.
-    Err(dom_exception(
+    Err(Exception::dom(
         "HierarchyRequestError",
         "Cannot insert HTML into this parent",
     ))
@@ -222,7 +203,7 @@ pub(crate) fn filter_and_pre_insert_html(
 ) -> WebIdlResult<()> {
     // 1. If parent is an html element, then throw a "HierarchyRequestError" DOMException.
     if is_html_html_element(parent, cx) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "HierarchyRequestError",
             "Cannot insert HTML into an html element",
         ));
@@ -255,7 +236,7 @@ pub(crate) fn filter_and_replace_with_html(
 ) -> WebIdlResult<()> {
     // 1. If parent is an html element, then throw a "HierarchyRequestError" DOMException.
     if is_html_html_element(parent, cx) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "HierarchyRequestError",
             "Cannot insert HTML into an html element",
         ));
@@ -343,21 +324,9 @@ pub(crate) fn fragment_parsing_algorithm_steps(
     //    fragment parsing algorithm given target and markup.
     // NOTE: Sanitization is not supported for XML documents.
     if mode == FragmentParserMode::Legacy && is_in_xml_document(target) {
-        let mut exception = HookException::new();
-        let mut fragment = core::ptr::null();
-        // SAFETY: The target is live, the slot holds no exception, and the bindings run on the main thread.
-        if !unsafe {
-            web_html_insertion_parse_xml_fragment(
-                &raw mut exception,
-                target.cell(),
-                markup.raw_identity(),
-                &raw mut fragment,
-            )
-        } {
-            return Err(hook_exception_in_realm(realm_for_exceptions(target), &mut exception));
-        }
-        // SAFETY: C++ gives a live DocumentFragment node.
-        return Ok(node_of(unsafe { &*fragment }));
+        return dom_bindings::parse_xml_fragment(cx, target.cell(), markup)
+            .map(node_of)
+            .map_err(|message| Exception::dom("SyntaxError", &message));
     }
 
     // 2. Let safe be true if mode is Safe; otherwise false.
@@ -386,50 +355,41 @@ pub(crate) fn fragment_parsing_algorithm_steps(
         true => ParserScriptingMode::Fragment,
         false => ParserScriptingMode::Inert,
     };
-    // SAFETY: Nothing here calls into C++ after this.
-    let fragment = unsafe {
-        dom_bindings::parse_html_fragment(
-            cx,
-            target.cell(),
-            markup,
-            allow_declarative_shadow_roots,
-            scripting_mode,
-            fast_path == FragmentFastPath::Allow,
-            sanitizer_config.map(Box::new),
-        )
-    };
+    let fragment = dom_bindings::parse_html_fragment(
+        cx,
+        target.cell(),
+        markup,
+        allow_declarative_shadow_roots,
+        scripting_mode,
+        fast_path == FragmentFastPath::Allow,
+        sanitizer_config.map(Box::new),
+    );
     Ok(node_of(fragment))
 }
 
 pub(crate) fn is_in_xml_document(node: &DomNode) -> bool {
-    // SAFETY: The node is live, and the bindings run on the main thread.
-    unsafe { web_html_insertion_node_document_is_xml_document(node.cell()) }
-}
-
-/// The realm that an exception of C++ is thrown in: the current realm of a call of the bindings, or else, for C++ that
-/// runs a legacy HTML sink, the relevant realm of the node.
-fn realm_for_exceptions(node: &DomNode) -> Gc<Realm> {
-    Vm::of_this_thread()
-        .current_realm()
-        .unwrap_or_else(|| relevant_global_object_of_node_document(node).shape().realm())
+    !dom_bindings::is_in_html_document(node.on_main_thread(), node.cell())
 }
 
 /// The result of creating an element given node's node document, "body", and the HTML namespace.
-pub(crate) fn create_body_element(node: &DomNode) -> WebIdlResult<DomNode> {
-    let mut exception = HookException::new();
-    let mut element = core::ptr::null();
-    // SAFETY: The node is live, the slot holds no exception, and the bindings run on the main thread.
-    if !unsafe { web_html_insertion_create_body_element(&raw mut exception, node.cell(), &raw mut element) } {
-        return Err(hook_exception_in_realm(realm_for_exceptions(node), &mut exception));
-    }
-    // SAFETY: C++ gives a live element.
-    Ok(node_of(unsafe { &*element }))
+pub(crate) fn create_body_element(node: &DomNode) -> DomNode {
+    create_body_element_with_registry_of(node, None)
+}
+
+/// The result of creating an element given node's node document, "body", and the HTML namespace, with the custom
+/// element registry looked up given `registry_node`, if any, rather than the default one.
+pub(crate) fn create_body_element_with_registry_of(node: &DomNode, registry_node: Option<&DomNode>) -> DomNode {
+    dom_bindings::create_body_element(node.on_main_thread(), node.cell(), registry_node.map(DomNode::cell)).into()
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-insert
 pub(crate) fn insert(node: &DomNode, parent: &DomNode, child: Option<&DomNode>) {
-    // SAFETY: The nodes are live, and the bindings run on the main thread.
-    unsafe { web_html_insertion_insert(parent.cell(), node.cell(), child.map(DomNode::cell)) }
+    dom_bindings::insert(
+        node.on_main_thread(),
+        node.cell(),
+        parent.cell(),
+        child.map(DomNode::cell),
+    );
 }
 
 /// The compliantString and compliantOptions of a legacy HTML sink: the result of invoking the get trusted type
@@ -468,6 +428,31 @@ pub(crate) fn get_trusted_type_compliant_input_for_legacy_sink(
     };
     Ok((compliant_string, trusted_options))
 }
+
+/// The compliantHTML and compliantOptions of a method of node that takes HTML and options and does not sanitize: the
+/// result of invoking the get trusted type compliant input algorithm with node's relevant global object, html, options,
+/// and sink.
+pub(crate) fn get_trusted_type_compliant_input_for_unsafe_sink(
+    vm: &Vm,
+    node: &DomNode,
+    html: TrustedHTMLOrDOMString,
+    options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    sink: &str,
+) -> WebIdlResult<(Utf16String, SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions)> {
+    get_trusted_type_compliant_input(
+        vm,
+        relevant_global_object_of_node_document(node),
+        html,
+        options,
+        sink,
+        DocumentType::Html,
+        true,
+    )
+}
+
+/// AD-HOC: The spec has the innerHTML and outerHTML getters pass true for require well-formed, and so throw for a node of
+///         an XML document whose markup wouldn't be well-formed — but sites depend on getting the markup anyway.
+pub(crate) const GETTERS_REQUIRE_WELL_FORMED: bool = false;
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#fragment-serializing-algorithm-steps
 /// NB: With outer, LibWeb serializes node itself, which outerHTML returns, rather than a fictional node whose only child
@@ -562,7 +547,7 @@ fn xml_serialization_exception(exception: XmlSerializationException) -> Exceptio
             "CDATA section data contains a CDATA section end delimiter"
         }
     };
-    dom_exception("InvalidStateError", message)
+    Exception::dom("InvalidStateError", message)
 }
 
 /// The result of the HTML fragment serialization algorithm with node, serializableShadowRoots, and shadowRoots, which

@@ -117,32 +117,63 @@ impl StyleEngine {
             return true;
         }
         self.ensure_invalidation_answerable();
+        let mut unmoving = match self.retained.live_style.as_deref_mut() {
+            Some(live) => std::mem::take(&mut *live.facts_keeping_geometry),
+            None => FastSet::default(),
+        };
         let current = self.current_invalidation();
-        self.retained.projection.any_change_since_seal(|node, change| {
-            current.is_none_or(|(live, map)| self.change_may_affect_layout_geometry(live, map, node, change))
-        })
+        let may_move = self.retained.projection.any_change_since_seal(|node, change| {
+            current.is_none_or(|(live, map)| {
+                self.change_may_affect_layout_geometry(live, map, node, change, &mut unmoving)
+            })
+        });
+        if let Some(live) = self.retained.live_style.as_deref_mut() {
+            *live.facts_keeping_geometry = unmoving;
+        }
+        may_move
     }
 
     /// Whether settling `change`, a pending change to one element's facts or relations, may move
     /// layout geometry: whether the elements it restyles may come to match, or stop matching, a
-    /// rule that may move geometry, or substitute the element's attributes.
+    /// rule that may move geometry, or substitute the element's attributes. `unmoving` holds the
+    /// facts asked about since the rules last changed that only rules keeping geometry test.
     fn change_may_affect_layout_geometry(
         &self,
         live: &Live,
         map: &InvalidationMap,
         node: StyleNodeID,
         change: ElementChange,
+        unmoving: &mut FastSet<Trigger>,
     ) -> bool {
         let program = &self.retained.rules;
         let rule_moves = |entry: u32| program.rule_may_affect_layout_geometry(live.index.rule_of(entry));
-        let moves = |trigger: Trigger| {
-            map.effects(&trigger).any(|effect| rule_moves(effect.entry))
-                || map.lone_entries(&trigger).any(rule_moves)
-                || map
-                    .queries_testing(&trigger)
-                    .any(|(query, _)| rule_moves(map.relative_entry(query)))
+        // OPTIMIZATION: The same classes often change again and again, so the rules testing a fact are only read
+        //               the first time it is asked about. Facts no rule tests are quick to look up, and are not
+        //               kept, so the names a page makes up do not pile up here.
+        let mut moves = |trigger: Trigger| {
+            if unmoving.contains(&trigger) {
+                return false;
+            }
+            let mut entries = map
+                .effects(&trigger)
+                .map(|effect| effect.entry)
+                .chain(map.lone_entries(&trigger))
+                .chain(
+                    map.queries_testing(&trigger)
+                        .map(|(query, _)| map.relative_entry(query)),
+                )
+                .peekable();
+            if entries.peek().is_none() {
+                return false;
+            }
+            if entries.any(rule_moves) {
+                return true;
+            }
+            unmoving.insert(trigger);
+            false
         };
         let feature = match change {
+            ElementChange::Text(argument) => return moves(Trigger::Text(argument)),
             ElementChange::State(fact) => return moves(Trigger::State(fact)),
             ElementChange::Id(old, new) => {
                 return [old, new].into_iter().any(|id| !id.is_none() && moves(Trigger::Id(id)));
@@ -163,7 +194,7 @@ impl StyleEngine {
             }
             LocalFeatureKey::CustomState(state) => moves(Trigger::CustomState(state)),
             LocalFeatureKey::Emptiness => moves(Trigger::Emptiness),
-            LocalFeatureKey::Language => cfg!(target_os = "macos") || moves(Trigger::Language),
+            LocalFeatureKey::Language => bridge::GenericFontLanguage::CHOOSES_FONTS || moves(Trigger::Language),
             LocalFeatureKey::Directionality => moves(Trigger::Directionality),
             LocalFeatureKey::HeadingLevel => moves(Trigger::Heading),
             LocalFeatureKey::Part(part) => moves(Trigger::Part(part)),
@@ -289,6 +320,20 @@ mod tests {
 
         let (mut engine, nodes) = document_with_rules(".moved { transform: scale(2); }");
         add_class(&mut engine, nodes[3], "moved");
+        assert!(engine.pending_transaction_may_affect_layout_geometry());
+    }
+
+    #[test]
+    fn rules_added_after_a_geometry_read_may_make_the_same_inputs_affect_layout_geometry() {
+        let (mut engine, nodes) = document_with_rules(".paint { background-color: green; }");
+        add_class(&mut engine, nodes[1], "paint");
+        assert!(!engine.pending_transaction_may_affect_layout_geometry());
+        run_style_update(&mut engine, nodes[0]);
+
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(&mut engine, sheet, ".paint { width: 10px; }");
+        run_style_update(&mut engine, nodes[0]);
+        add_class(&mut engine, nodes[2], "paint");
         assert!(engine.pending_transaction_may_affect_layout_geometry());
     }
 

@@ -4,56 +4,38 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{call, can_be_held_weakly, preserve_identity_of_value_held_weakly};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::weak_map::WeakMap;
 
-/// %WeakMap.prototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct WeakMapPrototype {
-    base: Object,
-}
+/// %WeakMap.prototype.get%, which JIT code calls through a runtime helper.
+pub(crate) static GET_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::get);
+/// %WeakMap.prototype.has%, which JIT code calls through a runtime helper.
+pub(crate) static HAS_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::has);
+/// %WeakMap.prototype.set%, which JIT code calls through a runtime helper.
+pub(crate) static SET_FUNCTION: RawNativeFunctionPointer = raw_native!(WeakMapPrototype::set);
 
-define_object_class!(WeakMapPrototype, extends: [Object], methods: {
-    initialize: WeakMapPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(WeakMapPrototype);
 
 fn typed_this_weak_map(vm: &Vm) -> ThrowCompletionOr<Gc<WeakMap>> {
     typed_this_object::<WeakMap>(vm, "WeakMap")
 }
 
 impl WeakMapPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<WeakMapPrototype> {
-        realm.create_prototype_object(vm, |_| WeakMapPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -62,23 +44,18 @@ impl WeakMapPrototype {
         };
 
         define_native_function(&names.delete_, raw_native!(WeakMapPrototype::delete_), 1);
-        define_native_function(&names.get, raw_native!(WeakMapPrototype::get), 1);
+        define_native_function(&names.get, GET_FUNCTION, 1);
         define_native_function(&names.getOrInsert, raw_native!(WeakMapPrototype::get_or_insert), 2);
         define_native_function(
             &names.getOrInsertComputed,
             raw_native!(WeakMapPrototype::get_or_insert_computed),
             2,
         );
-        define_native_function(&names.has, raw_native!(WeakMapPrototype::has), 1);
-        define_native_function(&names.set, raw_native!(WeakMapPrototype::set), 2);
+        define_native_function(&names.has, HAS_FUNCTION, 1);
+        define_native_function(&names.set, SET_FUNCTION, 2);
 
         // 24.3.3.6 WeakMap.prototype [ @@toStringTag ], https://tc39.es/ecma262/#sec-weakmap.prototype-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.WeakMap.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "WeakMap");
     }
 
     // 24.3.3.2 WeakMap.prototype.delete ( key ), https://tc39.es/ecma262/#sec-weakmap.prototype.delete

@@ -111,7 +111,7 @@ TEST_CASE(fresh_database_migrates_to_the_latest_schema)
     for (auto table : { "Sessions"sv, "SessionTabs"sv, "SessionUsedSteps"sv, "SessionHistories"sv, "SessionNestedHistories"sv, "SessionEntries"sv, "SessionUpgradeInsecureNavigations"sv })
         EXPECT(TRY_OR_FAIL(database->table_exists(table)));
 
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 16u });
 }
 
 TEST_CASE(deleting_a_session_cascades_through_its_tabs)
@@ -158,7 +158,7 @@ TEST_CASE(version_4_database_migrates_to_the_latest_schema)
     rewind_sessions_schema_to_version_4(*database);
 
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 16u });
     EXPECT(TRY_OR_FAIL(database->table_exists("SessionUpgradeInsecureNavigations"sv)));
     EXPECT_EQ(select_i64(*database, "SELECT pinned FROM SessionTabs WHERE id = 2;"_string), 0);
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE id = 1 AND width IS NULL;"_string), 1);
@@ -183,7 +183,7 @@ TEST_CASE(version_12_local_file_roots_migrate_to_held_local_file_content)
     TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 12 WHERE store = 'Sessions';"sv));
 
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 16u });
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/a.html';"_string), 1);
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'https://b.example/';"_string), 0);
 }
@@ -208,12 +208,39 @@ TEST_CASE(version_13_file_entries_migrate_to_held_local_file_content)
     TRY_OR_FAIL(database->execute_raw("UPDATE SchemaVersions SET version = 13 WHERE store = 'Sessions';"sv));
 
     EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
-    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 14u });
+    EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 16u });
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/a.html';"_string), 1);
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/b.pdf';"_string), 1);
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/c.html';"_string), 1);
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'file:///tmp/missing.html';"_string), 0);
     EXPECT_EQ(select_i64(*database, "SELECT held_local_file_content FROM SessionEntries WHERE url = 'https://d.example/';"_string), 0);
+}
+
+TEST_CASE(sessions_survive_the_migration_from_versions_14_and_15)
+{
+    for (u32 version : { 14u, 15u, 16u }) {
+        auto database = create_session_database();
+        {
+            auto store = TRY_OR_FAIL(SessionStore::create(*database));
+            auto tab = open_tab(*store, TRY_OR_FAIL(store->window_opened()), "about:blank"sv);
+            store->update_tab_state({ .tab_id = tab, .history = make_snapshot({ "https://a.example/"sv, "https://b.example/"sv }), .url = parse_url("https://b.example/"sv) });
+            store->flush_dirty_state();
+        }
+        if (version == 15u)
+            TRY_OR_FAIL(database->execute_raw("ALTER TABLE SessionEntries ADD COLUMN is_browser_html INTEGER NOT NULL DEFAULT 0;"sv));
+        TRY_OR_FAIL(database->execute_raw(ByteString::formatted("UPDATE SchemaVersions SET version = {} WHERE store = 'Sessions';", version)));
+
+        EXPECT_EQ(TRY_OR_FAIL(SessionStore::migrate_schema(*database)), Database::MigrationOutcome::Success);
+        EXPECT_EQ(TRY_OR_FAIL(database->schema_version("Sessions"sv)), Optional<u32> { 16u });
+        EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM pragma_table_info('SessionEntries') WHERE name = 'is_browser_html';"_string), 0);
+
+        auto store = TRY_OR_FAIL(SessionStore::create(*database));
+        auto unit = TRY_OR_FAIL(store->take_most_recently_closed());
+        VERIFY(unit.has_value());
+        EXPECT_EQ(unit->tabs.size(), 1uz);
+        VERIFY(unit->tabs[0].history.has_value());
+        EXPECT_EQ(unit->tabs[0].history->entries.size(), 2uz);
+    }
 }
 
 TEST_CASE(pushed_tab_state_flushes_to_rows)
@@ -713,19 +740,30 @@ TEST_CASE(closing_a_window_demotes_all_member_tabs)
     auto third = TRY_OR_FAIL(store->tab_opened({ .window_id = window, .initial_url = parse_url("about:blank"sv), .insertion_index = {}, .is_active = SessionStore::IsActive::No }));
     store->update_tab_state({ .tab_id = first, .history = make_snapshot({ "https://a.example/"sv }), .url = parse_url("https://a.example/"sv) });
     store->update_tab_state({ .tab_id = third, .history = make_snapshot({ "https://c.example/"sv }), .url = parse_url("https://c.example/"sv) });
-    (void)blank;
-
     TRY_OR_FAIL(store->window_closing({ .window_id = window, .active_tab_index = 2, .closed_at = UnixDateTime::now() }));
 
     EXPECT_EQ(select_i64(*database, "SELECT COUNT(*) FROM Sessions WHERE kind = 2;"_string), 1);
 
-    auto unit = TRY_OR_FAIL(store->take_most_recently_closed());
+    // Fail on the second tab. The first must still belong to the closed window, and the same ID must work on retry.
+    auto destination = TRY_OR_FAIL(store->window_opened());
+    SessionStore::WindowRestore restore { destination, 3 };
+    TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER FailRestore BEFORE UPDATE OF session_id ON SessionTabs WHEN OLD.tab_ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+    EXPECT(store->take_closed_unit(window, restore).is_error());
+    EXPECT(store->has_closed_units());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 3);
+    TRY_OR_FAIL(database->execute_raw("DROP TRIGGER FailRestore;"sv));
+
+    auto unit = TRY_OR_FAIL(store->take_closed_unit(window, restore));
     EXPECT(unit.has_value());
+    EXPECT(!store->has_closed_units());
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", destination))), 3);
+    EXPECT_EQ(select_i64(*database, "SELECT active_tab_index FROM Sessions WHERE kind = 0;"_string), 2);
     EXPECT(unit->was_window);
     EXPECT_EQ(unit->tabs.size(), 3uz);
     EXPECT_EQ(unit->active_tab_index, 2);
     EXPECT_EQ(unit->tabs[0].active_url.serialize(), "https://a.example/"sv);
     EXPECT_EQ(unit->tabs[1].active_url.serialize(), "about:blank"sv);
+    EXPECT_EQ(unit->tabs[1].tab_id, blank);
     EXPECT(!unit->tabs[1].history.has_value());
     EXPECT(unit->tabs[2].history.has_value());
 }
@@ -951,9 +989,27 @@ TEST_CASE(any_recently_closed_unit_can_be_reopened)
     EXPECT_EQ(closed[0].closed_at, UnixDateTime::from_seconds_since_epoch(102));
     EXPECT_EQ(store->recently_closed_units(2).size(), 2u);
 
-    auto middle = TRY_OR_FAIL(store->take_closed_unit(closed[1].id));
+    // A prepared tab goes between two open tabs. If moving the row fails, the same
+    // closed ID must still work without disturbing the destination window.
+    auto first = open_tab(*store, window, "https://first.example/"sv);
+    auto last = open_tab(*store, window, "https://last.example/"sv);
+    SessionStore::WindowRestore restore { window, 1, 1 };
+    TRY_OR_FAIL(database->execute_raw("CREATE TRIGGER FailRestore BEFORE UPDATE OF session_id ON SessionTabs WHEN NEW.session_id != OLD.session_id BEGIN SELECT RAISE(ABORT, 'injected'); END;"sv));
+    EXPECT(store->take_closed_unit(closed[1].id, restore).is_error());
+    EXPECT_EQ(store->recently_closed_units(10).size(), 3u);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT COUNT(*) FROM SessionTabs WHERE session_id = {};", window))), 2);
+    TRY_OR_FAIL(database->execute_raw("DROP TRIGGER FailRestore;"sv));
+
+    auto middle = TRY_OR_FAIL(store->take_closed_unit(closed[1].id, restore));
     EXPECT(middle.has_value());
     EXPECT_EQ(middle->tabs[0].active_url.serialize(), "https://b.example/"sv);
+    auto tab_at = [&](int index) {
+        return select_i64(*database, MUST(String::formatted("SELECT id FROM SessionTabs WHERE session_id = {} AND tab_ordinal = {};", window, index)));
+    };
+    EXPECT_EQ(tab_at(0), first);
+    EXPECT_EQ(tab_at(1), middle->tabs[0].tab_id);
+    EXPECT_EQ(tab_at(2), last);
+    EXPECT_EQ(select_i64(*database, MUST(String::formatted("SELECT active_tab_index FROM Sessions WHERE id = {};", window))), 1);
     EXPECT(!TRY_OR_FAIL(store->take_closed_unit(closed[1].id)).has_value());
 
     auto newest = TRY_OR_FAIL(store->take_most_recently_closed());

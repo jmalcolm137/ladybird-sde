@@ -31,6 +31,7 @@ new partitions without renumbering existing ones.
 | 10 | RustUnaligned | Unclassified Rust storage with less than pointer alignment |
 | 11 | Callable | Function pointers and callable storage |
 | 12 | Bytecode | Interpreter instructions |
+| 13 | ThirdParty | Allocations of third-party libraries that accept an allocator |
 
 ## Allocating arrays
 
@@ -47,8 +48,10 @@ data remains part of its owner even if the container can grow out of line.
 
 ## Limits
 
-AK selects a mimalloc heap per partition on each allocating thread.
-This separates active pages. An empty page can change hands, and
-mimalloc manages the heaps of threads that exit. Selection of a heap
-does not reserve an address range for the process lifetime. The address
-and thread sanitizer builds use the system allocator.
+[LibAllocator](LibAllocator.md) reserves disjoint address ranges for
+each partition for the lifetime of the heap, including after pages are
+returned to the OS. Different types in one partition can reuse storage.
+Builds with `ENABLE_LADYBIRD_ALLOCATOR=OFF` use the system allocator
+without heap separation. This includes address, memory and thread
+sanitizer builds. Linux binaries also use the system allocator when
+the running kernel's page size is neither 4 nor 16 KiB.

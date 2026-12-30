@@ -71,7 +71,7 @@ bool CrashReportStore::is_saved_report_name(StringView name)
         return all_of(suffix.substring_view(prefix.length(), 6), is_ascii_alphanumeric);
     };
     for (auto type : { ProcessType::Browser, ProcessType::WebContent,
-             ProcessType::RequestServer, ProcessType::ImageDecoder, ProcessType::MediaServer, ProcessType::AudioServer, ProcessType::CameraServer, ProcessType::VideoDecoderServer, ProcessType::Compositor, ProcessType::WebRTCClient }) {
+             ProcessType::RequestServer, ProcessType::ImageDecoder, ProcessType::MediaServer, ProcessType::AudioServer, ProcessType::CameraServer, ProcessType::ScreenCaptureServer, ProcessType::VideoDecoderServer, ProcessType::Compositor, ProcessType::WebRTCClient }) {
         if (has_process_name(process_name_from_type(type)))
             return true;
     }
@@ -611,15 +611,25 @@ Optional<String> CrashReportStore::website(ByteString const& name) const
 ErrorOr<void> CrashReportStore::remove_websites_saved_since(UnixDateTime since) const
 {
     auto directory = TRY(open_report_directory(m_directory));
+    Optional<Error> removal_error;
     Core::DirIterator iterator(directory.path().string(), Core::DirIterator::SkipDots);
     while (iterator.has_next()) {
         auto name = iterator.next_path();
         if (!name.ends_with(website_suffix))
             continue;
         auto status = owned_regular_file_at(directory, name);
-        if (status.has_value() && status->modified >= since)
-            (void)remove_file_at(directory, name);
+        if (!status.has_value() || status->modified < since)
+            continue;
+        auto result = remove_file_at(directory, name);
+        if (result.is_error() && result.error().code() != ENOENT && !removal_error.has_value())
+            removal_error = result.release_error();
     }
+    // A previous attempt may have unlinked the last website but failed to sync the directory.
+    TRY(sync_directory(directory));
+    if (removal_error.has_value())
+        return removal_error.release_value();
+    if (iterator.has_error())
+        return iterator.error();
     return {};
 }
 

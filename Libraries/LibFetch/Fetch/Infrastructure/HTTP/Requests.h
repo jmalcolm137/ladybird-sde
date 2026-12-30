@@ -281,7 +281,10 @@ public:
     [[nodiscard]] HTTP::Cookie::SameSiteStatus same_site_status() const;
     [[nodiscard]] HTTP::Cookie::SameSiteContext same_site_context() const;
     [[nodiscard]] URL::Origin const* initiator_origin_other_than_client() const;
+    [[nodiscard]] Optional<HTTP::Cookie::SameSiteStatus> reloaded_document_same_site_status() const { return m_reloaded_document_same_site_status; }
     void set_reloaded_document_same_site_status(HTTP::Cookie::SameSiteStatus status) { m_reloaded_document_same_site_status = status; }
+    [[nodiscard]] bool uses_top_level_navigation_state() const { return m_uses_top_level_navigation_state; }
+    void set_uses_top_level_navigation_state(bool uses_top_level_navigation_state) { m_uses_top_level_navigation_state = uses_top_level_navigation_state; }
 
     [[nodiscard]] Optional<URL::Origin> const& top_level_navigation_initiator_origin() const { return m_top_level_navigation_initiator_origin; }
     void set_top_level_navigation_initiator_origin(Optional<URL::Origin> top_level_navigation_initiator_origin) { m_top_level_navigation_initiator_origin = move(top_level_navigation_initiator_origin); }
@@ -350,6 +353,9 @@ public:
     [[nodiscard]] Vector<URL::URL>& url_list() { return m_url_list; }
     void set_url_list(Vector<URL::URL> url_list) { m_url_list = move(url_list); }
 
+    [[nodiscard]] bool redirected_by_extension() const { return m_redirected_by_extension; }
+    void set_redirected_by_extension(bool value) { m_redirected_by_extension = value; }
+
     [[nodiscard]] u8 redirect_count() const { return m_redirect_count; }
     void set_redirect_count(u8 redirect_count) { m_redirect_count = redirect_count; }
 
@@ -400,7 +406,6 @@ public:
 
     [[nodiscard]] NonnullRefPtr<Request> clone() const;
 
-    void add_range_header(u64 first, Optional<u64> const& last);
     void add_origin_header();
 
     [[nodiscard]] bool cross_origin_embedder_policy_allows_credentials() const;
@@ -517,6 +522,9 @@ private:
 
     Optional<HTTP::Cookie::SameSiteStatus> m_reloaded_document_same_site_status;
 
+    // AD-HOC: Whether the request uses the cookies and network partition of a top-level navigation, though it is not one.
+    bool m_uses_top_level_navigation_state { false };
+
     // https://fetch.spec.whatwg.org/#request-top-level-navigation-initiator-origin
     // A request has an associated top-level navigation initiator origin, which is an origin or null. Unless stated otherwise it is null.
     Optional<URL::Origin> m_top_level_navigation_initiator_origin;
@@ -627,6 +635,7 @@ private:
     // A request has an associated redirect count. Unless stated otherwise, it is zero.
     // NOTE: '4.4. HTTP-redirect fetch' infers a limit of 20.
     u8 m_redirect_count { 0 };
+    bool m_redirected_by_extension { false };
 
     // https://fetch.spec.whatwg.org/#concept-request-response-tainting
     // A request has an associated response tainting, which is "basic", "cors", or "opaque". Unless stated otherwise,
@@ -660,7 +669,6 @@ private:
 };
 
 FETCH_API StringView request_destination_to_string(Request::Destination);
-FETCH_API Optional<Request::Destination> translate_potential_destination(Utf16View potential_destination);
 FETCH_API bool destination_is_script_like(Request::Destination);
 
 FETCH_API StringView request_mode_to_string(Request::Mode);

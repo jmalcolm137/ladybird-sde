@@ -16,13 +16,20 @@
 #include <AK/Weakable.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Timer.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibRequests/CacheSizes.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 #include <RequestServer/SiteBinding.h>
+
+namespace RequestServer {
+
+struct SiteGrant;
+
+}
 
 namespace WebView {
 
@@ -39,6 +46,9 @@ struct NavigationRequestSites {
 struct NavigationFrame {
     u64 frame_id { 0 };
     i64 parent_frame_id { -1 };
+    Optional<URL::Origin> document_origin {};
+    Optional<URL::URL> inherited_url {};
+    Optional<URL::URL> parent_document_url {};
 
     bool operator==(NavigationFrame const&) const = default;
 };
@@ -54,7 +64,7 @@ public:
     // The top-level site whose requests this RequestServer makes, or nothing for the one that serves the UI process and
     // requests under no site.
     Optional<Utf16String> const& site() const { return m_site; }
-    BrowsingSession& session() const { return *m_session; }
+    BrowsingSession* session() const { return m_session.ptr(); }
     ByteString const& cache_path() const { return m_cache_path; }
 
     Requests::RequestControlClient& control_client() { return *m_control_client; }
@@ -64,6 +74,7 @@ public:
     HashTable<int> const& client_ids() const { return m_client_ids; }
     bool is_retired() const { return m_retired; }
     bool has_client(int client_id) const { return m_client_ids.contains(client_id); }
+    bool has_client_or_ui_client(int client_id) const;
 
     // Whether the client is one this RequestServer handed out for a navigation that the UI process fetches.
     bool has_navigation_client(int client_id) const { return m_navigation_clients.contains(client_id); }
@@ -76,9 +87,11 @@ public:
 private:
     friend class RequestServerManager;
 
-    RequestServerInstance(NonnullRefPtr<BrowsingSession>, Optional<Utf16String> site, ByteString cache_path);
+    RequestServerInstance(BrowsingSession&, Optional<Utf16String> site, ByteString cache_path);
 
-    NonnullRefPtr<BrowsingSession> m_session;
+    bool is_idle() const { return m_client_ids.is_empty() && m_pending_cache_clears == 0; }
+
+    WeakPtr<BrowsingSession> m_session;
     Optional<Utf16String> m_site;
     ByteString m_cache_path;
 
@@ -86,6 +99,7 @@ private:
     RefPtr<Requests::RequestClient> m_ui_client;
     HashTable<int> m_client_ids;
     HashTable<int> m_client_ids_retiring_without_delay;
+    HashMap<int, Utf16String> m_fallback_client_sites;
     struct NavigationClient {
         // The client's top-level site, or nothing for one bound to no site.
         Optional<Utf16String> top_level_site;
@@ -94,6 +108,7 @@ private:
     };
     HashMap<int, NavigationClient> m_navigation_clients;
     RefPtr<Core::Timer> m_idle_timer;
+    size_t m_pending_cache_clears { 0 };
     bool m_retired { false };
 
     // As last reported by the RequestServer.
@@ -124,7 +139,7 @@ public:
     RefPtr<RequestServerInstance> instance_for_client(int client_id);
     void for_each_instance(Function<IterationDecision(RequestServerInstance&)> const&);
 
-    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding);
+    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {}, Vector<RequestServer::SiteGrant> const& sites = {});
 
     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
     // the session's RequestServer with no site.
@@ -143,7 +158,7 @@ public:
     void web_request_interception_changed();
 
     NonnullRefPtr<Core::Promise<Requests::CacheSizes>> estimate_cache_size_accessed_since(UnixDateTime since);
-    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since);
+    NonnullRefPtr<Core::Promise<Empty>> clear_cache(UnixDateTime since, BrowsingDataScope);
     // Clears what the disk cache keeps of the documents whose top-level site is the one given.
     void clear_cache_of_site(Utf16String const& site);
 
@@ -152,6 +167,8 @@ public:
     // The process of the client is about to exit for good, such as for a discarded tab. If no other client of its
     // RequestServer is left then, nothing is likely to need that server soon, so it is retired right away.
     void retire_without_delay_once_disconnected(int client_id);
+
+    void retire_session(BrowsingSession&);
 
 private:
     ErrorOr<NonnullRefPtr<RequestServerInstance>> launch(NonnullRefPtr<BrowsingSession>, Optional<Utf16String> site);
@@ -165,7 +182,7 @@ private:
     ByteString cache_path_for_site(Utf16String const& site) const;
     ByteBuffer load_or_create_site_cache_key() const;
     bool is_live_cache_path(ByteString const&) const;
-    Vector<ByteString> dormant_site_cache_paths();
+    Vector<ByteString> site_cache_paths(Optional<Error>* = nullptr);
 
     // Enforce the user's combined cache size limit with least-recently-used eviction.
     // Caches of sites without a RequestServer are evicted whole.

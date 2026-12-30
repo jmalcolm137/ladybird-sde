@@ -34,9 +34,9 @@ static SourcePosition source_position(size_t line, size_t column)
     return { static_cast<u32>(line), static_cast<u32>(column) };
 }
 
-static void report_diagnostics(RustStyleSheetParse const& parse)
+static void report_diagnostics(ParsedStyleSheet const* parse)
 {
-    rust_css_syntax_visit_diagnostics(parse.handle(), [](u16 const* values, size_t value_count, FfiSyntaxDiagnostic const* diagnostic_pointer) {
+    rust_css_syntax_visit_diagnostics(parse, [](u16 const* values, size_t value_count, FfiSyntaxDiagnostic const* diagnostic_pointer) {
         auto const& diagnostic = *diagnostic_pointer;
         VERIFY(to_underlying(diagnostic.code) <= to_underlying(FfiSyntaxDiagnosticCode::InvalidRuleContext));
         auto required_value = [&](size_t offset, size_t length) {
@@ -173,6 +173,12 @@ static void report_declaration_error(u16 const* values, size_t value_count, FfiS
     }
 }
 
+static void report_parse_errors(ParsedStyleSheet const* parse)
+{
+    report_diagnostics(parse);
+    rust_css_syntax_visit_declaration_errors(parse, report_declaration_error);
+}
+
 RustStyleSheetParse Parser::parse_stylesheet(Utf16View source)
 {
     auto context = make_parse_context(ParseContextMode::Syntax);
@@ -187,6 +193,9 @@ void Parser::parse_stylesheet_off_thread(ParsingParams const& params, Utf16Strin
     //     stays where it is rather than from this frame's copy, which is moved away below.
     auto source_storage = make<Utf16String>(move(source));
     auto input = ffi_utf16_view(*source_storage);
+    // NB: The document URL can change while the worker parses.
+    ByteString document_url { context->document_url };
+    context->context.document_url = document_url.bytes();
     auto const* parse_context = &context->context;
 
     // NB: Retain all borrowed input storage and GC roots on the main thread. The worker only
@@ -195,15 +204,14 @@ void Parser::parse_stylesheet_off_thread(ParsingParams const& params, Utf16Strin
         return RustStyleSheetParse { rust_parse_css_stylesheet_syntax(input, parse_context) };
     };
     Platform::run_on_thread_pool<RustStyleSheetParse>(move(parse),
-        [source = move(source_storage), parser = move(parser), context = move(context), document = GC::Root<DOM::Document const>::create(params.document.ptr()), on_complete = move(on_complete)](RustStyleSheetParse result) mutable {
+        [source = move(source_storage), parser = move(parser), context = move(context), document_url = move(document_url), document = GC::Root<DOM::Document const>::create(params.document.ptr()), on_complete = move(on_complete)](RustStyleSheetParse result) mutable {
             on_complete(move(result));
         });
 }
 
 RustRuleList RustStyleSheetParse::native_rules() const
 {
-    report_diagnostics(*this);
-    rust_css_syntax_visit_declaration_errors(handle(), report_declaration_error);
+    report_parse_errors(m_parse);
     return RustRuleList { rust_css_syntax_native_rules(handle()) };
 }
 
@@ -211,7 +219,7 @@ Optional<RustRule> Parser::parse_as_css_rule(Utf16View source)
 {
     auto context = make_parse_context(ParseContextMode::Syntax);
     RustStyleSheetParse parse { rust_parse_css_rule_syntax(ffi_utf16_view(source), rule_context_bytes(), false, &context.context) };
-    report_diagnostics(parse);
+    report_diagnostics(parse.handle());
     if (rust_css_syntax_root_count(parse.handle()) != 1)
         return {};
     rust_css_syntax_visit_declaration_errors(parse.handle(), report_declaration_error);
@@ -221,50 +229,22 @@ Optional<RustRule> Parser::parse_as_css_rule(Utf16View source)
     return rules.at(0);
 }
 
-RustDeclarationBlock Parser::parse_as_property_declaration_block(Utf16View source, bool* parsed_cleanly)
-{
-    auto context = make_parse_context(ParseContextMode::Syntax);
-    // https://drafts.csswg.org/cssom/#parse-a-css-declaration-block
-    // 1. Let declarations be the returned declarations from invoking parse a block’s contents with string.
-    auto* handle = rust_parse_css_block_syntax(ffi_utf16_view(source), rule_context_bytes(), &context.context, false);
-    RustStyleSheetParse parse { handle };
-    report_diagnostics(parse);
-    rust_css_syntax_visit_declaration_errors(parse.handle(), report_declaration_error);
-    if (parsed_cleanly)
-        *parsed_cleanly = rust_css_syntax_parse_is_clean(parse.handle());
-    return RustDeclarationBlock { rust_css_syntax_parse_declaration_block(handle) };
-}
-
-Vector<DevToolsStyleDeclaration> Parser::parse_as_devtools_property_declaration_block(Utf16View source)
-{
-    auto context = make_parse_context(ParseContextMode::Syntax);
-    RustStyleSheetParse parse { rust_parse_css_block_syntax(ffi_utf16_view(source), rule_context_bytes(), &context.context, true) };
-    report_diagnostics(parse);
-    Vector<DevToolsStyleDeclaration> result;
-    rust_css_syntax_visit_root_declarations(parse.handle(), &result, [](void* context, u16 const* values, size_t value_count, FfiSyntaxDeclaration const* declaration_pointer) {
-        auto& result = *static_cast<Vector<DevToolsStyleDeclaration>*>(context);
-        auto const& declaration = *declaration_pointer;
-        report_declaration_error(values, value_count, &declaration);
-        VERIFY(declaration.preserve_source_text);
-        result.append(DevToolsStyleDeclaration {
-            .name = Utf16FlyString::from_utf16(utf16_value(values, value_count, declaration.name_offset, declaration.name_length)),
-            .value = Utf16String::from_utf16(utf16_value(values, value_count, declaration.value_source_offset, declaration.value_source_length)),
-            .important = declaration.important ? Important::Yes : Important::No,
-            .is_custom_property = declaration.is_property && declaration.property_id == to_underlying(PropertyID::Custom),
-            .is_name_valid = declaration.rejection == FfiDeclarationRejection::None || declaration.rejection == FfiDeclarationRejection::InvalidValue,
-            .is_valid = declaration.is_property && declaration.parsed_value,
-        });
-    });
-    return result;
-}
-
-RefPtr<StyleValue const> Parser::parse_as_descriptor_value(Utf16View source, AtRuleID at_rule_id, DescriptorID descriptor_id)
+RustStyleValueHandle Parser::parse_as_descriptor_value(Utf16View source, AtRuleID at_rule_id, DescriptorID descriptor_id)
 {
     auto context = make_parse_context(ParseContextMode::Syntax);
     auto* value = rust_parse_css_descriptor(&context.context, to_underlying(at_rule_id), ffi_utf16_view(CSS::to_string(descriptor_id)), ffi_utf16_view(source));
     if (!value)
-        return nullptr;
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(value));
+        return {};
+    return RustStyleValueHandle { static_cast<StyleValueFFI::StyleValueData const*>(value) };
+}
+
+}
+
+namespace Web {
+
+void DOM::RustFFI::web_css_report_parse_errors(CSS::Parser::ValueParserFFI::ParsedStyleSheet const* parse)
+{
+    CSS::Parser::report_parse_errors(parse);
 }
 
 }

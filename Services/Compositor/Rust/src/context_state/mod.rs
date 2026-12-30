@@ -9,6 +9,7 @@
 mod frames_and_viewport;
 mod gestures_and_scrollbars;
 mod keys_and_pointer;
+mod motion_of_transforms;
 mod scroller_moves;
 mod scrolling;
 mod use_of_scrollers;
@@ -25,15 +26,18 @@ use crate::host::{ContextTimer, Host, PendingFrame, PresentationId, WebContentCl
 use crate::input_event::is_keyboard_scroll_key;
 use crate::keyboard_scroll_controller::{KeyRelease, KeyStep, KeyboardScrollController};
 use crate::overlays::{ContextOverlays, DragImage, UIOverlays};
+use crate::presenting::pacing::PacedTickRequest;
 use crate::scroll_fling_controller::ScrollFlingController;
 use crate::scroll_snap_controller::{ScrollSnapController, SnapScrollStart, StepDecision};
 use crate::scrollbar_controller::{Drag, ScrollbarController};
 use crate::scrollers_in_use::ScrollersInUse;
+use crate::transforms_in_motion::TransformsInMotion;
 use crate::wheel_gesture_routing::{ResolvedLatch, WheelGestureIdAllocator, WheelGestureRouting};
 use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::css_pixels::CssPixels;
 use libcompositing_rust::display_list::commands::{CanvasId, EffectNodeIndex};
 use libcompositing_rust::display_list::replay::layer_filter_cache_key;
+use libcompositing_rust::ipc_types::render_clock_server::messages::RequestWorkerDisplayTickResponse;
 use libcompositing_rust::ipc_types::{
     Compositing_AsyncScrollOperationTracking as AsyncScrollOperationTracking,
     Compositing_ContextVisibility as ContextVisibility, Compositing_RequestedRelativeScroll as RequestedRelativeScroll,
@@ -44,11 +48,12 @@ use libcompositing_rust::ipc_types::{
 use libcompositing_rust::scrolling::smooth_scroll_animation::{Sample, SmoothScrollAnimation};
 use libcompositing_rust::scrolling::wheel_gesture_identity::TouchpadGestureEnd;
 use libcompositing_rust::scrolling::*;
-use libcompositing_rust::visual_context::{ClipNodeData, EffectNodeData};
-use libgfx_rust::{AffineTransform, FloatPoint, FloatSize, IntRect, IntSize, Orientation};
+use libcompositing_rust::visual_context::{ClipNodeData, EffectNodeData, VisualContextTree, WorldTransforms};
+use libgfx_rust::{AffineTransform, FloatPoint, IntRect, IntSize, Orientation};
 use scroller_moves::{ScrollerMoveCause, VisualViewportMoveCause};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct PreparedDisplayListInstallation {
     display_list: DisplayList,
@@ -426,6 +431,7 @@ pub struct ContextState {
     context_user_input_scroll_count: u64,
     wheel_steps_after_scroll_requests: HashMap<AsyncScrollNodeStableID, WheelStepsAfterScrollRequests>,
     scrollers_in_use: ScrollersInUse,
+    transforms_in_motion: TransformsInMotion,
     // The boxes the last frame brought, whose offsets came from that frame's snapshot.
     scroll_nodes_seeded_by_last_frame: HashSet<AsyncScrollNodeStableID>,
     scroll_offsets_differ_from_last_frame: bool,
@@ -449,7 +455,6 @@ pub struct ContextState {
     pointer_position: Option<FloatPoint>,
     pointer_drag: PointerDrag,
     animated_content_was_under_pointer: bool,
-    reported_raster_scale_of_embedding: Option<f64>,
     scroll_fling_controller: ScrollFlingController,
     last_reported_scroll_momentum_step: Option<MouseEvent>,
     reported_scroll_momentum_was_interrupted: bool,
@@ -460,6 +465,21 @@ pub struct ContextState {
     caret_blink_cycle_start_time_ns: Option<i64>,
     input_trace: InputTraceRecorder,
     visibility: ContextVisibility,
+    released_surfaces_while_hidden: bool,
+
+    pub display_id: Option<u64>,
+    pub display_refresh_rate: f64,
+    /// None on a display that never shows high dynamic range.
+    pub display_high_dynamic_range_headroom: Option<f32>,
+    /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
+    pub presents_from_cpu_memory: bool,
+    pub scales_frames_to_fit: bool,
+    /// The viewport size of the frame that the page presented last, which it laid out at.
+    pub size_laid_out_by_page: Option<IntSize>,
+    pub rendering_opportunity_request: PacedTickRequest,
+    pub clock_tick_request: PacedTickRequest,
+    pub worker_display_tick_request: PacedTickRequest,
+    pub worker_display_tick_reply: Option<libipc_rust::Reply<RequestWorkerDisplayTickResponse>>,
 }
 
 // INTEROP: Holding a press beside the thumb pages again after these delays, as in Chromium and Firefox.
@@ -538,6 +558,7 @@ impl ContextState {
             user_input_scroll_counts: Default::default(),
             wheel_steps_after_scroll_requests: Default::default(),
             scrollers_in_use: Default::default(),
+            transforms_in_motion: Default::default(),
             context_user_input_scroll_count: Default::default(),
             scroll_nodes_seeded_by_last_frame: Default::default(),
             scroll_offsets_differ_from_last_frame: Default::default(),
@@ -558,7 +579,6 @@ impl ContextState {
             pointer_position: Default::default(),
             pointer_drag: Default::default(),
             animated_content_was_under_pointer: Default::default(),
-            reported_raster_scale_of_embedding: None,
             scroll_fling_controller: Default::default(),
             last_reported_scroll_momentum_step: Default::default(),
             reported_scroll_momentum_was_interrupted: Default::default(),
@@ -568,26 +588,21 @@ impl ContextState {
             caret_blink_cycle_start_time_ns: Default::default(),
             input_trace: Default::default(),
             visibility: ContextVisibility::Visible,
+            released_surfaces_while_hidden: false,
+            display_id: None,
+            display_refresh_rate: 60.0,
+            display_high_dynamic_range_headroom: None,
+            presents_from_cpu_memory: false,
+            scales_frames_to_fit: false,
+            size_laid_out_by_page: None,
+            rendering_opportunity_request: PacedTickRequest::default(),
+            clock_tick_request: PacedTickRequest::default(),
+            worker_display_tick_request: PacedTickRequest::default(),
+            worker_display_tick_reply: None,
         }
     }
     pub fn web_content_client_id(&self) -> WebContentClientId {
         self.web_content_client_id
-    }
-    /// Tells the main thread the scale the parent of a nested context draws it at, by which it decodes the images the
-    /// context shows, each time that changes.
-    pub fn report_raster_scale_of_embedding(&mut self, raster_scale: FloatSize) {
-        let raster_scale = f64::from(raster_scale.width.max(raster_scale.height));
-        if self.reported_raster_scale_of_embedding == Some(raster_scale) || !raster_scale.is_finite() {
-            return;
-        }
-        self.reported_raster_scale_of_embedding = Some(raster_scale);
-        self.host.post_to_web_content(
-            self.web_content_client_id,
-            compositor_web_content_client::messages::RasterScaleOfEmbeddingChanged {
-                context_id: self.context_id,
-                raster_scale,
-            },
-        );
     }
     pub fn can_dispatch_input_to_web_content(&self) -> bool {
         self.page_id.is_some()
@@ -606,6 +621,19 @@ impl ContextState {
     }
     pub fn display_list(&self) -> Option<Rc<DisplayList>> {
         self.scene.display_list().clone()
+    }
+    pub fn visual_context_tree(&self) -> Option<Arc<VisualContextTree>> {
+        self.scene.visual_context_tree().clone()
+    }
+    /// The part of the layout viewport, in its device pixels, that frames show through the visual viewport.
+    pub fn part_of_layout_viewport_frames_show(&self) -> Option<IntRect> {
+        self.scene.part_of_layout_viewport_frames_show(self.viewport_rect())
+    }
+    pub fn raster_scale_of_frames(&self) -> i32 {
+        self.scene.raster_scale_of_frames()
+    }
+    pub fn world_transforms(&self, tree: &Arc<VisualContextTree>) -> Arc<WorldTransforms> {
+        self.scroll_state_snapshot.world_transforms(tree)
     }
     /// The ids of the image frames that the display list and the filters of the visual context tree draw.
     pub fn image_frame_ids_drawn(&self) -> Vec<u64> {
@@ -762,11 +790,23 @@ impl ContextState {
     pub fn input_trace_mut(&mut self) -> &mut InputTraceRecorder {
         &mut self.input_trace
     }
+
+    pub fn did_receive_page_frame(&mut self, viewport_rect: IntRect) {
+        self.size_laid_out_by_page = Some(crate::presenting::size_of(viewport_rect));
+        self.async_scrolling_viewport_rect = viewport_rect;
+    }
+
     pub fn viewport_size(&self) -> IntSize {
         self.viewport_size
     }
     pub fn visibility(&self) -> ContextVisibility {
         self.visibility
+    }
+    pub fn released_surfaces_while_hidden(&self) -> bool {
+        self.released_surfaces_while_hidden
+    }
+    pub fn did_release_surfaces_while_hidden(&mut self) {
+        self.released_surfaces_while_hidden = true;
     }
     fn has_active_smooth_scroll_animations(&self) -> bool {
         !self.smooth_scroll_animations.is_empty()
@@ -814,6 +854,7 @@ impl ContextState {
             // The frame plans layers for the scrollers now in use.
             ContextTimer::PointerRest => return self.pointer_came_to_rest(),
             ContextTimer::CheckOfScrollersInUse => return self.check_scrollers_in_use(),
+            ContextTimer::CheckOfTransformsInMotion => return self.check_transforms_in_motion(now),
             ContextTimer::CaretBlink => {
                 self.schedule_next_caret_blink(now);
                 // The frame finds what the blink changes in the content hashes of what draws each caret.
@@ -822,9 +863,8 @@ impl ContextState {
             // The core handles the timers of presenting.
             ContextTimer::BackingStoreShrink
             | ContextTimer::SurplusStoreRetirement
-            | ContextTimer::HiddenStoreRetirement
-            | ContextTimer::HiddenLastStoreRetirement
-            | ContextTimer::HiddenTileDrop
+            | ContextTimer::HiddenSurfaceRelease
+            | ContextTimer::HiddenPurgeableTileDrop
             | ContextTimer::SpareTileEviction
             | ContextTimer::TileRasterScratchSurfaceRelease => {}
         }
@@ -849,24 +889,6 @@ impl ContextState {
                 frame_time_nanoseconds: frame_time.nanoseconds(),
                 frame_interval_milliseconds,
                 scroll_offsets: self.scroll_offsets(),
-            },
-        );
-    }
-
-    pub fn post_worker_display_tick(&self) {
-        self.host.post_to_render_clock_of_web_content(
-            self.web_content_client_id,
-            render_clock_client::messages::WorkerDisplayTick {
-                context_id: self.context_id,
-            },
-        );
-    }
-
-    pub fn post_worker_display_tick_refused(&self) {
-        self.host.post_to_render_clock_of_web_content(
-            self.web_content_client_id,
-            render_clock_client::messages::WorkerDisplayTickRefused {
-                context_id: self.context_id,
             },
         );
     }
@@ -917,13 +939,13 @@ impl ContextState {
             || self.has_active_scroll_fling()
     }
 
-    pub fn dispatch_key_event_to_web_content(&self, event: &KeyEvent) {
-        assert!(self.page_id.is_some());
+    pub fn did_finish_keyboard_scroll(&self, dispatch_id: u64, accepted: bool, scroll_count: Option<u64>) {
         self.host.post_to_web_content(
             self.web_content_client_id,
-            compositor_web_content_client::messages::KeyEvent {
-                page_id: self.page_id.unwrap(),
-                event: event.clone(),
+            compositor_web_content_client::messages::DidFinishKeyboardScroll {
+                dispatch_id,
+                performed_default_action: accepted && scroll_count.is_none(),
+                user_input_scroll_count_with_nothing_to_scroll: scroll_count,
             },
         );
     }
@@ -956,7 +978,9 @@ impl ContextState {
             return false;
         };
         let scroll_offsets_of_known_nodes = self.scroll_offsets_by_stable_id();
+        let previous_tree = self.scene.visual_context_tree().clone();
         self.scene.install(Rc::new(update.display_list), update.tree, now);
+        self.note_transforms_the_page_changed(previous_tree, now);
         self.keyboard_scroll_controller.forget_target();
         let previous_scroll_state = std::mem::replace(&mut self.scroll_state_snapshot, update.scroll_state_snapshot);
         self.restart_caret_blink(update.caret_blink_cycle_start_time_ns, now);
@@ -986,7 +1010,9 @@ impl ContextState {
         scroll_offsets_of_known_nodes: &HashMap<AsyncScrollNodeStableID, FloatPoint>,
         previous_scroll_state: Option<ScrollStateSnapshot>,
     ) {
-        let mut async_scrolling_viewport_rect = async_scrolling_state.viewport_rect;
+        if self.size_laid_out_by_page.is_none() {
+            self.async_scrolling_viewport_rect = async_scrolling_state.viewport_rect;
+        }
         self.wheel_gesture_routing
             .did_install_scrolling_state(&async_scrolling_state);
         let box_of_dragged_scrollbar = self.box_of_captured_scrollbar();
@@ -1024,10 +1050,7 @@ impl ContextState {
         } else {
             scroll_offsets_of_known_nodes
         };
-        if let Some(offset) = self.keep_scroll_offsets_of_known_nodes(scroll_offsets_of_known_nodes) {
-            async_scrolling_viewport_rect.x = offset.x as i32;
-            async_scrolling_viewport_rect.y = offset.y as i32;
-        }
+        self.keep_scroll_offsets_of_known_nodes(scroll_offsets_of_known_nodes);
         if let Some(previous_scroll_state) = previous_scroll_state {
             // The scene can keep its previous tree. Reuse its transforms if the retained scroll offsets also agree.
             let tree = self.scene.visual_context_tree_for_compositing();
@@ -1035,7 +1058,6 @@ impl ContextState {
                 .reuse_world_transforms_from(previous_scroll_state, tree);
         }
         self.rebuild_wheel_hit_test_targets();
-        self.async_scrolling_viewport_rect = async_scrolling_viewport_rect;
         self.has_async_scrolling_state = true;
     }
 
@@ -1078,6 +1100,7 @@ impl ContextState {
         if !self.scene.replace_visual_context_tree(visual_context_tree, now) {
             return false;
         }
+        self.note_transforms_the_page_changed(previous_visual_context_tree.clone(), now);
         let compositor_scroll_table_changed = previous_visual_context_tree.is_some_and(|previous| {
             previous.compositor_scroll_table()
                 != self
@@ -1147,12 +1170,8 @@ impl ContextState {
             );
             self.adopt_scrolling_state(async_scrolling_state, scroll_offsets_of_known_nodes, None);
         } else {
-            let kept_viewport_scroll_offset = self.keep_scroll_offsets_of_known_nodes(scroll_offsets_of_known_nodes);
+            self.keep_scroll_offsets_of_known_nodes(scroll_offsets_of_known_nodes);
             self.rebuild_wheel_hit_test_targets();
-            if let Some(offset) = kept_viewport_scroll_offset {
-                self.async_scrolling_viewport_rect.x = offset.x as i32;
-                self.async_scrolling_viewport_rect.y = offset.y as i32;
-            }
         }
         self.adopt_keyboard_scroll_state(keyboard_scroll_state);
     }

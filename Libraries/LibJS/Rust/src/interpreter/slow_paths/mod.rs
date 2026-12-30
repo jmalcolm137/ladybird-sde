@@ -62,13 +62,12 @@ pub(crate) use operators::{
 pub(crate) use property_access::{
     add_private_methods, add_private_name, copy_object_excluding_properties, create_data_property_or_throw,
     define_field, delete_by_id, delete_by_value, get_by_id, get_by_id_cached_accessor, get_by_id_from_jit,
-    get_by_id_with_this, get_by_value, get_by_value_from_jit, get_by_value_uncached, get_by_value_with_this,
-    get_length, get_method, get_object_property_iterator, get_private_by_id, has_private_id,
-    init_object_literal_property, new_object, new_object_with_no_prototype, object_property_iterator_next, put_by_id,
-    put_by_id_with_this, put_by_spread, put_by_value, put_by_value_from_jit, put_by_value_uncached,
-    put_by_value_with_this, put_private_by_id, try_get_by_id_cache_on_primitive, try_get_by_value_cache,
-    try_get_by_value_typed_array, try_put_by_id_cache, try_put_by_value_cache, try_put_by_value_holey_array,
-    try_put_by_value_typed_array,
+    get_by_id_with_this, get_by_value, get_by_value_from_jit, get_by_value_with_this, get_length, get_method,
+    get_object_property_iterator, get_private_by_id, has_private_id, init_object_literal_property, new_object,
+    new_object_with_no_prototype, object_property_iterator_next, put_by_id, put_by_id_from_jit, put_by_id_with_this,
+    put_by_spread, put_by_value, put_by_value_from_jit, put_by_value_with_this, put_private_by_id,
+    try_get_by_id_cache_on_primitive, try_get_by_value_cache, try_get_by_value_typed_array, try_put_by_id_cache,
+    try_put_by_value_cache, try_put_by_value_holey_array, try_put_by_value_typed_array,
 };
 
 /// Values lent by their storage.
@@ -163,6 +162,7 @@ pub(crate) fn helper_coerce_this(vm: u64) -> u64 {
     0
 }
 
+#[inline]
 pub(crate) fn helper_enter_jit_code(vm: u64) -> u64 {
     crate::jit::entry_exit::helper_enter_jit_code(vm_from_helper_argument(vm)) as u64
 }
@@ -188,21 +188,13 @@ pub(crate) fn try_add_own_property(encoded_base: u64, entry_address: u64) -> u64
     // SAFETY: The interpreter passes the first entry of the running instruction's cache.
     // Growing named storage cannot run script or collect garbage, so the entry stays live.
     let entry = unsafe { &*core::ptr::with_exposed_provenance::<PropertyLookupCacheEntry>(entry_address as usize) };
-    if !prepare_cached_property_addition(object, entry, None) {
+    if !prepare_cached_property_addition(object, &entry.get(), None) {
         return 0;
     }
     // The interpreter writes the value before any further calls can move the storage.
     object
         .named_slot_to_initialize(entry.property_offset.get())
         .expose_provenance() as u64
-}
-
-pub(crate) fn can_cache_property_absence(encoded_base: u64) -> u64 {
-    u64::from(
-        Value::from_bits(encoded_base)
-            .as_object()
-            .is_cacheable_for_property_absence(),
-    )
 }
 
 pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 {
@@ -213,10 +205,10 @@ pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 
 
 pub(crate) fn helper_return_promise_to_caller(vm: u64, encoded_value: u64) -> u64 {
     let vm = vm_from_helper_argument(vm);
-    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).0 as u64
+    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).to_bits() as u64
 }
 
 pub(crate) fn helper_handle_raw_native_exception(vm: u64, encoded_exception: u64) -> u64 {
     let vm = vm_from_helper_argument(vm);
-    calls::handle_raw_native_exception(vm, Value::from_bits(encoded_exception)).0 as u64
+    calls::handle_raw_native_exception(vm, Value::from_bits(encoded_exception)).to_bits() as u64
 }

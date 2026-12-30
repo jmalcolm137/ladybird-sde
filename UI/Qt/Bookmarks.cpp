@@ -7,12 +7,14 @@
 #include <LibURL/InternalURLs.h>
 #include <LibURL/URL.h>
 #include <LibWebView/AutocompleteRanker.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/URL.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -24,8 +26,10 @@
 
 namespace Ladybird {
 
-Bookmarks::Bookmarks(BookmarkStore& store)
-    : BookmarkStoreObserver(store)
+static void load_cached_favicon(WebView::BookmarkItem::Bookmark&);
+
+Bookmarks::Bookmarks(WebView::BookmarkStore& store)
+    : WebView::BookmarkStoreObserver(store)
     , WebView::SettingsObserver(Application::settings())
     , m_store(store)
 {
@@ -51,6 +55,18 @@ void Bookmarks::bookmarks_changed()
 
     Application::the().rebuild_bookmarks_menu();
     update_toggle_bookmark_action();
+}
+
+void Bookmarks::bookmark_changed(WebView::BookmarkChange const& change)
+{
+    // A background script can already be editing bookmarks before the first toolbar update reaches us.
+    auto* hub = HubConnection::the_if_connected();
+    if (!hub)
+        return;
+
+    WebView::ExtensionPlaces::for_each_bookmark_change(change, [hub](String const& json) {
+        hub->async_bookmark_changed(json);
+    });
 }
 
 void Bookmarks::appearance_changed()
@@ -116,11 +132,11 @@ void Bookmarks::create_actions()
 
         auto default_title = MUST(UnixDateTime::now().to_string("Saved Tabs %Y-%m-%d"sv));
         Application::the().display_add_bookmark_folder_dialog(default_title)->when_resolved([this, bookmarks = move(bookmarks)](Application::BookmarkDialogResult result) mutable {
-            auto& folder = result.data.get<BookmarkItem::Folder>();
-            auto folder_id = m_store.add_folder(move(folder.title), result.target_folder_id);
-
+            auto& folder = result.data.get<WebView::BookmarkItem::Folder>();
             for (auto& bookmark : bookmarks)
-                add_bookmark(move(bookmark), folder_id);
+                load_cached_favicon(bookmark);
+            if (!m_store.add_folder(move(folder.title), result.target_folder_id, {}, move(bookmarks)).has_value())
+                Application::the().display_error_dialog("Could not save the tabs to a bookmark folder."sv);
         });
     });
     m_bookmark_all_tabs_action->setShortcut(bookmark_all_tabs_shortcut);
@@ -162,6 +178,7 @@ QMenu& Bookmarks::create_menu(QWidget& parent)
     menu->addSeparator();
     menu->addAction(m_toggle_bookmark_action);
     menu->addAction(m_bookmark_all_tabs_action);
+    dismiss_menu_on_tab_selection_change(*menu);
     menu->addAction(m_bookmarks_separator);
     rebuild_menu_items(*menu);
 
@@ -171,7 +188,7 @@ QMenu& Bookmarks::create_menu(QWidget& parent)
     return *menu;
 }
 
-static void load_cached_favicon(BookmarkItem::Bookmark& bookmark)
+static void load_cached_favicon(WebView::BookmarkItem::Bookmark& bookmark)
 {
     if (bookmark.favicon_hash.has_value() && !bookmark.favicon_is_site_fallback)
         return;
@@ -218,10 +235,26 @@ static void load_cached_favicon(BookmarkItem::Bookmark& bookmark)
     }
 }
 
-void Bookmarks::add_bookmark(BookmarkItem::Bookmark bookmark, Optional<String const&> target_folder_id)
+void Bookmarks::add_bookmark(WebView::BookmarkItem::Bookmark bookmark, Optional<String const&> target_folder_id)
 {
     load_cached_favicon(bookmark);
-    m_store.add_bookmark(move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), target_folder_id, bookmark.favicon_is_site_fallback);
+    if (!m_store.add_bookmark(move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), target_folder_id, bookmark.favicon_is_site_fallback).has_value())
+        Application::the().display_error_dialog("Could not save the bookmark."sv);
+}
+
+void Bookmarks::edit_bookmark(String const& id, WebView::BookmarkItem::Bookmark bookmark, WebView::BookmarkStore::FolderChange folder_change)
+{
+    auto saved_item = m_store.find_item_by_id(id);
+    if (!saved_item.has_value() || !saved_item->is_bookmark()) {
+        Application::the().display_error_dialog("This bookmark no longer exists."sv);
+        return;
+    }
+
+    if (!saved_item->bookmark().url.equals(bookmark.url, URL::ExcludeFragment::Yes))
+        load_cached_favicon(bookmark);
+
+    if (!m_store.edit_bookmark(id, move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), bookmark.favicon_is_site_fallback, move(folder_change)))
+        Application::the().display_error_dialog("Could not save changes to the bookmark."sv);
 }
 
 QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, String const& id, Optional<String> target_folder_id, Optional<String> parent_folder_id)
@@ -230,14 +263,15 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
 
     auto add_bookmark = [this, target_folder_id]() {
         Application::the().display_add_bookmark_dialog(target_folder_id)->when_resolved([this](Application::BookmarkDialogResult result) {
-            this->add_bookmark(move(result.data.get<BookmarkItem::Bookmark>()), result.target_folder_id);
+            this->add_bookmark(move(result.data.get<WebView::BookmarkItem::Bookmark>()), result.target_folder_id);
         });
     };
 
     auto add_folder = [this, target_folder_id]() {
         Application::the().display_add_bookmark_folder_dialog({}, target_folder_id)->when_resolved([this](Application::BookmarkDialogResult result) {
-            auto& folder = result.data.get<BookmarkItem::Folder>();
-            m_store.add_folder(move(folder.title), result.target_folder_id);
+            auto& folder = result.data.get<WebView::BookmarkItem::Folder>();
+            if (!m_store.add_folder(move(folder.title), result.target_folder_id).has_value())
+                Application::the().display_error_dialog("Could not save the bookmark folder."sv);
         });
     };
 
@@ -263,18 +297,7 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
                 return;
 
             Application::the().display_edit_bookmark_dialog(*current_bookmark, parent_folder_id)->when_resolved([this, id, parent_folder_id](Application::BookmarkDialogResult result) {
-                auto saved_item = m_store.find_item_by_id(id);
-                if (!saved_item.has_value() || !saved_item->is_bookmark())
-                    return;
-
-                auto& bookmark = result.data.get<BookmarkItem::Bookmark>();
-
-                if (!saved_item->bookmark().url.equals(bookmark.url, URL::ExcludeFragment::Yes))
-                    load_cached_favicon(bookmark);
-
-                m_store.edit_bookmark(id, move(bookmark.url), move(bookmark.title), move(bookmark.favicon_hash), bookmark.favicon_is_site_fallback);
-                if (parent_folder_id != result.target_folder_id)
-                    m_store.move_item(id, result.target_folder_id, NumericLimits<size_t>::max());
+                edit_bookmark(id, move(result.data.get<WebView::BookmarkItem::Bookmark>()), { parent_folder_id, result.target_folder_id });
             });
         });
         add_menu_action(*menu, "Copy Link"sv, [this, id]() {
@@ -298,10 +321,9 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
             if (!current_folder.has_value() || !current_folder->is_folder())
                 return;
             Application::the().display_edit_bookmark_folder_dialog(*current_folder, parent_folder_id)->when_resolved([this, id, parent_folder_id](Application::BookmarkDialogResult result) {
-                auto& folder = result.data.get<BookmarkItem::Folder>();
-                m_store.edit_folder(id, move(folder.title));
-                if (parent_folder_id != result.target_folder_id)
-                    m_store.move_item(id, result.target_folder_id, NumericLimits<size_t>::max());
+                auto& folder = result.data.get<WebView::BookmarkItem::Folder>();
+                if (!m_store.edit_folder(id, move(folder.title), { parent_folder_id, result.target_folder_id }))
+                    Application::the().display_error_dialog("Could not save changes to the bookmark folder."sv);
             });
         });
         add_menu_action(*menu, "Delete Folder"sv, [this, id]() { m_store.remove_item(id); });
@@ -313,6 +335,29 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
 
     menu->addSeparator();
     add_show_bookmarks_bar_menu(*menu);
+    if (type != ContextMenuType::Bar) {
+        if (auto* tab = Application::the().active_tab(); tab && tab->is_loaded()) {
+            auto& view = tab->view();
+            auto request_id = allocate_browser_menu_request_id();
+            auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewBookmarkMenuItems>(view.view_id(), request_id, id);
+            add_extension_menus(*menu, view, ExtensionMenuLocation::Bookmark, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
+        }
+    }
+    return *menu;
+}
+
+QMenu& Bookmarks::create_context_menu_for_items(QWidget& parent, ReadonlySpan<String> ids, Function<void()> on_move, Function<void()> on_delete)
+{
+    auto* menu = new QMenu(&parent);
+    menu->setTitle("Bookmark Selection Context Menu");
+
+    if (auto urls = urls_to_open(ids); !urls.is_empty()) {
+        add_menu_action(*menu, MUST(String::formatted("Open All in Tabs ({})", urls.size())), [this, ids = Vector<String> { ids }]() { open_urls_in_new_tabs(urls_to_open(ids)); });
+        menu->addSeparator();
+    }
+
+    add_menu_action(*menu, "Move to Folder…"sv, move(on_move));
+    add_menu_action(*menu, "Delete"sv, move(on_delete));
     return *menu;
 }
 
@@ -322,7 +367,7 @@ static String bookmark_menu_title(String const& title)
     return MUST(title.replace("\t"sv, " "sv, ReplaceMode::All));
 }
 
-QAction& Bookmarks::create_bookmark_action(QWidget& parent, BookmarkItem const& item, Optional<String const&> parent_folder_id)
+QAction& Bookmarks::create_bookmark_action(QWidget& parent, WebView::BookmarkItem const& item, Optional<String const&> parent_folder_id)
 {
     auto const& bookmark = item.bookmark();
 
@@ -347,12 +392,13 @@ QAction& Bookmarks::create_bookmark_action(QWidget& parent, BookmarkItem const& 
     return *action;
 }
 
-QMenu& Bookmarks::create_folder_menu(QWidget& parent, BookmarkItem const& item, Optional<String const&> parent_folder_id)
+QMenu& Bookmarks::create_folder_menu(QWidget& parent, WebView::BookmarkItem const& item, Optional<String const&> parent_folder_id)
 {
     auto const& folder = item.folder();
 
     auto title = bookmark_menu_title(folder.title.value_or("(no title)"_string));
     auto* menu = ChromeStyle::create_width_limited_menu(qstring_from_ak_string(title), parent);
+    menu->menuAction()->setMenuRole(QAction::NoRole);
     size_t bookmark_count = 0;
 
     for (auto const& child : folder.children) {
@@ -493,22 +539,40 @@ void Bookmarks::open_url_in_new_window(String const& bookmark_id, WebView::IsPri
         Application::the().open_url_in_new_window(bookmark->bookmark().url, is_private);
 }
 
-void Bookmarks::open_folder_in_new_tabs(String const& folder_id) const
+// A folder stands for the bookmarks right inside of it, but not for those in its own folders.
+Vector<URL::URL> Bookmarks::urls_to_open(ReadonlySpan<String> ids) const
 {
-    auto folder = m_store.find_item_by_id(folder_id);
-    if (!folder.has_value() || !folder->is_folder())
-        return;
-
     Vector<URL::URL> urls;
 
-    for (auto const& child : folder->folder().children) {
-        child.data.visit(
-            [&](BookmarkItem::Bookmark const& bookmark) {
-                urls.append(bookmark.url);
-            },
-            [&](BookmarkItem::Folder const&) { });
+    // A bookmark can be given along with the folder that it is in.
+    HashTable<WebView::BookmarkItem const*> seen_items;
+    auto append_if_bookmark = [&](WebView::BookmarkItem const& item) {
+        if (item.is_bookmark() && seen_items.set(&item) == HashSetResult::InsertedNewEntry)
+            urls.append(item.bookmark().url);
+    };
+
+    for (auto const& id : ids) {
+        auto item = m_store.find_item_by_id(id);
+        if (!item.has_value())
+            continue;
+
+        append_if_bookmark(*item);
+        if (item->is_folder()) {
+            for (auto const& child : item->folder().children)
+                append_if_bookmark(child);
+        }
     }
 
+    return urls;
+}
+
+void Bookmarks::open_folder_in_new_tabs(String const& folder_id) const
+{
+    open_urls_in_new_tabs(urls_to_open({ &folder_id, 1 }));
+}
+
+void Bookmarks::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
+{
     // NB: URLs that another application handles go through the view, which knows how to ask about that.
     Vector<URL::URL> internal_urls;
     auto* tab = Application::the().active_tab();
@@ -522,7 +586,7 @@ void Bookmarks::open_folder_in_new_tabs(String const& folder_id) const
     Application::the().open_urls_in_new_tabs(internal_urls);
 }
 
-static void append_autocomplete_bookmarks(BookmarkStore const& store, Vector<WebView::AutocompleteBookmark>& autocomplete_bookmarks, ReadonlySpan<BookmarkItem> items, Optional<String> const& parent_folder)
+static void append_autocomplete_bookmarks(WebView::BookmarkStore const& store, Vector<WebView::AutocompleteBookmark>& autocomplete_bookmarks, ReadonlySpan<WebView::BookmarkItem> items, Optional<String> const& parent_folder)
 {
     for (auto const& item : items) {
         if (item.is_bookmark()) {

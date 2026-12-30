@@ -16,8 +16,8 @@ use libweb_rust::dom::bindings::{self as dom_bindings, RequestSubmitError};
 pub(crate) use libweb_rust::dom::bindings::SelectionMode;
 
 use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{DomNode, dom_exception};
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::interface::{Ref, cell_from_abi, interface_cell};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::dom_token_list::DOMTokenList;
@@ -81,9 +81,7 @@ pub(crate) fn set_action(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
 pub(crate) fn rel_list(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMTokenList>> {
-    let list = dom_bindings::form_element_rel_list(cx, this.cell());
-    // SAFETY: The element keeps the DOMTokenList, a cell of an interface implemented in Rust, alive.
-    Ok(unsafe { cell_from_abi(list.as_ptr()) })
+    Ok(interface_cell(&dom_bindings::form_element_rel_list(cx, this.cell())).object())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
@@ -113,7 +111,7 @@ pub(crate) fn request_submit(
     match dom_bindings::form_element_request_submit(cx, this.cell(), submitter.as_ref().map(DomNode::cell)) {
         Ok(()) => Ok(()),
         Err(RequestSubmitError::NotASubmitButton) => Err(Exception::type_error("The submitter is not a submit button")),
-        Err(RequestSubmitError::NotOwnedByForm) => Err(dom_exception(
+        Err(RequestSubmitError::NotOwnedByForm) => Err(Exception::dom(
             "NotFoundError",
             "The submitter is not owned by this form element",
         )),

@@ -16,6 +16,7 @@ use super::GraphBuilder;
 use crate::CompileFailure;
 use crate::bytecode::EnvironmentCoordinate;
 use crate::bytecode::Operand;
+use crate::code::Dependency;
 use crate::code::Repr;
 use crate::ir::BranchCondition;
 use crate::ir::FrameField;
@@ -85,25 +86,20 @@ impl GraphBuilder<'_, '_> {
                 return Ok(self.emit(Op::LoadFunctionEnvironment { private }, &[address], Some(Repr::Pointer)));
             }
         }
-        if field == FrameField::PrivateEnvironment {
-            let function = self.frame_field(FrameField::Function)?;
-            return Ok(self.emit(
-                Op::LoadFunctionEnvironment { private: true },
-                &[function],
-                Some(Repr::Pointer),
-            ));
-        }
         let executable = self.function.executable;
         let missing = CompileFailure::InvalidBytecode {
             pc: self.function.pc,
             reason: "inlined executable without a function",
         };
         let cell = match field {
-            FrameField::LexicalEnvironment => executable.environment,
+            FrameField::LexicalEnvironment => executable
+                .function_fields
+                .map(|fields| fields.environment)
+                .filter(|cell| !cell.is_null()),
+            FrameField::PrivateEnvironment => executable.private_environment,
             FrameField::Realm => executable.function.map(|function| function.realm),
             FrameField::Executable => Some(executable.cell),
             FrameField::Function => executable.function.map(|function| function.function),
-            FrameField::PrivateEnvironment => unreachable!("loaded from the function above"),
         }
         .ok_or(missing)?;
         self.embed(cell);
@@ -130,6 +126,22 @@ impl GraphBuilder<'_, '_> {
         coordinate: EnvironmentCoordinate,
         read: BindingRead,
     ) -> Result<Flow, CompileFailure> {
+        let final_binding = self.snapshot[self.function.executable.final_bindings]
+            .iter()
+            .find(|binding| binding.coordinate == coordinate)
+            .copied();
+        if let Some(binding) = final_binding {
+            if !binding.is_immutable {
+                self.graph.depend_on(Dependency::CapturedBindingUnassigned {
+                    environment: binding.environment,
+                    index: coordinate.index,
+                });
+            }
+            self.assume(Dependency::OnlyClosure(binding.shared_data));
+            let value = self.global_constant(binding.value);
+            self.write(dst, value)?;
+            return Ok(Flow::Continue);
+        }
         let environment = self.coordinate_environment(coordinate)?;
         let index = coordinate.index;
         let load = match read {
@@ -137,21 +149,20 @@ impl GraphBuilder<'_, '_> {
             _ => Op::LoadEnvironmentBinding { index },
         };
         let binding = self.emit(load, &[environment], Some(Repr::Tagged));
-        // NB: Reading an uninitialized binding of a declarative environment
-        //     throws a ReferenceError, so the instruction continues with the
-        //     binding's value only.
-        let binding = if read != BindingRead::Checked {
-            binding
-        } else {
-            self.check_initialized(binding)?
-        };
-        let binding = match self.snapshot[self.function.executable.captured_bindings]
+        let captured = self.snapshot[self.function.executable.captured_bindings]
             .iter()
             .find(|(captured, _)| *captured == coordinate)
-            .map(|(_, value)| *value)
-        {
-            Some(value) => self.speculate_binding_value(binding, value),
-            None => binding,
+            .map(|(_, value)| *value);
+        let binding = if let Some(constant) = captured.and_then(|value| self.speculate_binding_value(binding, value)) {
+            // NB: An uninitialized binding fails the check for the constant, so it needs no check of its own.
+            constant
+        } else if read == BindingRead::Checked {
+            // NB: Reading an uninitialized binding of a declarative environment
+            //     throws a ReferenceError, so the instruction continues with the
+            //     binding's value only.
+            self.check_initialized(binding)?
+        } else {
+            binding
         };
         self.write(dst, binding)?;
         Ok(Flow::Continue)

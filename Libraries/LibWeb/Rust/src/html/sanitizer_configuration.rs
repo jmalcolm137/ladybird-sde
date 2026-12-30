@@ -13,7 +13,6 @@ use liburl_rust::basic_parse;
 
 use crate::dom::strings::units_start_with_ascii;
 use crate::html::hyperlink::XLINK_NAMESPACE;
-use crate::html::hyperlink::url_input;
 use crate::namespace;
 
 pub const HTML: &str = "http://www.w3.org/1999/xhtml";
@@ -75,6 +74,25 @@ pub(crate) fn sanitizer_config_allows_comments(configuration: &SanitizerConfigur
     configuration.comments == Some(true)
 }
 
+/// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sanitizer-config-allows-processing-instruction-target
+pub(crate) fn sanitizer_config_allows_processing_instruction_target(
+    pi_target: &Utf16String,
+    configuration: &SanitizerConfiguration,
+) -> bool {
+    // 1. Let pi be «[ "target" → piTarget ]».
+    // 2. If configuration["processingInstructions"] exists, then return whether configuration["processingInstructions"]
+    //    contains pi.
+    if let Some(list) = &configuration.processing_instructions {
+        return list.contains(pi_target);
+    }
+
+    // 3. If configuration["removeProcessingInstructions"] exists and configuration["removeProcessingInstructions"]
+    //    contains pi, then return false.
+    // 4. Return true.
+    let removed = configuration.remove_processing_instructions.as_ref();
+    !removed.is_some_and(|list| list.contains(pi_target))
+}
+
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#get-the-sanitizer-action-for-an-element-name
 pub(crate) fn sanitizer_action_for_element_name(
     local_name: &Utf16FlyString,
@@ -113,7 +131,7 @@ pub(crate) fn sanitizer_action_for_element_name(
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#contains-a-javascript:-url
 fn contains_a_javascript_url(value: &Utf16String) -> bool {
     // 1. Let url be the result of running the basic URL parser on value.
-    let url = basic_parse(url_input(value.as_units()), BasicParseOptions::new());
+    let url = basic_parse(value.as_units(), BasicParseOptions::new());
 
     // 2. If url is failure, then return false.
     let Some(url) = url else {

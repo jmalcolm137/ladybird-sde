@@ -186,6 +186,12 @@ pub(crate) fn update_scrollable_overflow(arena: &mut LayoutNodeArena) -> Vec<(No
         if !met.insert(slot) || !arena.slot_is_live(slot) || !arena.paintable_row_is_populated(slot) {
             continue;
         }
+        // https://drafts.csswg.org/css-contain-2/#skips-its-contents
+        // NB: A box that skips its contents has none to scroll over, but keeps its scroll offset for when it shows them
+        //     again, as other engines do.
+        if arena.data(slot).skips_contents() {
+            continue;
+        }
         let offset = arena.row_scroll_offset(slot);
         if offset == CssPixelPoint::default() {
             continue;
@@ -258,6 +264,9 @@ impl LayoutNodeArena {
         let overflow_changed = previous.overflow_x() != style.overflow_x()
             || previous.overflow_y() != style.overflow_y()
             || overflow_directions_are_positive(previous) != overflow_directions_are_positive(style);
+        if previous.visibility() != style.visibility() || previous.empty_cells() != style.empty_cells() {
+            self.note_backgrounds_behind_cell_changed(slot);
+        }
         if transform_changed {
             self.request_containing_block_ink_overflow_recalculation(slot);
         }

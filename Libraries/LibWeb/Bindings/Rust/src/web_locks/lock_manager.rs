@@ -114,10 +114,7 @@ impl LockManager {
         {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("Document is not fully active"),
-                ),
+                Exception::dom("InvalidStateError", "Document is not fully active"),
             ));
         }
 
@@ -126,10 +123,7 @@ impl LockManager {
         let Some(manager) = obtain_lock_manager(environment) else {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("This environment has no storage key for locks"),
-                ),
+                Exception::dom("SecurityError", "This environment has no storage key for locks"),
             ));
         };
 
@@ -142,10 +136,7 @@ impl LockManager {
         if starts_with_hyphen {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "NotSupportedError",
-                    Utf16String::from_utf8("Lock names starting with '-' are reserved"),
-                ),
+                Exception::dom("NotSupportedError", "Lock names starting with '-' are reserved"),
             ));
         }
 
@@ -154,9 +145,9 @@ impl LockManager {
         if options.steal && options.if_available {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
+                Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Lock options 'steal' and 'ifAvailable' cannot both be true"),
+                    "Lock options 'steal' and 'ifAvailable' cannot both be true",
                 ),
             ));
         }
@@ -166,9 +157,9 @@ impl LockManager {
         if options.steal && options.mode != LockMode::Exclusive {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
+                Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Lock option 'steal' can only be used with exclusive locks"),
+                    "Lock option 'steal' can only be used with exclusive locks",
                 ),
             ));
         }
@@ -178,9 +169,9 @@ impl LockManager {
         if signal.is_some() && (options.steal || options.if_available) {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
+                Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_utf8("Lock option 'signal' cannot be combined with 'steal' or 'ifAvailable'"),
+                    "Lock option 'signal' cannot be combined with 'steal' or 'ifAvailable'",
                 ),
             ));
         }
@@ -235,10 +226,7 @@ impl LockManager {
         {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("Document is not fully active"),
-                ),
+                Exception::dom("InvalidStateError", "Document is not fully active"),
             ));
         }
 
@@ -247,10 +235,7 @@ impl LockManager {
         let Some(manager) = obtain_lock_manager(environment) else {
             return Ok(promise_rejected_with_exception(
                 cx,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("This environment has no storage key for locks"),
-                ),
+                Exception::dom("SecurityError", "This environment has no storage key for locks"),
             ));
         };
 
@@ -315,9 +300,11 @@ impl LockManager {
                 None,
                 None,
             );
-            request
-                .abort_algorithm_id
-                .set(signal.add_abort_algorithm(vm, AbortAlgorithm::Rust(algorithm)));
+            request.abort_algorithm_id.set(AbortSignal::add_abort_algorithm(
+                *signal,
+                vm,
+                AbortAlgorithm::Rust(algorithm),
+            ));
         }
 
         // 3. Enqueue the following steps to the lock task queue:
@@ -435,7 +422,7 @@ impl LockManager {
 
                     // 2. Remove the algorithm signal to abort the request request from signal.
                     if let Some(id) = request.abort_algorithm_id.get() {
-                        signal.remove_abort_algorithm(vm, id);
+                        AbortSignal::remove_abort_algorithm(*signal, vm, id);
                     }
                 }
 

@@ -4,14 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
 use liballocator::Vector;
 
 use ak::Utf16String;
 use libjs_abi::Builtin;
 
 use crate::gc::class::{Class, define_cell, downcast_ref};
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 pub use crate::layout::function_object::FunctionObject;
@@ -37,19 +35,7 @@ pub static FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
 define_cell!(FunctionObject, Object, extends: [Object], methods: FUNCTION_OBJECT_METHODS);
 
 // SAFETY: The builtin is a number; everything else is the Object's.
-unsafe impl Trace for FunctionObject {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
-
-impl Deref for FunctionObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
+libgc_api::trace_fields!(unsafe FunctionObject { base });
 
 impl FunctionObject {
     pub fn new_with_prototype(

@@ -8,8 +8,6 @@
 
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
-#include <LibIPC/Forward.h>
-#include <LibWebCommon/Export.h>
 #include <LibWebCommon/HTML/ApplyHistoryStep.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
@@ -24,16 +22,23 @@
 
 namespace Web {
 
+struct JavaScriptURLHistoryEntry {
+    URL::Origin initiator_origin;
+    HTML::SessionHistoryEntryIdentity entry_to_replace;
+    HTML::CrossProcessId document_state_id;
+    Utf16String navigation_api_key;
+    Utf16String navigation_api_id;
+    HTML::CrossProcessId directive_state_id;
+};
+
 struct FinalizeCrossDocumentNavigationHistoryOperationParameters {
     HTML::CrossProcessId navigable_id;
     // A javascript: URL prepares its history entry in the active document's agent, which knows its user involvement.
-    Optional<HTML::PendingSessionHistoryEntryDescriptor> history_entry;
+    Optional<JavaScriptURLHistoryEntry> javascript_url_history_entry;
     Utf16String navigation_id;
     Optional<HTML::UserNavigationInvolvement> user_involvement;
     Optional<Web::HTML::EnvironmentId> environment_id;
     Optional<HTML::CrossProcessId> document_id;
-    // The iframe element referrer policy of the navigation params that the document is created from.
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy { ReferrerPolicy::ReferrerPolicy::EmptyString };
 };
 
 struct ReloadHistoryOperationParameters {
@@ -60,10 +65,9 @@ struct NavigationAPITraverseHistoryOperationParameters {
     HTML::NavigationSourceSnapshot source_snapshot_params;
 };
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#resume-applying-the-traverse-history-step
 struct ResumeTraverseHistoryOperationParameters {
-    HTML::CrossProcessId navigable_id;
-    i32 target_step;
-    HTML::UserNavigationInvolvement user_involvement;
+    HTML::CrossProcessId check_id;
 };
 
 // NB: What made a same-document navigation, which extensions are told of.
@@ -101,51 +105,13 @@ using HistoryOperationParameters = Variant<
 struct NavigationAPITraversalRejected {
 };
 
+// The user pressed Back, Forward or Stop before the traversal was over.
+struct HistoryTraversalAborted {
+};
+
 // What the requesting page learns as its history operation completes.
-using HistoryOperationOutcome = Variant<Empty, HTML::HistoryStepResult, NavigationAPITraversalRejected>;
+using HistoryOperationOutcome = Variant<Empty, HTML::HistoryStepResult, NavigationAPITraversalRejected, HistoryTraversalAborted>;
 
 }
 
-namespace IPC {
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::NavigationAPITraversalRejected const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::NavigationAPITraversalRejected> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::FinalizeCrossDocumentNavigationHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::ReloadHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::ReloadHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::TraverseByDeltaHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::TraverseByDeltaHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::NavigationAPITraverseHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::NavigationAPITraverseHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::ResumeTraverseHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::ResumeTraverseHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::FinalizeSameDocumentNavigationHistoryOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::FinalizeSameDocumentNavigationHistoryOperationParameters> decode(Decoder&);
-
-template<>
-WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::FlushSessionHistoryTraversalQueueOperationParameters const&);
-template<>
-WEBCOMMON_API ErrorOr<Web::FlushSessionHistoryTraversalQueueOperationParameters> decode(Decoder&);
-
-}
+#include <LibWebCommon/HTML/HistoryOperationCodecs.h>

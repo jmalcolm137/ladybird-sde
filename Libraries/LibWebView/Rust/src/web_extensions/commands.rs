@@ -29,6 +29,16 @@ struct Shortcut {
 fn shortcut(text: &str, manifest: bool) -> Option<Shortcut> {
     let mut parts = text.split('+').map(str::trim);
     let key = parts.next_back()?;
+    // Media keys are shortcuts on their own and never take modifiers.
+    if matches!(
+        key,
+        "MediaNextTrack" | "MediaPrevTrack" | "MediaPlayPause" | "MediaStop"
+    ) {
+        return parts.next().is_none().then(|| Shortcut {
+            text: key.to_owned(),
+            key: key.to_owned(),
+        });
+    }
     let function = matches!(key.as_bytes(), [b'F', b'1'..=b'9'] | [b'F', b'1', b'0'..=b'2'])
         || (!manifest && matches!(key.as_bytes(), [b'F', b'1', b'3'..=b'9']));
     if !(function
@@ -253,7 +263,13 @@ impl Commands {
         Some((id, name))
     }
 
-    pub fn request(&mut self, id: &str, function: &str, arguments: &[Value]) -> Result<(Value, Option<Value>), String> {
+    pub fn request(
+        &mut self,
+        id: &str,
+        function: &str,
+        arguments: &[Value],
+        from_settings: bool,
+    ) -> Result<(Value, Option<Value>), String> {
         match (function, arguments) {
             ("getAll", []) => return Ok((self.all(id), None)),
             ("reset", [Value::String(name)]) => self.reset(id, name)?,
@@ -265,7 +281,19 @@ impl Commands {
                         .transpose()
                 };
                 let name = field("name")?.ok_or("Missing command name")?;
-                let change = self.update(id, name, field("description")?, field("shortcut")?)?;
+                let text = field("shortcut")?;
+                // commands.update() lets extensions share a binding, with only the first one active.
+                // Don't let the user save a shortcut that won't run their command.
+                if from_settings && let Some(text) = text.filter(|text| !text.is_empty()) {
+                    let shortcut = shortcut(text, false).ok_or("Enter a valid shortcut, such as Alt+Shift+D.")?;
+                    if self.reserved.contains(&shortcut.key) {
+                        return Err("Ladybird uses this shortcut.".to_owned());
+                    }
+                    if self.target(&shortcut.key).is_some_and(|target| target != (id, name)) {
+                        return Err("Another command uses this shortcut.".to_owned());
+                    }
+                }
+                let change = self.update(id, name, field("description")?, text)?;
                 return Ok((Value::Null, change));
             }
             _ => return Err("Invalid command arguments".to_owned()),
@@ -310,7 +338,7 @@ impl Commands {
         }
         let assigned = match text {
             None => entry.assigned.clone(),
-            Some("" | "MediaNextTrack" | "MediaPrevTrack" | "MediaPlayPause" | "MediaStop") => Shortcut::default(),
+            Some("") => Shortcut::default(),
             Some(text) => shortcut(text, false).ok_or("Invalid command shortcut")?,
         };
         let old = &entry.assigned;
@@ -389,7 +417,7 @@ mod tests {
             "F13",
             "F20",
             "Ctrl+Tab",
-            "MediaStop",
+            "Shift+MediaStop",
         ] {
             assert!(shortcut(text, true).is_none(), "{text}");
         }
@@ -427,7 +455,7 @@ mod tests {
             assert!(table.update("id", "test", None, Some(input)).is_err(), "{input}");
         }
         table.update("id", "test", None, Some("MediaStop")).unwrap();
-        assert_eq!(table.all("id")[0]["shortcut"], "");
+        assert_eq!(table.all("id")[0]["shortcut"], "MediaStop");
         assert!(table.target("Shift+F13").is_none());
     }
 
@@ -446,9 +474,8 @@ mod tests {
         assert_eq!(all[0]["shortcut"], "MacCtrl+Y");
         assert_eq!(all[1]["shortcut"], "Alt+Shift+D");
         assert_eq!(all[2]["shortcut"], "Alt+T");
-        for i in 3..5 {
-            assert_eq!(all[i]["shortcut"], "");
-        }
+        assert_eq!(all[3]["shortcut"], "MediaNextTrack");
+        assert_eq!(all[4]["shortcut"], "");
         table.unload("id");
         table.load("id", &commands, None, "linux");
         assert_eq!(table.all("id")[0]["shortcut"], "Alt+Y");
@@ -486,6 +513,29 @@ mod tests {
         table.unload("two");
         table.reset("one", "a").unwrap();
         assert_eq!(table.all("one")[1]["shortcut"], "Alt+Shift+D");
+    }
+
+    #[test]
+    fn shortcut_settings_do_not_assign_inactive_bindings() {
+        let mut table = Commands::default();
+        table.reserve(&["Ctrl+T"]);
+        let commands = declarations(json!({"first": {"suggested_key":"Alt+Shift+D"}, "second": {}}));
+        table.load("one", &commands, None, "linux");
+        table.load("two", &commands, None, "linux");
+        let assign = |table: &mut Commands, id: &str, name: &str, shortcut: &str| {
+            table.request(id, "update", &[json!({"name":name, "shortcut":shortcut})], true)
+        };
+        assert!(assign(&mut table, "one", "first", "Ctrl+T").is_err());
+        assert!(assign(&mut table, "one", "second", "Shift+Alt+D").is_err());
+        assert!(assign(&mut table, "two", "first", "Alt+Shift+D").is_err());
+        assert_eq!(table.target("Alt+Shift+D"), Some(("one", "first")));
+        let (_, change) = assign(&mut table, "one", "first", "").unwrap();
+        assert_eq!(
+            change,
+            Some(json!({"name":"first", "oldShortcut":"Alt+Shift+D", "newShortcut":""}))
+        );
+        assign(&mut table, "two", "first", "Shift+Alt+D").unwrap();
+        assert_eq!(table.target("Alt+Shift+D"), Some(("two", "first")));
     }
 
     #[test]

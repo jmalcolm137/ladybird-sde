@@ -64,15 +64,11 @@ def bind_outgoing(parameters):
 # Rust decodes these requests in full. They do not need a generated adapter.
 RUST_ONLY = {
     "capture_authorization_changed",
-    "default_browser_make_default_finished",
     "ui_did_start",
     "pip_did_close",
     "pip_did_resize",
     "view_set_page_host",
     "page_host_show_view",
-    "page_host_await_synchronized_resize_frame",
-    "page_host_commit_synchronized_resize",
-    "stop_request",
     "finish_prepared_close",
     "active_view_changed",
     "view_set_wants_frame_notifications",
@@ -81,6 +77,7 @@ RUST_ONLY = {
     "view_history_step_at_delta",
     "view_prepare_for_close_without_prompting",
     "view_prepare_for_immediate_close",
+    "extension_keep_session_values",
 }
 
 # Direct bindings have the same arguments as the corresponding LibWebView method. The Rust handler
@@ -100,8 +97,6 @@ APPLICATION_METHODS = {
     "reset_private_browsing_session",
     "set_extension_pinned",
     "extension_sidebar_opened",
-    "answer_extension_install",
-    "answer_extension_permission_prompt",
     "destroy_view",
 }
 
@@ -117,13 +112,12 @@ DOWNLOAD_METHODS = {
 }
 
 EXTENSION_PLACES_METHODS = {
-    "extension_history_search_done",
+    "bookmark_changed",
     "history_page_visited",
+    "history_title_changed",
     "history_pages_removed",
-    "extension_bookmarks_read",
-    "extension_closed_tabs_read",
-    "extension_closed_tab_restored",
-    "closed_tabs_changed",
+    "closed_sessions_changed",
+    "extension_release_session_values",
 }
 
 CUSTOM_VIEW_CALLS = {
@@ -131,7 +125,6 @@ CUSTOM_VIEW_CALLS = {
     "enqueue_mouse_event",
     "enqueue_drag_event",
     "enqueue_pinch_event",
-    "authentication_closed",
     "save_screenshot",
     "request_selected_text",
     "request_page_dumps",
@@ -139,92 +132,95 @@ CUSTOM_VIEW_CALLS = {
     "take_frame_snapshot",
     "load",
     "check_single_word_search",
-    "load_navigation",
+    "load_held_navigation",
     "decline_discard",
     "translate_to",
     "show_original",
     "download_translation_languages",
     "prefer_higher_quality_translation",
-    "download_url",
     "click_extension_menu_item",
+    "hide_extension_menu",
+    "extension_omnibox_query",
+    "delete_extension_suggestion",
+    "extension_omnibox_entered",
     "dump_gc_graph",
     "paste",
 }
 
 
-# These requests are answers to one-shot callbacks. Generate both ends of each binding from the
-# same signature, so the C++ type of a stored function always matches the arguments it receives.
-REPLIES = {
-    "view_answer",
-    "view_answer_permission_request",
-    "view_answer_passkey_choice",
-    "view_answer_pin",
-    "answer_download_path",
-    "answer_clipboard_text",
-    "answer_clipboard_item",
-    "external_url_handler_resolved",
-    "external_url_launched",
-    "translator_language_detected",
-    "translator_target_languages_ready",
-    "translator_translation_finished",
-    "spell_checker_checked",
-    "spell_checker_guessed",
-    "spell_checker_suggested",
-    "spell_checker_found_text_replacement",
-}
-
-
-def write_reply(rust, cpp, header, message, prefix, fields):
+def write_call(rust, cpp, operations, header, message):
     name = ipc.pascal_case(message.name)
+    response = message.response_name()
+    result = "void"
+    values = "{}"
+    address = "std::ptr::from_mut(response).cast()"
+    if message.outputs:
+        result = message.outputs[0].type
+        values = ", ".join(f"move(static_cast<Arguments::{response}*>(value)->{p.name})" for p in message.outputs)
+        if len(message.outputs) > 1:
+            result = f"Messages::HubClient::{response}"
+            values = f"{result}({values})"
+        write_native_arguments(rust, cpp, ipc.Message(name=message.name + "_response"), message.outputs)
+        message.outputs = [ipc.Parameter(type=f"Arguments::{response}", name="arguments")]
+        address = "response.arguments.as_ptr()"
+
+    params = ["Service const& service"]
+    params.extend(f"{ipc.make_argument_type(p.type_for_encoding)} {p.name}" for p in message.inputs)
+    callback = f"IPC::ReplyCallback<{result}>"
+    params.append(f"{callback} on_reply")
+    signature = f"void async_{message.name}({', '.join(params)})"
+    header.write(signature + ";\n")
+    arguments = ", ".join(p.name for p in message.inputs)
     view = message.name.startswith("view_")
-    identifier = "answer_id" if view else "request_id"
-    index = 1 if view else 0
-    assert prefix[index].name == identifier and prefix[index].type == "u64"
-    values = prefix[index + 1 :]
-    types = ", ".join(field.type for field in values + fields)
-    scope = ""
-    if view:
-        scope = "u64 view_id, "
-        register = "hub_expect_answer(&service, view_id, message_id, callback)"
-    elif message.name == "translator_translation_finished":
-        scope = "u64 session_id, "
-        register = "hub_expect_translation(&service, message_id, session_id, callback)"
-    else:
-        register = "hub_expect_reply(&service, message_id, callback)"
-
-    header.write(f"""
-using {name} = Function<void({types})>;
-
-inline u64 expect_{message.name}(FFI::Service const& service, {scope}{name} on_reply)
+    function = f"hub_call_{message.name}"
+    view_param = "u64, " if view else ""
+    view_arg = "view_id, " if view else ""
+    operations.write(f"""
+extern "C" u64 {function}(Service const*, {view_param}ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>, Callback, void (*)(void*, void*, bool));
+{signature}
 {{
-    auto message_id = Messages::HubServer::{name}::static_message_id();
-    auto callback = take(move(on_reply));
-    return FFI::{register};
+    auto buffer = MUST(Messages::HubClient::{name}::static_encode({arguments}));
+    if (!ConnectionFromUI::can_send(buffer)) {{
+        Core::deferred_invoke([on_reply = move(on_reply)] {{ on_reply.deliver(IPC::ReplyError::Abandoned); }});
+        return;
+    }}
+    auto attachments = IPC::release_raw_attachments(buffer.take_attachments());
+    auto terms = on_reply.terms();
+    auto call_id = {function}(&service, {view_arg}buffer.data().span(), attachments, take(move(on_reply)), [](void* object, void* value, bool abandoned) {{
+        auto& callback = *static_cast<{callback}*>(object);
+        if (value)
+            callback.deliver({values});
+        else
+            callback.deliver(abandoned ? IPC::ReplyError::Abandoned : IPC::ReplyError::PeerDisconnected);
+    }});
+    ConnectionFromUI::did_send_request(service, call_id, terms);
 }}
 """)
-    function = f"hub_deliver_{message.name}"
-    cpp_parameters = [f"Replies::{name}* callback"] + [f"{value.type} {value.name}" for value in values]
-    rust_parameters = ["callback: *mut c_void"] + [f"{value.name}: {ipc.rust_type(value.type)}" for value in values]
-    arguments = ["callback.as_ptr()"] + [f"self.{value.name}" for value in values]
-    if fields:
-        cpp_parameters.append(f"Arguments::{name}& arguments")
-        rust_parameters.append("arguments: *mut c_void")
-        arguments.append("self.arguments.as_ptr()")
-    signature = f'extern "C" void {function}({", ".join(cpp_parameters)})'
-    reply = [value.name for value in values] + [f"move(arguments.{field.name})" for field in fields]
-    cpp.write(f"{signature};\n{signature}\n{{\n    (*callback)({', '.join(reply)});\n}}\n\n")
-    receiver = "mut self" if fields else "self"
-    recipient = "view: crate::view::View" if view else "replies: &crate::replies::Replies"
-    replies = "view.replies()" if view else "replies"
+    view_param = "view_id: u64, " if view else ""
+    view_arg = "Some(view_id)" if view else "None"
+    push_state = view and message.name not in {
+        "view_request_pin",
+        "view_request_passkey_choice",
+        "view_request_display_capture_choice",
+        "view_request_file_picker",
+    }
     rust.write(f"""
-impl hub_server::messages::{name} {{
-    pub(crate) fn apply({receiver}, {recipient}) {{
-        unsafe extern "C" {{ fn {function}({", ".join(rust_parameters)}); }}
-        if let Some(callback) = {replies}.take::<Self>(self.{identifier}) {{
-            // SAFETY: take checked the message ID registered by expect_{message.name}.
-            unsafe {{ {function}({", ".join(arguments)}) }};
-        }}
-    }}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn {function}(
+    service: &crate::connection::Service, {view_param}bytes: Span<'_, u8>, attachments: Span<'_, RawAttachment>,
+    callback: crate::connection::Callback, deliver: unsafe extern "C" fn(*mut c_void, *mut c_void, bool),
+) -> u64 {{
+    abort_on_panic(|| {{
+        // SAFETY: The matching C++ sender transfers each attachment and borrows the decoded response during delivery.
+        let attachments = unsafe {{ RawAttachment::take_all(attachments.as_slice()) }};
+        service.call_encoded::<hub_client::messages::{name}>(
+            bytes.as_slice(), attachments, {view_arg}, {str(push_state).lower()}, callback, move |object, response| {{
+                let mut response = response;
+                let value = response.as_mut().map_or(std::ptr::null_mut(), |response| {address});
+                unsafe {{ deliver(object, value, matches!(response, Err(libipc_rust::CallError::Abandoned))) }};
+            }}
+        )
+    }})
 }}
 """)
 
@@ -247,7 +243,7 @@ def write_operation(rust, cpp, message, prefix, fields):
         prefix = prefix[1:]
         cpp_parameters.append("View* view")
         rust_parameters.append("view: *mut crate::view::CppView")
-        if message.is_synchronous or message.name == "view_load_navigation":
+        if message.is_synchronous or message.name == "view_load_held_navigation":
             receiver += ", view: Option<crate::view::View>"
             arguments.append("view.as_ref().map_or(std::ptr::null_mut(), crate::view::View::as_ptr)")
         else:
@@ -279,6 +275,14 @@ def write_operation(rust, cpp, message, prefix, fields):
         arguments.append("options")
         cpp_result = "Requests::Request*"
         rust_result = result = " -> *mut crate::requests::CppRequest"
+    elif message.is_asynchronous_request():
+        receiver += f", reply: libipc_rust::Reply<hub_server::messages::{name}Response>"
+        cpp_parameters.append("PendingReply* reply")
+        rust_parameters.append("reply: *mut c_void")
+        arguments.append(
+            f"PendingReply::new(move |fields| reply.send(hub_server::messages::{name}Response {{ fields }})).cast()"
+        )
+        message.outputs = [ipc.Parameter(type="Native::Fields", name="fields")]
     if message.is_synchronous:
         result = f" -> hub_server::messages::{name}Response"
         if len(message.outputs) == 1 and message.outputs[0].type == "bool":
@@ -322,22 +326,29 @@ def generate(directory, output):
     with (output / "endpoints.rs").open("w") as rust, (output / "HubArguments.h").open("w") as cpp:
         cpp.write("namespace Arguments {\n")
         operations = io.StringIO()
-        replies = io.StringIO()
-        replies.write(
-            "#pragma once\n#include <Hub/HubRustFFI.h>\n#include <Hub/HubServerEndpoint.h>\nnamespace Hub::Replies {\n"
-        )
-        replies.write("""
+        calls = io.StringIO()
+        calls.write("""#pragma once
+#include <Hub/HubClientEndpoint.h>
+#include <Hub/HubRustFFI.h>
+#include <LibIPC/ReplyCallback.h>
+
+namespace Hub::FFI {
+
 template<typename T>
-FFI::Callback take(T callback)
+Callback take(T callback)
 {
     return {
         .object = new T(move(callback)),
         .destroy = [](void* object) { delete static_cast<T*>(object); },
     };
 }
+
 """)
         for name in ("HubServer", "HubClient"):
             document = ipc.parse((directory / f"{name}.ipc").read_text())
+            for declaration in document.declarations:
+                if declaration.name == "Hub::RequestResponse":
+                    ipc.write_rust_struct(rust, declaration, declaration.rust_name())
             for endpoint in document.endpoints:
                 for message in endpoint.messages:
                     if name == "HubServer" and message.name not in RUST_ONLY:
@@ -348,15 +359,14 @@ FFI::Callback take(T callback)
                                 type=f"Arguments::{ipc.pascal_case(message.name)}", name="arguments"
                             )
                             message.inputs = prefix + [arguments]
-                        if message.name in REPLIES:
-                            write_reply(rust, operations, replies, message, prefix, fields)
-                        else:
-                            write_operation(rust, operations, message, prefix, fields)
+                        write_operation(rust, operations, message, prefix, fields)
                     elif name == "HubClient":
+                        if message.is_asynchronous_request():
+                            write_call(rust, cpp, operations, calls, message)
                         message.inputs = bind_outgoing(message.inputs)
                 ipc.write_rust_endpoint(rust, endpoint)
         cpp.write("}\n\n" + operations.getvalue())
-        (output / "HubReplies.h").write_text(replies.getvalue() + "}\n")
+        (output / "HubCalls.h").write_text(calls.getvalue() + "}\n")
 
 
 if __name__ == "__main__":

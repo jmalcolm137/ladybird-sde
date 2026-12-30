@@ -10,7 +10,6 @@
 //! cover.
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 use std::collections::HashMap;
 
 use ak::Utf16FlyString;
@@ -18,7 +17,7 @@ use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::jit::dependencies::{CellId, Dependency};
 use crate::layout::buffer::InterpreterBuffer;
@@ -75,12 +74,8 @@ impl DeclarativeEnvironmentRareData {
     }
 }
 
-// SAFETY: The flags hold no cells; the storage traces the rest.
-unsafe impl Trace for DeclarativeEnvironmentRareData {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.storage.trace(visitor);
-    }
-}
+// SAFETY: The flags hold no cells.
+libgc_api::trace_fields!(unsafe DeclarativeEnvironmentRareData { storage; untraced: header, binding_flags });
 
 define_cell!(DeclarativeEnvironmentRareData, Other);
 
@@ -193,6 +188,12 @@ unsafe impl Trace for DeclarativeEnvironment {
             visitor.visit_values(values);
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The shape and the rare data are members, and the barriers of the runtime, the interpreter and the JIT
+        //         record the stores of binding values and the changes of their storage.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 /// How many binding values the size classes of an environment class have room for after the fields of the class.
@@ -236,11 +237,8 @@ pub fn allocate_environment<T: GcCell>(
     };
     let count = shape.binding_count;
     let environment = if let Some(size_class) = inline_binding_size_class(shape.size()) {
-        let environment = heap.allocate_with_size_class(
-            heap.size_classes(T::CLASS, cell_sizes)[size_class],
-            |_| environment,
-            Value::EMPTY,
-        );
+        let environment =
+            heap.allocate_with_size_class(heap.size_classes(cell_sizes)[size_class], environment, Value::EMPTY);
         let record = declarative(&environment);
         // SAFETY: The size class has room for the bindings after T.
         let values = unsafe { environment.as_ptr().cast::<u8>().add(size_of::<T>()) }.cast::<Value>();
@@ -276,20 +274,8 @@ pub fn allocate_environment<T: GcCell>(
 
 define_cell!(GlobalDeclarativeEnvironment, Other, extends: [DeclarativeEnvironment, Environment]);
 
-// SAFETY: Visits what the declarative environment holds. The serial number is no cell.
-unsafe impl Trace for GlobalDeclarativeEnvironment {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-    }
-}
-
-impl Deref for GlobalDeclarativeEnvironment {
-    type Target = DeclarativeEnvironment;
-
-    fn deref(&self) -> &DeclarativeEnvironment {
-        &self.base
-    }
-}
+// SAFETY: The serial number is no cell.
+libgc_api::trace_fields!(unsafe GlobalDeclarativeEnvironment { base; untraced: serial_number });
 
 impl GlobalDeclarativeEnvironment {
     pub fn create(vm: &Vm) -> Gc<DeclarativeEnvironment> {
@@ -305,14 +291,6 @@ impl GlobalDeclarativeEnvironment {
 /// The cell sizes of the size classes of declarative environments.
 pub const DECLARATIVE_ENVIRONMENT_CELL_SIZES: [u32; INLINE_BINDING_CAPACITIES.len()] =
     inline_binding_cell_sizes(size_of::<DeclarativeEnvironment>());
-
-impl Deref for DeclarativeEnvironment {
-    type Target = Environment;
-
-    fn deref(&self) -> &Environment {
-        &self.base
-    }
-}
 
 fn declarative(environment: &Environment) -> &DeclarativeEnvironment {
     environment
@@ -472,6 +450,26 @@ impl DeclarativeEnvironment {
                 },
             );
         }
+    }
+
+    /// Notes that the runtime stores to binding `index`, which no store that the bytecode compiler emitted accounts for
+    /// (see `EnvironmentLayout::binding_may_be_assigned()`).
+    pub fn note_layout_binding_assignment(&self, vm: &Vm, index: usize) {
+        if let Some(shape) = self.shape.get()
+            && index < shape.size()
+        {
+            crate::jit::dependencies::note_layout_binding_assignment(vm, &shape.storage, index);
+        }
+    }
+
+    /// The value of binding `index`, if it has the last value it ever gets, unless its layout says otherwise later on.
+    pub fn final_binding_value(&self, vm: &Vm, index: usize) -> Option<Value> {
+        let shape = self.shape.get().filter(|shape| index < shape.size())?;
+        let value = self.get_initialized_binding_value_direct(index);
+        let is_final = !value.is_empty()
+            && (shape.binding_flags(index) & BINDING_FLAG_MUTABLE == 0
+                || (!value.is_undefined() && !shape.storage.binding_may_be_assigned(vm, index)));
+        is_final.then_some(value)
     }
 
     fn has_dependent_code(&self) -> bool {
@@ -664,6 +662,7 @@ impl DeclarativeEnvironment {
         let index = self
             .binding_index(name)
             .expect("InitializeBinding is only performed on a binding of the environment itself");
+        self.note_layout_binding_assignment(vm, index);
         self.initialize_binding_direct(vm, index, value, hint)
     }
 
@@ -739,6 +738,7 @@ impl DeclarativeEnvironment {
         strict: bool,
     ) -> ThrowCompletionOr<()> {
         self.note_binding_assignment(vm, index);
+        self.note_layout_binding_assignment(vm, index);
         let strict = strict || self.binding_is_strict(index);
 
         if !self.binding_is_initialized(index) {

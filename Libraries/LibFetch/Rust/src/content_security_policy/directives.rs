@@ -9,7 +9,7 @@
 use ak::Utf16StringUnits;
 use liburl_rust::Url;
 use liburl_rust::origin::Origin;
-use liburl_rust::url::{HostKind, default_port_for_scheme, percent_decode_bytes};
+use liburl_rust::url::{HostKind, default_port_for_scheme, is_extension_scheme, percent_decode_bytes};
 
 use crate::content_security_policy::source_expression::{
     Part, Production, equals, equals_ignoring_ascii_case, parse_source_expression, units_of,
@@ -339,7 +339,8 @@ fn host_part_matches(pattern: Utf16StringUnits<'_>, url: &Url) -> MatchResult {
     // INTEROP: All major engines match IP addresses as well, comparing the pattern against the serialized host as a
     //          plain string, including "*." suffix matching. IPv6 addresses serialize with brackets, which a host-part
     //          cannot contain, so only "*" matches them.
-    if url.host_kind() == HostKind::Opaque || host.is_empty() {
+    // AD-HOC: The host of an extension, its UUID, matches as a string as well, so that frame-ancestors can name one.
+    if (url.host_kind() == HostKind::Opaque && !is_extension_scheme(url.scheme())) || host.is_empty() {
         return MatchResult::DoesNotMatch;
     }
 
@@ -1144,13 +1145,64 @@ fn does_resource_hint_request_violate_policy(request: &Request<'_>, policy: &Pol
 
     // 3. For each directive of policy:
     for directive in policy.directives {
-        // 1. Let result be the result of executing directive’s pre-request check on request and policy.
-        let result = pre_request_check(directive, request, policy);
+        // 1. If directive’s name is not one of the following:
+        //    * child-src
+        //    * connect-src
+        //    * font-src
+        //    * frame-src
+        //    * img-src
+        //    * manifest-src
+        //    * media-src
+        //    * object-src
+        //    * script-src
+        //    * script-src-elem
+        //    * style-src
+        //    * style-src-elem
+        //    * worker-src
+        //    then continue.
+        use DirectiveKind::*;
+        if !matches!(
+            directive.kind,
+            ChildSrc
+                | ConnectSrc
+                | FontSrc
+                | FrameSrc
+                | ImgSrc
+                | ManifestSrc
+                | MediaSrc
+                | ObjectSrc
+                | ScriptSrc
+                | ScriptSrcElem
+                | StyleSrc
+                | StyleSrcElem
+                | WorkerSrc
+        ) {
+            continue;
+        }
 
-        // 2. If result is "Allowed", then return "Does Not Violate".
-        if result == DirectiveResult::Allowed {
+        // 2. Assert: directive’s value is a source list.
+
+        // 3. Let result be the result of executing § 6.7.2.5 Does request match source list? on request, directive’s
+        //    value, and self-origin.
+        let result = does_request_match_source_list(request, directive.value, policy);
+
+        // 4. If result is "Allowed", then return "Does Not Violate".
+        // NB: Does request match source list? returns "Matches" or "Does Not Match", and a request that matches is
+        //     allowed.
+        if result == MatchResult::Matches {
             return false;
         }
+    }
+
+    // AD-HOC: A request that matches the source list of defaultDirective does not violate the policy either, matching
+    //         other engines. Otherwise, the policy blocks every resource hint that only defaultDirective allows.
+    if let Some(default_directive) = policy
+        .directives
+        .iter()
+        .find(|directive| directive.kind == DirectiveKind::DefaultSrc)
+        && does_request_match_source_list(request, default_directive.value, policy) == MatchResult::Matches
+    {
+        return false;
     }
 
     // 4. Return defaultDirective.
@@ -1290,6 +1342,32 @@ mod tests {
         assert!(matches("http://[::1]/", &["http://*"], ORIGIN, 0));
         assert!(!matches("foo://opaque/", &["foo://opaque"], ORIGIN, 0));
         assert!(!matches("foo:///", &["foo://*"], ORIGIN, 0));
+    }
+
+    #[test]
+    fn host_sources_that_name_an_extension() {
+        const EXTENSION: &str = "moz-extension://c0ffee00-0000-4000-8000-000000000001";
+        for expression in [
+            EXTENSION,
+            "MOZ-EXTENSION://C0FFEE00-0000-4000-8000-000000000001",
+            "moz-extension://c0ffee00-0000-4000-8000-000000000001/",
+            "moz-extension://c0ffee00-0000-4000-8000-000000000001:*",
+            "moz-extension://*",
+            "moz-extension:",
+        ] {
+            assert!(matches(EXTENSION, &[expression], ORIGIN, 0), "{expression}");
+        }
+        for expression in [
+            "moz-extension://c0ffee00-0000-4000-8000-000000000002",
+            "moz-extension://*.c0ffee00-0000-4000-8000-000000000001",
+            "moz-extension://c0ffee00-0000-4000-8000-000000000001:1",
+            "https://c0ffee00-0000-4000-8000-000000000001",
+            "c0ffee00-0000-4000-8000-000000000001",
+            "https://*",
+            "*",
+        ] {
+            assert!(!matches(EXTENSION, &[expression], ORIGIN, 0), "{expression}");
+        }
     }
 
     #[test]
@@ -1498,31 +1576,45 @@ mod tests {
     }
 
     #[test]
-    fn resource_hints_are_not_governed_by_fetch_directives() {
+    fn resource_hints_match_the_source_list_of_any_fetch_directive() {
         let self_origin = url(ORIGIN).origin();
         let image_url = url("https://cdn.test/a.png");
         let none = source_list(&["'none'"]);
-        let directives = [
-            Directive {
-                kind: DirectiveKind::DefaultSrc,
-                value: &none,
-            },
-            Directive {
-                kind: DirectiveKind::ImgSrc,
-                value: &none,
-            },
-        ];
-        let policy = Policy {
-            directives: &directives,
-            self_origin: &self_origin,
+        let cdn = source_list(&["https://cdn.test"]);
+        let any = source_list(&["*"]);
+        let prefetch_violates = |directives: &[Directive<'_>]| {
+            let policy = Policy {
+                directives,
+                self_origin: &self_origin,
+            };
+            let mut prefetch = request(&image_url, None, "", "");
+            prefetch.initiator = Some(Initiator::Prefetch);
+            does_request_violate_policy(&prefetch, &policy)
         };
-        let mut image = request(&image_url, Some(Destination::Image), "", "");
-        assert!(does_request_violate_policy(&image, &policy));
+        let directive = |kind, value| Directive { kind, value };
 
-        // The effective directive of a prefetch is default-src, which has no fetch directive fallback list, so no
-        // fetch directive executes for it.
-        image.initiator = Some(Initiator::Prefetch);
-        assert!(!does_request_violate_policy(&image, &policy));
+        assert!(prefetch_violates(&[directive(DirectiveKind::DefaultSrc, &none)]));
+        assert!(prefetch_violates(&[
+            directive(DirectiveKind::DefaultSrc, &none),
+            directive(DirectiveKind::ImgSrc, &none),
+        ]));
+        assert!(!prefetch_violates(&[
+            directive(DirectiveKind::DefaultSrc, &none),
+            directive(DirectiveKind::ImgSrc, &cdn),
+        ]));
+        assert!(!prefetch_violates(&[
+            directive(DirectiveKind::DefaultSrc, &none),
+            directive(DirectiveKind::ConnectSrc, &any),
+        ]));
+
+        assert!(!prefetch_violates(&[directive(DirectiveKind::DefaultSrc, &cdn)]));
+        assert!(prefetch_violates(&[
+            directive(DirectiveKind::DefaultSrc, &none),
+            directive(DirectiveKind::BaseUri, &any),
+            directive(DirectiveKind::ScriptSrcAttr, &any),
+        ]));
+
+        assert!(!prefetch_violates(&[directive(DirectiveKind::ImgSrc, &none)]));
     }
 
     #[test]

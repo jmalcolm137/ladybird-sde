@@ -318,3 +318,76 @@ test("stack overflow unwinds bound calls", () => {
     expect(() => bounce(bound)).toThrowWithMessage(InternalError, "Call stack size limit exceeded");
     expect(bounce(() => 42)).toBe(42);
 });
+
+test("dynamic calls of bound native and bound bound functions", () => {
+    const invoke = new Function("f", "a", "b", "const result = f(a, b); return result;");
+    const strict = new Function("a", "b", '"use strict"; return [this, a, b];');
+    const receiver = { x: 1 };
+    const cases = [
+        [strict.bind(receiver).bind({}), [2, 3], [receiver, 2, 3]],
+        [strict.bind(5).bind(6).bind(7), [2, 3], [5, 2, 3]],
+        [strict.bind(receiver).bind({}, 1), [2, 3], [receiver, 1, 2]],
+        [strict.bind(receiver, 1).bind({}), [2, 3], [receiver, 1, 2]],
+        [Object.prototype.hasOwnProperty.bind(receiver), ["x"], true],
+        [Object.prototype.hasOwnProperty.bind(receiver).bind({}), ["x"], true],
+        [RegExp.prototype.test.bind(/^b+$/), ["bbb"], true],
+        [RegExp.prototype.test.bind(/^b+$/), ["abc"], false],
+        [String.prototype.concat.bind("a"), ["b", "c"], "abc"],
+        [Function.prototype.call.bind(strict), [receiver, 3], [receiver, 3, undefined]],
+        [Function.prototype.apply.bind(strict), [receiver, [3, 4]], [receiver, 3, 4]],
+        [Function.prototype.call.bind(Object.prototype.hasOwnProperty), [receiver, "x"], true],
+    ];
+    const check = () => {
+        for (const [f, args, expected] of cases) expect(invoke(f, ...args)).toEqual(expected);
+    };
+    jit.prepare(invoke);
+    for (let i = 0; i < 5; ++i) check();
+    if (!jit.isCompiled(invoke)) {
+        const isCompiled = jit.compile(invoke);
+        if (!jit.forcesDiscards) expect(isCompiled).toBe(jit.enabled);
+    }
+    check();
+
+    expect(() => invoke(RegExp.prototype.test.bind({}), "a")).toThrow(TypeError);
+    expect(() => invoke(Symbol.prototype.toString.bind(receiver).bind(Symbol()))).toThrow(TypeError);
+    // The realm is the one of the caller again after a native function threw.
+    expect(Object.getPrototypeOf(invoke(Array.prototype.slice.bind([1, 2]), 1))).toBe(Array.prototype);
+});
+
+test("calls of builtins bound to a receiver", () => {
+    const makeCaller = () => new Function("f", "a", "const result = f(a); return result;");
+    const map = new Map([["x", 1]]);
+    const cases = [
+        [RegExp.prototype.test.bind(/^b+$/), "bbb", true],
+        [Array.prototype.slice.bind([1, 2, 3]), 1, [2, 3]],
+        [Map.prototype.has.bind(map), "x", true],
+        [String.prototype.indexOf.bind("hello"), "l", 2],
+        [String.prototype.trim.bind(" a "), undefined, "a"],
+        // Receivers of other kinds than the builtin has a short path for.
+        [String.prototype.trim.bind(5), undefined, "5"],
+        [Array.prototype.slice.bind({ length: 2, 1: "b" }), 1, ["b"]],
+        // Bound arguments come before those of the call.
+        [Array.prototype.slice.bind([1, 2, 3], 1), 2, [2]],
+        [String.prototype.indexOf.bind("hello", "l"), 3, 3],
+    ];
+    for (const [f, argument, expected] of cases) {
+        const invoke = makeCaller();
+        jit.prepare(invoke);
+        for (let i = 0; i < 5; ++i) expect(invoke(f, argument)).toEqual(expected);
+        const isCompiled = jit.compile(invoke);
+        if (!jit.forcesDiscards) expect(isCompiled).toBe(jit.enabled);
+        gc();
+        expect(invoke(f, argument)).toEqual(expected);
+        // The same builtin with another receiver, and another function.
+        expect(invoke(RegExp.prototype.test.bind(/^c+$/), "ccc")).toBeTrue();
+        expect(invoke(x => x, 7)).toBe(7);
+        expect(invoke(f, argument)).toEqual(expected);
+    }
+
+    const invoke = makeCaller();
+    const trimsNull = String.prototype.trim.bind(null);
+    jit.prepare(invoke);
+    for (let i = 0; i < 5; ++i) expect(() => invoke(trimsNull)).toThrow(TypeError);
+    jit.compile(invoke);
+    expect(() => invoke(trimsNull)).toThrow(TypeError);
+});

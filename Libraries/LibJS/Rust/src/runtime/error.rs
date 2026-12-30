@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
-
 use ak::Utf16String;
 use libgc_api::Trace;
 
@@ -21,7 +19,6 @@ use crate::runtime::common_property_names::NAMES;
 use crate::runtime::error_data::{CompactTraceback, ErrorData};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, ObjectMethods};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::realm::Realm;
 use crate::runtime::suppressed_error::SuppressedError;
@@ -134,14 +131,6 @@ impl ExternalMemorySize for Error {
     }
 }
 
-impl Deref for Error {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
-
 /// The error_data method of ordinary objects, which finds the slot of the Error objects among them.
 pub fn error_data_of_error(object: &Object) -> Option<&ErrorData> {
     downcast_ref::<_, Error>(object).map(|error| &error.error_data)
@@ -228,12 +217,7 @@ impl Error {
 
     pub fn set_message(&self, vm: &Vm, message: Utf16String) {
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        self.define_direct_property(
-            vm,
-            &NAMES.message,
-            Value::from_string(PrimitiveString::create(vm, message)),
-            attributes,
-        );
+        self.define_direct_property(vm, &NAMES.message, Value::from_utf16_string(vm, message), attributes);
     }
 }
 
@@ -250,14 +234,6 @@ macro_rules! define_native_errors {
             }
 
             define_cell!($class, Object, extends: [Error, Object]);
-
-            impl Deref for $class {
-                type Target = Error;
-
-                fn deref(&self) -> &Error {
-                    &self.base
-                }
-            }
 
             impl $class {
                 pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> $class {

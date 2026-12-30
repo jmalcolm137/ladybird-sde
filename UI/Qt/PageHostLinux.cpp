@@ -26,6 +26,7 @@
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
 #    include <UI/Qt/WaylandGpu.h>
 #    include <UI/Qt/WaylandPageSurface.h>
+#    include <UI/Qt/WaylandSurfaceGeometry.h>
 #endif
 
 #include <QByteArrayList>
@@ -1310,7 +1311,7 @@ void PageHost::present_frame_of_shown_view()
         // A hidden view keeps its backing stores, as switching costs the page all of them.
         if (m_covered_widget->isVisible())
             m_shown_view->set_presents_from_cpu_memory(m_shown_view->presents_from_cpu_memory_while_covered());
-        update_page_surface(PageSurfaceContent::MayHaveChanged);
+        update_page_surface();
         return;
     }
 #endif
@@ -1367,7 +1368,7 @@ bool PageHost::eventFilter(QObject* watched, QEvent* event)
             // NB: The page surface would stick out of a browser window that shrinks, so it is cropped to the widget.
             auto device_pixel_ratio = m_shown_view ? m_shown_view->device_pixel_ratio() : m_covered_widget->devicePixelRatioF();
             if (m_page_surface && !QRect { QPoint { 0, 0 }, m_covered_widget->size() * device_pixel_ratio }.contains(m_page_surface_rect))
-                update_page_surface(PageSurfaceContent::Unchanged);
+                update_page_surface();
 #endif
             break;
         }
@@ -1402,7 +1403,7 @@ void PageHost::place_page_surface_again()
     // NB: Presenting the frame again places it, and crops it to what the widgets the covered widget is in still show of
     //     it.
     if (m_page_surface && m_page_surface->is_showing())
-        update_page_surface(PageSurfaceContent::Unchanged);
+        update_page_surface();
 #endif
 }
 
@@ -1580,7 +1581,7 @@ void PageHost::hide_page_surface()
     }
 }
 
-void PageHost::update_page_surface(PageSurfaceContent content)
+void PageHost::update_page_surface()
 {
     if (keeps_frame_of_view_shown_before())
         return;
@@ -1594,7 +1595,6 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     }
     auto& view = *m_shown_view;
     auto device_pixel_ratio = view.device_pixel_ratio();
-    auto viewport_size = view.m_viewport_size;
 
     // NB: Some compositors take a dma-buf in a layout that they cannot import, and show garbage.
     auto const& gpu = presentation_gpu();
@@ -1609,33 +1609,28 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     // scaled to fit. A frame can be smaller than the widget while it catches up with a resize, and the view paints the
     // rest. Where the frame goes in the widget, in device pixels, and the part of the frame that the page surface shows.
     auto bitmap_size = paintable->bitmap_size;
-    QRect frame_rect;
+    auto logical_clip = m_covered_widget->rect();
+    auto widget_size = m_covered_widget->size() * device_pixel_ratio;
+    auto frame_rect = wayland_frame_rect(bitmap_size, view.m_viewport_size, widget_size, view.scales_frames_to_fit());
     QRect source;
     QRect target;
     if (view.scales_frames_to_fit()) {
-        auto fitted = WebContentView::rect_fitting_frame(bitmap_size, viewport_size);
-        frame_rect = { fitted.x(), fitted.y(), fitted.width(), fitted.height() };
         source = { 0, 0, bitmap_size.width(), bitmap_size.height() };
         target = frame_rect;
     } else {
-        // NB: The widget can already be smaller than the viewport the page has, and the compositor doesn't clip the
-        //     page surface to the browser window.
-        auto widget_size = m_covered_widget->size() * device_pixel_ratio;
-        frame_rect = { 0, 0, min(min(bitmap_size.width(), viewport_size.width()), widget_size.width()), min(min(bitmap_size.height(), viewport_size.height()), widget_size.height()) };
         // NB: Hover-expanded chrome paints in the view over strips of the page, which the page surface would cover.
-        auto left = qRound(view.m_vertical_tab_overlay_left * device_pixel_ratio);
-        auto right = qRound(view.m_vertical_tab_overlay_right * device_pixel_ratio);
-        auto top = qRound(view.m_bookmarks_bar_overlay_height * device_pixel_ratio);
-        source = frame_rect.intersected({ left, top, widget_size.width() - left - right, widget_size.height() - top });
+        logical_clip.adjust(view.m_vertical_tab_overlay_left, view.m_bookmarks_bar_overlay_height, -view.m_vertical_tab_overlay_right, 0);
         // NB: Qt clips the widget to the widgets it is in, such as while the page slides along with a toggling sidebar,
         //     but the compositor clips the page surface to nothing.
-        auto shown = rect_shown_in_window();
-        source &= QRect { qRound(shown.x() * device_pixel_ratio), qRound(shown.y() * device_pixel_ratio), qRound(shown.width() * device_pixel_ratio), qRound(shown.height() * device_pixel_ratio) };
+        if (!logical_clip.isEmpty())
+            logical_clip &= rect_shown_in_window();
+        source = frame_rect.intersected(wayland_device_pixel_rect(logical_clip, device_pixel_ratio));
         target = source;
     }
 
+    auto const& damage = view.m_damage_since_page_surface_showed_a_frame;
     auto widget_position = position_in_surface_of(*parent, QPoint { 0, 0 });
-    auto rect = m_page_surface->surface_rect(*parent, widget_position, target);
+    auto rect = m_page_surface->surface_rect(*parent, widget_position, logical_clip, target);
     if (!rect.has_value()) {
         give_up_on_page_surface();
         return;
@@ -1649,7 +1644,7 @@ void PageHost::update_page_surface(PageSurfaceContent content)
         .source = source,
         .position = rect->topLeft(),
         .destination = rect->size(),
-        .has_new_content = content == PageSurfaceContent::MayHaveChanged,
+        .damage = { damage.x(), damage.y(), damage.width(), damage.height() },
     };
 
     // NB: The layout of the browser window changes on screen when it commits next, and so does the position of the page
@@ -1678,8 +1673,10 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     else if (result == WaylandPageSurface::PresentResult::Presented && m_page_surface->needs_parent_commit())
         view.update(QRect { rect_shown_in_window().topLeft(), QSize { 1, 1 } });
     m_page_surface_rect = covered_rect;
-    if (result == WaylandPageSurface::PresentResult::Presented)
+    if (result == WaylandPageSurface::PresentResult::Presented) {
         m_page_surface_position = frame.position;
+        view.m_damage_since_page_surface_showed_a_frame = {};
+    }
 }
 
 // The part of the covered widget that the widgets it is in do not clip away, in its coordinates.

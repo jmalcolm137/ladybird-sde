@@ -10,8 +10,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/Loader/ResourceLoader.h>
 
 namespace Web::CSS {
 
@@ -36,17 +34,10 @@ static StyleResourceContext style_resource_context(RuleOrDeclaration css_rule_or
     RefPtr<StyleSheetState> sheet;
 
     // 2. If cssRuleOrDeclaration is a CSS declaration block whose parent CSS rule is not null, set cssRuleOrDeclaration to cssRuleOrDeclaration’s parent CSS rule.
-    if (auto* block = css_rule_or_declaration.value.get_pointer<RuleOrDeclaration::StyleDeclaration>()) {
-        if (block->parent_rule)
-            css_rule_or_declaration.value = RuleOrDeclaration::Rule { block->parent_rule->parent_style_sheet() };
-    }
+    // NB: Callers name the parent style sheet of the rule that a declaration block is in.
 
     // 3. If cssRuleOrDeclaration is a CSS rule, set sheet to cssRuleOrDeclaration’s parent style sheet.
-    if (auto* rule = css_rule_or_declaration.value.get_pointer<RuleOrDeclaration::Rule>()) {
-        if (rule->parent_style_sheet) {
-            sheet = rule->parent_style_sheet;
-        }
-    }
+    sheet = css_rule_or_declaration.value.parent_style_sheet;
 
     // 4. If sheet is not null:
     if (sheet) {
@@ -162,54 +153,49 @@ GC::Ptr<Fetch::Infrastructure::FetchController> fetch_a_style_resource(StyleReso
     return Fetch::Fetching::fetch(environment_settings, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
-// https://drafts.csswg.org/css-images-4/#fetch-an-external-image-for-a-stylesheet
-GC::Ptr<HTML::SharedResourceRequest> fetch_an_external_image_for_a_stylesheet(StyleResourceURL const& url_value, RuleOrDeclaration declaration, DOM::Document& document)
-{
-    if (!ResourceLoader::is_initialized())
-        return {};
-
-    // To fetch an external image for a stylesheet, given a <url> url and a CSS declaration block declaration, fetch a
-    // style resource given url, with ruleOrDeclaration being declaration, destination "image", CORS mode "no-cors",
-    // and processResponse being the following steps given response res and null, failure or a byte stream byteStream:
-    // If byteStream is a byte stream, load the image from the byte stream.
-
-    // NB: We can't directly call fetch_a_style_resource() because we want to make use of SharedResourceRequest to
-    //     deduplicate image requests.
-
-    auto request = fetch_a_style_resource_impl(url_value, declaration, Fetch::Infrastructure::Request::Destination::Image, CorsMode::NoCors);
-    if (!request)
-        return {};
-
-    auto shared_resource_request = HTML::SharedResourceRequest::get_or_create(document, *request);
-
-    // NB: A stylesheet's image waits for the fetch without callbacks, or adds them only once the fetch has started,
-    //     including a fetch that another user already started.
-    shared_resource_request->wait_without_callbacks();
-    if (shared_resource_request->needs_fetching())
-        shared_resource_request->fetch_resource(*request);
-
-    return shared_resource_request;
-}
+// Called by Bindings/Rust/src/css/image_resources.rs.
+extern "C" Fetch::Infrastructure::Request* web_css_create_style_image_request(DOM::Document&, StyleValueFFI::StyleValueData const& image, u8 const* url, size_t url_length);
 
 // NB: The image's request keeps the modifiers and the referrer context of its style sheet, but takes the URL it resolved
 //     to, which the CSS image resources of the document key it by.
-extern "C" HTML::SharedResourceRequest* web_css_fetch_style_image(DOM::Document&, StyleValueFFI::StyleValueData const&, u8 const* url, size_t url_length);
-extern "C" HTML::SharedResourceRequest* web_css_fetch_style_image(DOM::Document& document, StyleValueFFI::StyleValueData const& image, u8 const* url, size_t url_length)
+Fetch::Infrastructure::Request* web_css_create_style_image_request(DOM::Document& document, StyleValueFFI::StyleValueData const& image, u8 const* url, size_t url_length)
 {
     auto const& data = *image.image._0;
-    auto original_url = url_from_rust_data(data.url, data.url_type, data.url_modifiers);
-    URL request_url { MUST(String::from_utf8({ url, url_length })), original_url.type(), original_url.request_url_modifiers() };
+    auto original_url = url_from_rust_data(data.url, data.url_modifiers);
+    URL request_url { MUST(String::from_utf8({ url, url_length })), original_url.request_url_modifiers() };
     RuleOrDeclaration rule_or_declaration {
         .environment_settings_object = document.relevant_settings_object(),
         .value = RuleOrDeclaration::Rule {},
         .style_resource_base_url = data.resource_context.has_base_url ? DOMURL::parse(url_text_from_rust_data(data.resource_context.base_url)) : OptionalNone {},
         .parent_style_sheet_origin_clean = data.resource_context.has_parent_style_sheet_origin_clean ? Optional<bool> { data.resource_context.parent_style_sheet_origin_clean } : OptionalNone {},
     };
-    // NB: This can only fail if the URL is invalid or ResourceLoader is not initialized, neither of which should be the
-    //     case here.
-    auto request = fetch_an_external_image_for_a_stylesheet(request_url, rule_or_declaration, document);
+    // NB: This can only fail if the URL is invalid, which should not be the case here.
+    auto request = fetch_a_style_resource_impl(request_url, rule_or_declaration, Fetch::Infrastructure::Request::Destination::Image, CorsMode::NoCors);
     VERIFY(request);
-    return request.ptr();
+    return request.leak_ref();
+}
+
+// Declared in Bindings/Rust/src/css/font_loader.rs and font_computer.rs.
+extern "C" {
+Fetch::Infrastructure::FetchController* web_css_fetch_font(HTML::EnvironmentSettingsObject&, StyleSheetState const*, StyleValueFFI::StyleValueData const& source, GC::Cell& steps);
+u8 web_css_sheet_fetched_referrer_policy(StyleSheetState const&);
+}
+
+Fetch::Infrastructure::FetchController* web_css_fetch_font(HTML::EnvironmentSettingsObject& environment, StyleSheetState const* sheet, StyleValueFFI::StyleValueData const& source, GC::Cell& steps)
+{
+    auto const& font_source = *source.font_source._0;
+    RuleOrDeclaration rule_or_declaration {
+        .environment_settings_object = environment,
+        .value = RuleOrDeclaration::Rule { const_cast<StyleSheetState*>(sheet) },
+        .style_resource_base_url = {},
+        .parent_style_sheet_origin_clean = {},
+    };
+    return fetch_a_style_resource(url_from_rust_data(font_source.url, font_source.url_modifiers), rule_or_declaration, Fetch::Infrastructure::Request::Destination::Font, CorsMode::Cors, Fetch::Fetching::create_process_response_consume_body(steps)).ptr();
+}
+
+u8 web_css_sheet_fetched_referrer_policy(StyleSheetState const& sheet)
+{
+    return to_underlying(sheet.fetched_referrer_policy().value_or(ReferrerPolicy::ReferrerPolicy::EmptyString));
 }
 
 // https://drafts.csswg.org/css-values-5/#apply-request-modifiers-from-url-value

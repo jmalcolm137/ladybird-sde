@@ -29,6 +29,7 @@ use libhttp_rust::hsts;
 use libhttp_rust::http::normalize_header_value;
 use libhttp_rust::proxy::Proxy;
 use libhttp_rust::status::reason_phrase_for_code;
+use libipc_rust::Reply;
 use libipc_rust::wire::{ByteString, Decoder, Encoder, Utf8String};
 use liburl_rust::Url;
 use liburl_rust::url::{ExcludeFragment, HostKind};
@@ -49,7 +50,8 @@ use crate::ipc_types::{
     HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus, HTTP_HSTS_ParsedHSTSPolicy, HTTP_Header,
     HTTP_NetworkIsolationKey, RequestServer_CacheLevel, Requests_ALPNHttpVersion, Requests_CacheState,
     Requests_ExportedRequest, Requests_ExportedRequestBody, Requests_NetworkError, Requests_RequestTimingInfo, URL_URL,
-    file_to_send, request_client, request_server_control_client,
+    file_to_send, request_client, request_server_control::messages::ReadResponseBodyPrefixResponse,
+    request_server_control_client,
 };
 use crate::pipe::{self, PipeEnd, Received, UnwatchedPipeEnd};
 use crate::response_body_filter::{self, FilterFailure, ResponseBodyFilter};
@@ -399,7 +401,6 @@ pub struct Request {
     this: Weak<RefCell<Request>>,
     server: Rc<Server>,
     client: Rc<Client>,
-    /// The multi handle that the transfer runs in. It belongs to the client that started the request.
     multi: Rc<Multi>,
     resolver: Rc<Resolver>,
 
@@ -435,7 +436,7 @@ pub struct Request {
     /// The If-None-Match and If-Modified-Since headers that the disk cache added to the request to revalidate the
     /// stored response. They belong to the cache, and leave the request when it stops revalidating.
     cache_validator_headers: Vec<Header>,
-    cookie_request_id: Option<u64>,
+    cookie_generation: u64,
     appended_cookie_header: bool,
     /// The Set-Cookie and Strict-Transport-Security headers of a 304 that freshened the stored response, which the
     /// stored response that the client sees carries, as the cache keeps no such headers.
@@ -450,7 +451,6 @@ pub struct Request {
     cached_response_is_to_credentials: bool,
 
     response_storage_state: ResponseStorageState,
-    response_storage_request_id: Option<u64>,
     response_storage_continuation: Option<ResponseStorageContinuation>,
     pending_response_storage: Option<PendingResponseStorage>,
 
@@ -469,6 +469,13 @@ pub struct Request {
     /// The file holding the body of a cached response, which the client reads directly.
     transferred_body_file: Option<CacheEntryBodyFile>,
     request_start_time: UnixDateTime,
+    /// What the timing information of the request is measured from.
+    received_at: Instant,
+    /// When the last lookup of the host started, and ended.
+    host_lookup_started_at: Option<Instant>,
+    host_lookup_ended_at: Option<Instant>,
+    /// When curl was given the last transfer of the request.
+    transfer_started_at: Option<Instant>,
 
     export: Option<Export>,
     import: Option<Import>,
@@ -515,6 +522,7 @@ pub struct Request {
     reason_phrase: Option<String>,
     http_version: Vec<u8>,
     response_headers: HeaderList,
+    redirected_by_extension: bool,
     sent_response_headers_to_client: bool,
 
     response_buffer: ByteQueue,
@@ -534,7 +542,6 @@ pub struct Request {
     was_answered_with_supplied_credentials: bool,
 
     transfer_lease: Option<TransferLeaseKey>,
-    /// Keeps the client whose multi handle runs the transfer alive after the request moved to another client.
     network_connection_keep_alive: Option<Rc<Client>>,
 
     /// The start of the response body, kept only while the request holds a transfer lease.
@@ -542,8 +549,8 @@ pub struct Request {
     /// The timing of a completed request whose body is empty, which goes out with its (empty) body prefix.
     empty_response_body_timing: Option<Requests_RequestTimingInfo>,
     response_body_state: ResponseBodyState,
-    /// Body prefix reads waiting for more bytes to arrive, as (byte count wanted, read ID).
-    response_body_prefix_reads: Vec<(usize, u64)>,
+    /// Body prefix reads waiting for more bytes to arrive, with the byte count each wants.
+    response_body_prefix_reads: Vec<(usize, Reply<ReadResponseBodyPrefixResponse>)>,
 
     /// Statistics for wire-activity logging, if that is enabled.
     wire_stats: Option<Box<WireStats>>,
@@ -558,7 +565,14 @@ pub struct Request {
     filtered_cache_body: Option<(CacheEntryBodyFile, u64)>,
 }
 
-pub use crate::ipc_types::RequestServer_RequestType as RequestType;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestType {
+    Fetch,
+    Connect,
+    BackgroundRevalidation,
+    /// A response another RequestServer is streaming to this one.
+    Imported,
+}
 
 /// The parameters of a request, as given by the client that starts it.
 pub struct FetchParameters {
@@ -589,22 +603,7 @@ enum WebRequestRedirect {
     Data { content_type: Vec<u8>, body: Vec<u8> },
 }
 
-/// What the UI process decided for a request that waits for the webRequest listeners of extensions.
-pub struct WebRequestDecision {
-    pub web_request_id: u64,
-    pub cancel: bool,
-    pub redirect_url: Option<URL_URL>,
-    /// The body and the MIME type that answer a request that is redirected to a data: URL.
-    pub response_body: Option<Vec<u8>>,
-    pub response_content_type: Vec<u8>,
-    /// The headers that replace those of the request, before it starts, or of its response.
-    pub headers: Option<Vec<HTTP_Header>>,
-    pub extension_request_id: u64,
-    /// The filter that the response body is to go through.
-    pub response_body_filter_id: Option<u64>,
-    /// The credentials to send the request with once more, in answer to a 401 response.
-    pub supplied_credentials: Option<SuppliedCredentials>,
-}
+pub use crate::ipc_types::Requests_WebRequestDecision as WebRequestDecision;
 
 /// The longest user name and password that the UI process may supply.
 const MAXIMUM_SUPPLIED_CREDENTIAL_LENGTH: usize = 4 * 1024;
@@ -639,7 +638,7 @@ impl WebRequestDecision {
     fn redirect(&mut self) -> Option<WebRequestRedirect> {
         if let Some(body) = self.response_body.take() {
             return Some(WebRequestRedirect::Data {
-                content_type: std::mem::take(&mut self.response_content_type),
+                content_type: std::mem::take(&mut self.response_content_type.0),
                 body,
             });
         }
@@ -942,12 +941,18 @@ unsafe extern "C" fn on_data_received(buffer: *mut c_char, size: usize, count: u
         // the client of the new response headers and data.
         // NB: This comes before the cookies of the response are stored, as the response is one like any other from here
         //     on, which the webRequest listeners of extensions see first.
+        let still_cached = request
+            .cache_entry_reader
+            .as_ref()
+            .is_some_and(CacheEntryReader::has_response);
         if request.revalidation_failed().is_err() {
             return CURL_WRITEFUNC_ERROR;
         }
 
-        // NB: The request had the entry to itself while it revalidated it, so nothing else has it open.
-        request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        // Don't put the response back in the cache if it was cleared during revalidation.
+        if still_cached {
+            request.cache_entry_writer = request.create_disk_cache_entry().ok().flatten();
+        }
     }
 
     // libcurl delivers the same data again once the transfer is unpaused.
@@ -1059,7 +1064,10 @@ impl Request {
                 this: this.clone(),
                 server: server.clone(),
                 client: client.clone(),
-                multi: client.multi.clone(),
+                multi: client.http_multi(
+                    parameters.network_isolation_key.as_ref(),
+                    parameters.include_credentials,
+                ),
                 resolver: client.resolver.clone(),
                 request_id: parameters.request_id,
                 kind,
@@ -1074,7 +1082,7 @@ impl Request {
                 web_request_sent_headers: None,
                 web_request_client_headers: None,
                 web_request_redirect: None,
-                cookie_request_id: None,
+                cookie_generation: 0,
                 appended_cookie_header: false,
                 not_modified_storage_headers: Vec::new(),
                 cache_validator_headers: Vec::new(),
@@ -1083,7 +1091,6 @@ impl Request {
                 sent_stored_authorization: false,
                 cached_response_is_to_credentials: false,
                 response_storage_state: ResponseStorageState::NotStarted,
-                response_storage_request_id: None,
                 response_storage_continuation: None,
                 pending_response_storage: None,
                 network_isolation_key: parameters.network_isolation_key,
@@ -1103,6 +1110,10 @@ impl Request {
                 started_waiting_for_cache_at: None,
                 transferred_body_file: None,
                 request_start_time: UnixDateTime::now(),
+                received_at: Instant::now(),
+                host_lookup_started_at: None,
+                host_lookup_ended_at: None,
+                transfer_started_at: None,
                 export: None,
                 import: None,
                 performance_origin: parameters.originating_page_id.map(|page_id| (client.id, page_id)),
@@ -1136,6 +1147,7 @@ impl Request {
                 reason_phrase: None,
                 http_version: Vec::new(),
                 response_headers: HeaderList::new(),
+                redirected_by_extension: false,
                 sent_response_headers_to_client: false,
                 response_buffer: ByteQueue::default(),
                 client_request_pipe: None,
@@ -1528,6 +1540,7 @@ impl Request {
         url: Url,
         wire_url: URL_URL,
         cache_level: RequestServer_CacheLevel,
+        include_credentials: HTTP_Cookie_IncludeCredentials,
     ) -> RequestRef {
         let parameters = FetchParameters {
             request_id,
@@ -1538,7 +1551,7 @@ impl Request {
             request_body: Vec::new(),
             cache_mode: CacheMode::Default,
             network_isolation_key: None,
-            include_credentials: HTTP_Cookie_IncludeCredentials::Yes,
+            include_credentials,
             same_site_context: CROSS_SITE_CONTEXT,
             transfer_lease: None,
             address_selection_hint: None,
@@ -1620,7 +1633,7 @@ impl Request {
                 .cache_entry_reader
                 .as_ref()
                 .is_some_and(|reader| reader.revalidation_type() == RevalidationType::MustRevalidate),
-            RequestType::Connect | RequestType::WebSocket | RequestType::Imported => false,
+            RequestType::Connect | RequestType::Imported => false,
             RequestType::BackgroundRevalidation => self.cache_entry_reader.is_some(),
         }
     }
@@ -1816,21 +1829,14 @@ impl Request {
             && (self.authentication_entry_id.is_some() || !self.url.includes_credentials())
     }
 
-    /// Takes the cookie string and the stored credentials that the Hub process retrieved for the request. Returns false
-    /// if the request was not waiting for them.
-    pub fn notify_retrieved_http_cookie(
-        &mut self,
-        cookie_request_id: u64,
-        cookie: &[u8],
-        authorization: Option<(&[u8], u64)>,
-    ) -> bool {
-        if self.cookie_request_id != Some(cookie_request_id) {
-            return true;
-        }
-        if self.state != State::RetrieveCookie {
-            return false;
-        }
-
+    fn retrieved_http_cookie(&mut self, response: request_server_control_client::messages::RetrieveHttpCookieResponse) {
+        self.server.event_loop_watch.note_event_tick("ipc-retrieved-cookie");
+        let cookie = response.cookie.as_bytes();
+        let authorization = response
+            .authorization
+            .as_ref()
+            .map(|value| value.0.as_slice())
+            .zip(response.authentication_entry_id);
         self.mark_lifecycle_event(LifecycleEvent::CookieCompleted);
 
         // The cookie string goes out as UTF-8. Isomorphic encoding would narrow non-Latin-1 characters to unrelated
@@ -1849,7 +1855,6 @@ impl Request {
         }
 
         self.transition_to_state(State::Fetch);
-        true
     }
 
     /// The cookies and HSTS policy of a network response are stored by the UI process before the client learns about
@@ -1942,39 +1947,56 @@ impl Request {
             hsts_policy,
             rejected_authentication_entry,
         });
-        self.request_response_storage();
-        true
+        if self.request_response_storage() {
+            return true;
+        }
+        self.response_storage_state = ResponseStorageState::Done;
+        self.pending_response_storage = None;
+        self.response_storage_continuation = None;
+        false
     }
 
-    fn request_response_storage(&mut self) {
+    fn request_response_storage(&mut self) -> bool {
         assert!(self.response_storage_state == ResponseStorageState::Pending);
         let storage = self
             .pending_response_storage
             .as_ref()
             .expect("a pending response storage has what to store");
 
-        let store_request_id = self.server.allocate_response_storage_request_id();
-        self.response_storage_request_id = Some(store_request_id);
-        self.server.post_to_control(
-            request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
-                client_id: self.client.id,
-                request_id: self.request_id,
-                store_request_id,
-                url: self.wire_url.clone(),
-                partition_context: self.cookie_partition_context(),
-                same_site_context: self.same_site_context,
-                cookies: storage.cookies.clone(),
-                hsts_policy: storage.hsts_policy,
-                rejected_authentication_entry_id: storage
-                    .rejected_authentication_entry
-                    .as_ref()
-                    .map(|entry| entry.entry_id),
-                rejected_authentication_realm: storage
-                    .rejected_authentication_entry
-                    .as_ref()
-                    .map(|entry| ByteString(entry.realm.clone())),
-            },
-        );
+        self.cookie_generation += 1;
+        let generation = self.cookie_generation;
+        let this = self.this.clone();
+        self.server
+            .control
+            .call_local(
+                request_server_control_client::messages::StoreResponseCookiesAndHstsPolicy {
+                    client_id: self.client.id,
+                    url: self.wire_url.clone(),
+                    partition_context: self.cookie_partition_context(),
+                    same_site_context: self.same_site_context,
+                    cookies: storage.cookies.clone(),
+                    hsts_policy: storage.hsts_policy,
+                    rejected_authentication_entry_id: storage
+                        .rejected_authentication_entry
+                        .as_ref()
+                        .map(|entry| entry.entry_id),
+                    rejected_authentication_realm: storage
+                        .rejected_authentication_entry
+                        .as_ref()
+                        .map(|entry| ByteString(entry.realm.clone())),
+                },
+                move |_| {
+                    if let Some(request) = this.upgrade() {
+                        let mut request = request.borrow_mut();
+                        if request.cookie_generation == generation
+                            && request.response_storage_state == ResponseStorageState::Pending
+                        {
+                            request.resume_after_response_storage();
+                        }
+                    }
+                },
+            )
+            .is_ok()
     }
 
     fn rejected_authentication_entry(&self) -> Option<RejectedAuthenticationEntry> {
@@ -2010,16 +2032,7 @@ impl Request {
             });
     }
 
-    /// Continues with a response now that the UI process has stored its cookies and HSTS policy. Returns false if the
-    /// request was not waiting for that.
-    pub fn notify_stored_response_cookies_and_hsts_policy(&mut self, store_request_id: u64) -> bool {
-        if self.response_storage_request_id != Some(store_request_id) {
-            return true;
-        }
-        if self.response_storage_state != ResponseStorageState::Pending {
-            return false;
-        }
-
+    fn resume_after_response_storage(&mut self) {
         self.response_storage_state = ResponseStorageState::Done;
         self.pending_response_storage = None;
 
@@ -2030,7 +2043,6 @@ impl Request {
             Some(ResponseStorageContinuation::RetryWithSuppliedCredentials) => self.retry_with_supplied_credentials(),
             None => {}
         }
-        true
     }
 
     /// Unpauses the transfer from a task of its own, so that libcurl delivers the response body again.
@@ -2066,13 +2078,24 @@ impl Request {
     }
 
     /// Takes the result of the transfer, once libcurl is done with it.
-    pub fn notify_fetch_complete(&mut self, result_code: c_int) {
+    pub fn notify_fetch_complete(&mut self, mut result_code: c_int) {
         // NB: A request that failed inside one of libcurl's callbacks has already told its client so. libcurl still
         //     reports the transfer that the callback aborted, which there is nothing left to do with.
         if self.is_complete() {
             return;
         }
         self.mark_lifecycle_event(LifecycleEvent::CompleteObserved);
+
+        // NB: Through an HTTPS proxy, the alert that tells the site of the refusal is itself sent over TLS. This clears
+        //     OpenSSL's errors, from which libcurl would tell a refused certificate from other failures.
+        if result_code == CURLE_SSL_CONNECT_ERROR
+            && self
+                .aia_collector
+                .as_ref()
+                .is_some_and(|aia_collector| aia_collector.has_failed_handshake.get())
+        {
+            result_code = CURLE_PEER_FAILED_VERIFICATION;
+        }
         self.handle_fetch_complete(result_code);
     }
 
@@ -2116,6 +2139,16 @@ impl Request {
 
         if result_code == CURLE_OK {
             self.update_alternative_services();
+
+            // NB: A preconnect gets no response that would tell the HTTP version.
+            if self.kind == RequestType::Connect
+                && self
+                    .easy
+                    .as_ref()
+                    .is_some_and(|easy| easy.long_info(CURLINFO_HTTP_VERSION) == Some(CURL_HTTP_VERSION_2_0))
+            {
+                self.note_http2_connection();
+            }
         }
 
         // https://www.rfc-editor.org/rfc/rfc7838#section-2.4
@@ -2855,7 +2888,8 @@ impl Request {
     /// Asks the UI process what the webRequest listeners of extensions make of the request, once, before anything else
     /// happens to it. Returns whether the request waits for the answer.
     fn waits_for_web_request_decision(&mut self) -> bool {
-        if self.web_request_state != WebRequestState::NotAsked || !self.server.web_request_interception().before_request
+        if self.web_request_state != WebRequestState::NotAsked
+            || !self.server.web_request_interception(&self.url).before_request
         {
             return false;
         }
@@ -2883,30 +2917,34 @@ impl Request {
             }
         }
         let web_request_id = self.server.allocate_web_request_id();
-        let is_sent = self
+        let on_decision = self.on_web_request_decision(web_request_id);
+        if self
             .server
-            .post_to_control(request_server_control_client::messages::WebRequestWillStart {
-                client_id: self.client.id,
-                page_id: self.performance_origin.map(|(_, page_id)| page_id),
-                web_request_id,
-                web_request_chain_id: hints.chain_id,
-                url: self.wire_url.clone(),
-                method: ByteString(self.method.clone()),
-                resource_type: ByteString(hints.resource_type.clone()),
-                document_url: hints.document_url.clone(),
-                document_namespace_id: hints.document_id.map(|(namespace_id, _)| namespace_id),
-                document_local_id: hints.document_id.map(|(_, local_id)| local_id),
-                request_body_form_data,
-                request_body_bytes,
-                request_body_size: self.request_body.len() as u64,
-                request_body_error,
-            });
-        if !is_sent {
+            .control
+            .call_local(
+                request_server_control_client::messages::WebRequestWillStart {
+                    client_id: self.client.id,
+                    page_id: self.performance_origin.map(|(_, page_id)| page_id),
+                    web_request_id,
+                    web_request_chain_id: hints.chain_id,
+                    url: self.wire_url.clone(),
+                    method: ByteString(self.method.clone()),
+                    resource_type: ByteString(hints.resource_type.clone()),
+                    document_url: hints.document_url.clone(),
+                    document_namespace_id: hints.document_id.map(|(namespace_id, _)| namespace_id),
+                    document_local_id: hints.document_id.map(|(_, local_id)| local_id),
+                    request_body_form_data,
+                    request_body_bytes,
+                    request_body_size: self.request_body.len() as u64,
+                    request_body_error,
+                },
+                move |response| on_decision(response.map(|reply| reply.decision).unwrap_or_default()),
+            )
+            .is_err()
+        {
             self.web_request_state = WebRequestState::Decided;
             return false;
         }
-        self.server
-            .wait_for_web_request_decision(web_request_id, self.client.id, self.request_id);
         self.web_request_state = WebRequestState::Waiting(web_request_id);
         self.transition_to_state(State::WaitForWebRequest);
         true
@@ -2918,7 +2956,7 @@ impl Request {
     fn waits_for_web_request_send_headers_decision(&mut self) -> bool {
         if self.web_request_send_headers_state != WebRequestState::NotAsked
             || self.kind != RequestType::Fetch
-            || !self.server.web_request_interception().before_send_headers
+            || !self.server.web_request_interception(&self.url).before_send_headers
         {
             return false;
         }
@@ -2926,27 +2964,31 @@ impl Request {
             return false;
         };
         let web_request_id = self.server.allocate_web_request_id();
-        let is_sent = self
+        let on_decision = self.on_web_request_decision(web_request_id);
+        if self
             .server
-            .post_to_control(request_server_control_client::messages::WebRequestWillSendHeaders {
-                client_id: self.client.id,
-                page_id: self.performance_origin.map(|(_, page_id)| page_id),
-                web_request_id,
-                extension_request_id: self.web_request_extension_id,
-                url: self.wire_url.clone(),
-                method: ByteString(self.method.clone()),
-                resource_type: ByteString(hints.resource_type.clone()),
-                document_url: hints.document_url.clone(),
-                document_namespace_id: hints.document_id.map(|(namespace_id, _)| namespace_id),
-                document_local_id: hints.document_id.map(|(_, local_id)| local_id),
-                request_headers: to_wire_headers(&self.request_headers),
-            });
-        if !is_sent {
+            .control
+            .call_local(
+                request_server_control_client::messages::WebRequestWillSendHeaders {
+                    client_id: self.client.id,
+                    page_id: self.performance_origin.map(|(_, page_id)| page_id),
+                    web_request_id,
+                    extension_request_id: self.web_request_extension_id,
+                    url: self.wire_url.clone(),
+                    method: ByteString(self.method.clone()),
+                    resource_type: ByteString(hints.resource_type.clone()),
+                    document_url: hints.document_url.clone(),
+                    document_namespace_id: hints.document_id.map(|(namespace_id, _)| namespace_id),
+                    document_local_id: hints.document_id.map(|(_, local_id)| local_id),
+                    request_headers: to_wire_headers(&self.request_headers),
+                },
+                move |response| on_decision(response.map(|reply| reply.decision).unwrap_or_default()),
+            )
+            .is_err()
+        {
             self.web_request_send_headers_state = WebRequestState::Decided;
             return false;
         }
-        self.server
-            .wait_for_web_request_decision(web_request_id, self.client.id, self.request_id);
         self.web_request_send_headers_state = WebRequestState::Waiting(web_request_id);
         self.transition_to_state(State::WaitForWebRequest);
         true
@@ -2966,12 +3008,29 @@ impl Request {
             .unwrap_or(&self.response_headers)
     }
 
-    /// Takes what the webRequest listeners of extensions decided for the request. Returns false if the request was not
-    /// waiting for that.
-    pub fn notify_web_request_decided(&mut self, mut decision: WebRequestDecision) -> bool {
+    fn on_web_request_decision(&self, web_request_id: u64) -> impl FnOnce(WebRequestDecision) + use<> {
+        let this = self.this.clone();
+        let server = Rc::downgrade(&self.server);
+        move |decision| {
+            let Some(server) = server.upgrade() else { return };
+            let decision = server.check_web_request_decision(decision);
+            if let Some(request) = this.upgrade() {
+                request
+                    .borrow_mut()
+                    .notify_web_request_decided(web_request_id, decision);
+            } else if let Some(filter_id) = decision.response_body_filter_id {
+                server.post_response_body_filter_failed(filter_id, FilterFailure::Failed);
+            }
+        }
+    }
+
+    fn notify_web_request_decided(&mut self, web_request_id: u64, mut decision: WebRequestDecision) {
+        let supplied_credentials = decision.supplied_username.take().and_then(|username| {
+            SuppliedCredentials::new(username.0, std::mem::take(&mut decision.supplied_password.0))
+        });
         if let Some(filter_id) = decision.response_body_filter_id.take() {
             // NB: A response has at most one filter.
-            if self.awaited_web_request_id() == decision.web_request_id
+            if self.awaited_web_request_id() == web_request_id
                 && self.requested_response_body_filter_id.is_none()
                 && !self.response_body_was_filtered
             {
@@ -2982,8 +3041,7 @@ impl Request {
                     .post_response_body_filter_failed(filter_id, FilterFailure::Failed);
             }
         }
-        if self.web_request_state == WebRequestState::Waiting(decision.web_request_id)
-            && self.state == State::WaitForWebRequest
+        if self.web_request_state == WebRequestState::Waiting(web_request_id) && self.state == State::WaitForWebRequest
         {
             self.web_request_state = WebRequestState::Decided;
             self.note_extension_request_id(decision.extension_request_id);
@@ -2997,10 +3055,10 @@ impl Request {
             } else {
                 self.transition_to_state(State::Init);
             }
-            return true;
+            return;
         }
 
-        if self.web_request_send_headers_state == WebRequestState::Waiting(decision.web_request_id)
+        if self.web_request_send_headers_state == WebRequestState::Waiting(web_request_id)
             && self.state == State::WaitForWebRequest
         {
             self.web_request_send_headers_state = WebRequestState::Decided;
@@ -3025,14 +3083,14 @@ impl Request {
                 }
                 self.transition_to_state(State::Fetch);
             }
-            return true;
+            return;
         }
 
         let WebRequestHeadersState::Waiting(waiting_id, continuation) = self.web_request_headers_state else {
-            return false;
+            return;
         };
-        if waiting_id != decision.web_request_id {
-            return false;
+        if waiting_id != web_request_id {
+            return;
         }
         self.web_request_headers_state = WebRequestHeadersState::Decided;
         self.note_extension_request_id(decision.extension_request_id);
@@ -3046,7 +3104,7 @@ impl Request {
             self.web_request_finish_reported = true;
             self.free_curl_structs();
             self.fail_with(Requests_NetworkError::CanceledByEmbedder);
-            return true;
+            return;
         }
         if let Some(redirect) = decision.redirect() {
             // NB: The response that arrived is dropped for the redirect, which the client learns of in its place.
@@ -3059,9 +3117,9 @@ impl Request {
             self.response_buffer.consume(buffered);
             self.web_request_redirect = Some(redirect);
             self.transition_to_state(State::ServeWebRequestRedirect);
-            return true;
+            return;
         }
-        if let Some(credentials) = decision.supplied_credentials.take()
+        if let Some(credentials) = supplied_credentials
             && self.may_retry_with_supplied_credentials(continuation)
         {
             self.supplied_credentials = Some(credentials);
@@ -3073,7 +3131,7 @@ impl Request {
             ) {
                 self.retry_with_supplied_credentials();
             }
-            return true;
+            return;
         }
         match continuation {
             ResponseStorageContinuation::FetchComplete(result_code) => self.handle_fetch_complete(result_code),
@@ -3081,7 +3139,6 @@ impl Request {
             ResponseStorageContinuation::ReadCache => self.handle_read_cache_state(),
             ResponseStorageContinuation::RetryWithSuppliedCredentials => self.retry_with_supplied_credentials(),
         }
-        true
     }
 
     /// Whether the response that waits for the decision of the UI process is one to send the request again for, with
@@ -3149,7 +3206,7 @@ impl Request {
             return false;
         }
         self.web_request_headers_state = WebRequestHeadersState::Decided;
-        if self.kind != RequestType::Fetch || !self.server.web_request_interception().headers_received {
+        if self.kind != RequestType::Fetch || !self.server.web_request_interception(&self.url).headers_received {
             return false;
         }
         let Some(hints) = &self.web_request else {
@@ -3157,31 +3214,35 @@ impl Request {
         };
         let web_request_id = self.server.allocate_web_request_id();
         let status_code = self.status_code.unwrap_or_else(|| self.acquire_status_code());
-        let is_sent = self
+        let on_decision = self.on_web_request_decision(web_request_id);
+        if self
             .server
-            .post_to_control(request_server_control_client::messages::WebRequestHeadersReceived {
-                client_id: self.client.id,
-                page_id: self.performance_origin.map(|(_, page_id)| page_id),
-                web_request_id,
-                extension_request_id: self.web_request_extension_id,
-                url: self.wire_url.clone(),
-                method: ByteString(self.method.clone()),
-                resource_type: ByteString(hints.resource_type.clone()),
-                document_url: hints.document_url.clone(),
-                document_namespace_id: hints.document_id.map(|(namespace_id, _)| namespace_id),
-                document_local_id: hints.document_id.map(|(_, local_id)| local_id),
-                status_code,
-                response_headers: to_wire_headers(&self.response_headers),
-                status_line: self.web_request_status_line(status_code),
-                ip: self.web_request_ip.clone(),
-                from_cache: self.cache_status == CacheStatus::ReadFromCache,
-                takes_supplied_credentials: self.may_retry_with_supplied_credentials(continuation),
-            });
-        if !is_sent {
+            .control
+            .call_local(
+                request_server_control_client::messages::WebRequestHeadersReceived {
+                    client_id: self.client.id,
+                    page_id: self.performance_origin.map(|(_, page_id)| page_id),
+                    web_request_id,
+                    extension_request_id: self.web_request_extension_id,
+                    url: self.wire_url.clone(),
+                    method: ByteString(self.method.clone()),
+                    resource_type: ByteString(hints.resource_type.clone()),
+                    document_url: hints.document_url.clone(),
+                    document_namespace_id: hints.document_id.map(|(namespace_id, _)| namespace_id),
+                    document_local_id: hints.document_id.map(|(_, local_id)| local_id),
+                    status_code,
+                    response_headers: to_wire_headers(&self.response_headers),
+                    status_line: self.web_request_status_line(status_code),
+                    ip: self.web_request_ip.clone(),
+                    from_cache: self.cache_status == CacheStatus::ReadFromCache,
+                    takes_supplied_credentials: self.may_retry_with_supplied_credentials(continuation),
+                },
+                move |response| on_decision(response.map(|reply| reply.decision).unwrap_or_default()),
+            )
+            .is_err()
+        {
             return false;
         }
-        self.server
-            .wait_for_web_request_decision(web_request_id, self.client.id, self.request_id);
         self.web_request_headers_state = WebRequestHeadersState::Waiting(web_request_id, continuation);
         true
     }
@@ -3224,7 +3285,7 @@ impl Request {
         let awaited_web_request_id = self.awaited_web_request_id();
         if std::mem::replace(&mut self.web_request_finish_reported, true)
             || self.kind != RequestType::Fetch
-            || (!self.server.web_request_interception().finished && awaited_web_request_id == 0)
+            || (!self.server.web_request_interception(&self.url).finished && awaited_web_request_id == 0)
         {
             return;
         }
@@ -3241,7 +3302,10 @@ impl Request {
         }
         self.server
             .post_to_control(request_server_control_client::messages::WebRequestFinished {
-                client_id: self.client.id,
+                // A renderer can adopt a navigation's response while its body is still arriving.
+                // The Hub looks up the initiating frame and document by the original client,
+                // which we keep alive for the transfer.
+                client_id: self.network_connection_keep_alive.as_ref().unwrap_or(&self.client).id,
                 page_id: self.performance_origin.map(|(_, page_id)| page_id),
                 extension_request_id: self.web_request_extension_id,
                 url: self.wire_url.clone(),
@@ -3276,6 +3340,7 @@ impl Request {
         let mut body = match redirect {
             WebRequestRedirect::Url(location) => {
                 self.status_code = Some(307);
+                self.redirected_by_extension = true;
                 self.response_headers.append(Header::new(b"Location", location));
                 Vec::new()
             }
@@ -3476,6 +3541,8 @@ impl Request {
         let host = self.connect_host().to_owned();
         let (this, resolver, options) = (self.this.clone(), self.resolver.clone(), self.server.lookup_options());
         self.mark_lifecycle_event(LifecycleEvent::DnsStarted);
+        self.host_lookup_started_at = Some(Instant::now());
+        self.host_lookup_ended_at = None;
         tokio::task::spawn_local(async move {
             let result = resolver.lookup(&host, options).await;
             let Some(this) = this.upgrade() else {
@@ -3483,6 +3550,7 @@ impl Request {
             };
             let mut request = this.borrow_mut();
             request.mark_lifecycle_event(LifecycleEvent::DnsCompleted);
+            request.host_lookup_ended_at = Some(Instant::now());
             if request.state != State::DnsLookup {
                 return;
             }
@@ -3550,26 +3618,37 @@ impl Request {
             return;
         }
 
-        let cookie_request_id = self.server.allocate_cookie_request_id();
-        self.cookie_request_id = Some(cookie_request_id);
+        self.cookie_generation += 1;
+        let generation = self.cookie_generation;
+        let this = self.this.clone();
         self.mark_lifecycle_event(LifecycleEvent::CookieStarted);
-
-        let is_sent = self
+        if self
             .server
-            .post_to_control(request_server_control_client::messages::RetrieveHttpCookie {
-                client_id: self.client.id,
-                request_id: self.request_id,
-                request_type: self.kind,
-                cookie_request_id,
-                url: self.wire_url.clone(),
-                partition_context: self.cookie_partition_context(),
-                same_site_context: self.same_site_context,
-                wants_authorization: self.sends_stored_credentials(),
-                authentication_entry_id: self.authentication_entry_id,
-            });
-        if !is_sent {
-            self.network_error = Some(Requests_NetworkError::RequestServerDied);
-            self.transition_to_state(State::Error);
+            .control
+            .call_local(
+                request_server_control_client::messages::RetrieveHttpCookie {
+                    client_id: self.client.id,
+                    url: self.wire_url.clone(),
+                    partition_context: self.cookie_partition_context(),
+                    same_site_context: self.same_site_context,
+                    wants_authorization: self.sends_stored_credentials(),
+                    authentication_entry_id: self.authentication_entry_id,
+                },
+                move |response| {
+                    let Some(request) = this.upgrade() else { return };
+                    let mut request = request.borrow_mut();
+                    if request.cookie_generation != generation || request.state != State::RetrieveCookie {
+                        return;
+                    }
+                    match response {
+                        Ok(response) => request.retrieved_http_cookie(response),
+                        Err(_) => request.fail_with(Requests_NetworkError::RequestServerDied),
+                    }
+                },
+            )
+            .is_err()
+        {
+            self.fail_with(Requests_NetworkError::RequestServerDied);
         }
     }
 
@@ -3622,6 +3701,7 @@ impl Request {
         self.server
             .register_transfer(easy.as_ptr(), Transfer::Request(self.this.clone()));
         self.mark_lifecycle_event(LifecycleEvent::CurlAdded);
+        self.transfer_started_at = Some(Instant::now());
         self.multi.add(&easy);
         self.easy_is_in_multi = true;
     }
@@ -3650,18 +3730,49 @@ impl Request {
         self.set_string_option(CURLOPT_PROXY, &self.proxy_url());
     }
 
-    fn handle_connect_state(&mut self) {
-        if !self.create_easy_handle() || !self.configure_certificate_verification() {
-            return;
+    /// Sets the options that decide which connections the easy handle can use. Returns false if the request failed over
+    /// it.
+    ///
+    /// NB: curl only lets a request use the connection of a preconnect if these are the same for both.
+    fn set_connection_options(&mut self) -> bool {
+        if let Some(certificate_path) = &self.server.options.certificate_path
+            && let Some(easy) = &self.easy
+            && tls::trust_root_certificates_in(easy, certificate_path) != CURLE_OK
+        {
+            ak::warnln!("Request: Failed to set the trusted root certificates");
+        }
+
+        if !self.configure_certificate_verification() {
+            return false;
         }
 
         self.set_url_options();
-        self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
 
-        // Pre-populate the multi's hostcache so libcurl skips its threaded resolver entirely.
-        let url_host = self.url.serialized_host().unwrap_or_default().to_owned();
-        self.set_curl_resolve_list(self.resolve_list_entry(&url_host, port_or_default(&self.url)));
+        // A burst of requests to a new origin would otherwise each open a connection, even if they could all multiplex
+        // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
+        // through the response, and that response may be waiting for this very request. An unpatched curl leaves the
+        // requests waiting in the same way over TLS, so builds with a system curl go without this.
+        if self.server.options.curl_wakes_all_pending_transfers && self.url.scheme() == "https" {
+            self.set_long_option(CURLOPT_PIPEWAIT, 1);
+        }
+        true
+    }
 
+    fn handle_connect_state(&mut self) {
+        if !self.create_easy_handle() || !self.set_connection_options() {
+            return;
+        }
+        self.set_long_option(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+
+        // NB: A curl without our patch never gives the connection to another request, but connecting still resolves
+        //     the host ahead of time.
+        if let Some(easy) = &self.easy
+            && easy.set_long(CURLOPT_CONNECT_ONLY, CURL_CONNECT_ONLY_REUSABLE) != CURLE_OK
+        {
+            self.set_long_option(CURLOPT_CONNECT_ONLY, 1);
+        }
+
+        self.set_connection_target();
         self.add_easy_handle_to_multi();
     }
 
@@ -3688,31 +3799,11 @@ impl Request {
             return;
         }
 
-        if let Some(certificate_path) = &self.server.options.certificate_path {
-            self.set_string_option(CURLOPT_CAINFO, certificate_path.to_bytes());
-        }
-
-        // Without explicitly using the OS Native CA cert store on Windows, https requests timeout with
-        // CURLE_PEER_FAILED_VERIFICATION
-        #[cfg(windows)]
-        self.set_long_option(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
-
-        if !self.configure_certificate_verification() {
+        if !self.set_connection_options() {
             return;
         }
 
-        // Empty string lets curl define the accepted encodings.
-        self.set_string_option(CURLOPT_ACCEPT_ENCODING, b"");
-
-        self.set_url_options();
-
-        // A burst of requests to a new origin would otherwise each open a connection, even if they could all multiplex
-        // over one. The TLS handshake tells curl if a connection can multiplex. A plain HTTP connection only tells curl
-        // through the response, and that response may be waiting for this very request. An unpatched curl leaves the
-        // requests waiting in the same way over TLS, so builds with a system curl go without this.
-        if self.server.options.curl_wakes_all_pending_transfers && self.url.scheme() == "https" {
-            self.set_long_option(CURLOPT_PIPEWAIT, 1);
-        }
+        self.set_string_option(CURLOPT_ACCEPT_ENCODING, curl::accept_encoding().as_bytes());
 
         // Nobody waits on a background revalidation, so nothing else would ever notice one whose connection silently
         // died. While it lives, it holds its cache entry open and every request for the same URL waits on it, so give
@@ -3994,6 +4085,11 @@ impl Request {
 
         if network_error == Requests_NetworkError::SSLVerificationFailed
             && let Some(aia_collector) = &self.aia_collector
+            && aia_collector.is_connecting_to_proxy.get()
+        {
+            network_error = Requests_NetworkError::ProxyCertificateInvalid;
+        } else if network_error == Requests_NetworkError::SSLVerificationFailed
+            && let Some(aia_collector) = &self.aia_collector
         {
             explain_system_verifier_refusal(aia_collector);
 
@@ -4055,30 +4151,25 @@ impl Request {
         self.transfer_lease = None;
         self.response_body_prefix.clear();
         self.empty_response_body_timing = None;
-        for (_, read_id) in std::mem::take(&mut self.response_body_prefix_reads) {
-            self.server
-                .post_to_control(request_server_control_client::messages::ResponseBodyPrefixRead {
-                    read_id,
-                    prefix: None,
-                    timing_info: None,
-                });
+        for (_, reply) in std::mem::take(&mut self.response_body_prefix_reads) {
+            reply.send(ReadResponseBodyPrefixResponse {
+                prefix: None,
+                timing_info: None,
+            });
         }
     }
 
     /// Reads the start of the response body for the UI process, answering once enough of it has arrived. The UI
     /// process gets nothing if the request fails first, or holds no transfer lease.
-    pub fn read_response_body_prefix(&mut self, byte_count: usize, read_id: u64) {
+    pub fn read_response_body_prefix(&mut self, byte_count: usize, reply: Reply<ReadResponseBodyPrefixResponse>) {
         if self.transfer_lease.is_none() {
-            self.server
-                .post_to_control(request_server_control_client::messages::ResponseBodyPrefixRead {
-                    read_id,
-                    prefix: None,
-                    timing_info: None,
-                });
-            return;
+            return reply.send(ReadResponseBodyPrefixResponse {
+                prefix: None,
+                timing_info: None,
+            });
         }
         self.response_body_prefix_reads
-            .push((byte_count.min(MAXIMUM_RESPONSE_BODY_PREFIX_SIZE), read_id));
+            .push((byte_count.min(MAXIMUM_RESPONSE_BODY_PREFIX_SIZE), reply));
         self.finish_response_body_prefix_reads();
     }
 
@@ -4311,23 +4402,18 @@ impl Request {
     }
 
     fn finish_response_body_prefix_reads(&mut self) {
-        let (state, prefix, server) = (self.response_body_state, &self.response_body_prefix, &self.server);
+        let (state, prefix) = (self.response_body_state, &self.response_body_prefix);
         let empty_response_body_timing = self.empty_response_body_timing;
-        self.response_body_prefix_reads.retain(|&(byte_count, read_id)| {
+        let finished = self.response_body_prefix_reads.extract_if(.., |(byte_count, _)| {
+            prefix.len() >= *byte_count || state != ResponseBodyState::Arriving
+        });
+        for (byte_count, reply) in finished {
             let has_bytes_to_read = prefix.len() >= byte_count;
-            if !has_bytes_to_read && state == ResponseBodyState::Arriving {
-                return true;
-            }
             let prefix = (has_bytes_to_read || state != ResponseBodyState::Failed)
                 .then(|| prefix[..byte_count.min(prefix.len())].to_vec());
             let timing_info = prefix.as_ref().and(empty_response_body_timing);
-            server.post_to_control(request_server_control_client::messages::ResponseBodyPrefixRead {
-                read_id,
-                prefix,
-                timing_info,
-            });
-            false
-        });
+            reply.send(ReadResponseBodyPrefixResponse { prefix, timing_info });
+        }
     }
 
     fn detach_curl_handle_from_multi(&mut self) {
@@ -4359,7 +4445,11 @@ impl Request {
         client: &Rc<Client>,
         request_id: u64,
         transfer_lease: Option<TransferLeaseKey>,
+        body_only: bool,
     ) -> Result<(), &'static str> {
+        if body_only && !self.sent_response_headers_to_client {
+            return Err("Cannot transfer a body before its response headers");
+        }
         if self.kind == RequestType::BackgroundRevalidation {
             return Err("Cannot transfer background revalidation requests");
         }
@@ -4414,7 +4504,7 @@ impl Request {
             });
         }
 
-        if self.sent_response_headers_to_client {
+        if self.sent_response_headers_to_client && !body_only {
             self.send_headers_to_client();
         }
 
@@ -4442,35 +4532,13 @@ impl Request {
             request_id: previous_request_id,
         });
 
-        // NB: A pending cookie lookup names the previous client and request IDs, so its response will be ignored after
-        //     the transfer. Start a new lookup for the request's new owner instead of leaving it stuck in
-        //     RetrieveCookie.
+        // Ask again under the new owner's cookie policy. Ignore the previous owner's answers.
         if self.state == State::RetrieveCookie {
             self.handle_retrieve_cookie_state();
         }
 
-        // NB: Likewise, the decision of the webRequest listeners that the request waits for finds it by its client and
-        //     request IDs.
-        let waits = [
-            self.web_request_state,
-            self.web_request_send_headers_state,
-            match self.web_request_headers_state {
-                WebRequestHeadersState::Waiting(web_request_id, _) => WebRequestState::Waiting(web_request_id),
-                _ => WebRequestState::Decided,
-            },
-        ];
-        for wait in waits {
-            if let WebRequestState::Waiting(web_request_id) = wait {
-                self.server
-                    .wait_for_web_request_decision(web_request_id, self.client.id, self.request_id);
-            }
-        }
-
-        // NB: Likewise, a pending storage of the response's cookies and HSTS policy names the previous client and
-        //     request IDs, so its acknowledgement would never reach the request, which stays paused until it does. Ask
-        //     the UI process again on behalf of the new owner. Storing the same cookies twice changes nothing.
-        if self.response_storage_state == ResponseStorageState::Pending && self.server.has_control_connection() {
-            self.request_response_storage();
+        if self.response_storage_state == ResponseStorageState::Pending && !self.request_response_storage() {
+            self.resume_after_response_storage();
         }
 
         // An in-flight fetch of an intermediate certificate is registered with the client that started it, by that
@@ -4634,6 +4702,7 @@ impl Request {
                 _ => Requests_CacheState::NotCached,
             },
             http_version: ByteString(self.http_version.clone()),
+            redirected_by_extension: self.redirected_by_extension,
         });
     }
 
@@ -4787,19 +4856,43 @@ impl Request {
             return Requests_RequestTimingInfo::default();
         };
 
-        let get_timing_info = |info| easy.offset_info(info).unwrap_or(0);
+        let microseconds_until = |time: Option<Instant>| {
+            time.map_or(0, |time| {
+                i64::try_from(time.saturating_duration_since(self.received_at).as_micros()).unwrap_or(i64::MAX)
+            })
+        };
 
-        // Every value is measured from the start of this transfer, so they are offsets along one timeline rather than
+        // Curl measures from the start of the transfer, but the client from that of its request. In between, we look up
+        // the host, which curl does not do itself, and ask for the cookies.
+        let transfer_start_time = microseconds_until(self.transfer_started_at);
+        let get_timing_info = |info| match easy.offset_info(info).unwrap_or(0) {
+            0 => 0,
+            offset => transfer_start_time + offset,
+        };
+
+        // Every value is measured from the start of this request, so they are offsets along one timeline rather than
         // durations to add up.
-        let queue_end_time = get_timing_info(CURLINFO_QUEUE_TIME_T);
-        let domain_lookup_end_time = get_timing_info(CURLINFO_NAMELOOKUP_TIME_T);
-        let connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T);
+        // NB: A phase that the transfer skipped is 0, like the connect on a reused connection, and the queue is
+        //     measured from a moment earlier than the rest. So no phase ends before the one that it follows.
+        // NB: Without a lookup of ours, a proxy resolves the host.
+        let queue_end_time = get_timing_info(CURLINFO_QUEUE_TIME_T).max(transfer_start_time);
+        let (domain_lookup_start_time, domain_lookup_end_time) = match self.host_lookup_ended_at {
+            Some(_) => (
+                microseconds_until(self.host_lookup_started_at),
+                microseconds_until(self.host_lookup_ended_at),
+            ),
+            None => (queue_end_time, queue_end_time),
+        };
+        let connect_start_time = get_timing_info(CURLINFO_NAMELOOKUP_TIME_T).max(queue_end_time);
+        let connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T).max(connect_start_time);
         let secure_connect_end_time = get_timing_info(CURLINFO_APPCONNECT_TIME_T);
-        let request_start_time = get_timing_info(CURLINFO_PRETRANSFER_TIME_T);
-        let request_end_time = get_timing_info(CURLINFO_POSTTRANSFER_TIME_T);
-        let response_start_time = get_timing_info(CURLINFO_STARTTRANSFER_TIME_T);
-        let response_end_time = get_timing_info(CURLINFO_TOTAL_TIME_T);
-        let encoded_body_size = get_timing_info(CURLINFO_SIZE_DOWNLOAD_T);
+        // APPCONNECT is 0 without a TLS handshake, in which case the connection is established once TCP connects.
+        let connection_end_time = secure_connect_end_time.max(connect_end_time);
+        let request_start_time = get_timing_info(CURLINFO_PRETRANSFER_TIME_T).max(connection_end_time);
+        let request_end_time = get_timing_info(CURLINFO_POSTTRANSFER_TIME_T).max(request_start_time);
+        let response_start_time = get_timing_info(CURLINFO_STARTTRANSFER_TIME_T).max(request_end_time);
+        let response_end_time = get_timing_info(CURLINFO_TOTAL_TIME_T).max(response_start_time);
+        let encoded_body_size = easy.offset_info(CURLINFO_SIZE_DOWNLOAD_T).unwrap_or(0);
 
         let http_version = easy.long_info(CURLINFO_HTTP_VERSION).unwrap_or(0);
 
@@ -4811,19 +4904,16 @@ impl Request {
             _ => Requests_ALPNHttpVersion::None,
         };
 
-        // APPCONNECT is 0 without a TLS handshake, in which case the connection is established once TCP connects.
-        let used_tls = secure_connect_end_time != 0;
-
         Requests_RequestTimingInfo {
-            domain_lookup_start_microseconds: queue_end_time,
+            domain_lookup_start_microseconds: domain_lookup_start_time,
             domain_lookup_end_microseconds: domain_lookup_end_time,
-            connect_start_microseconds: domain_lookup_end_time,
-            connect_end_microseconds: if used_tls {
-                secure_connect_end_time
-            } else {
+            connect_start_microseconds: connect_start_time,
+            connect_end_microseconds: connection_end_time,
+            secure_connect_start_microseconds: if secure_connect_end_time != 0 {
                 connect_end_time
+            } else {
+                0
             },
-            secure_connect_start_microseconds: if used_tls { connect_end_time } else { 0 },
             request_start_microseconds: request_start_time,
             request_end_microseconds: request_end_time,
             response_start_microseconds: response_start_time,

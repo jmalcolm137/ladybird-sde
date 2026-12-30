@@ -109,12 +109,12 @@ pub const MAX_DATA_REDIRECT_URL_LENGTH: usize = 512 * 1024;
 pub const DATA_REDIRECT_TYPES: [&str; 6] = ["font", "image", "imageset", "media", "stylesheet", "xmlhttprequest"];
 
 /// The most headers that a blocking listener may give a request or a response, and the longest name and value of one.
-const MAX_HEADER_COUNT: usize = 1000;
-const MAX_HEADER_NAME_LENGTH: usize = 1024;
-const MAX_HEADER_VALUE_LENGTH: usize = 64 * 1024;
+pub(super) const MAX_HEADER_COUNT: usize = 1000;
+pub(super) const MAX_HEADER_NAME_LENGTH: usize = 1024;
+pub(super) const MAX_HEADER_VALUE_LENGTH: usize = 64 * 1024;
 
 /// The headers of a request that RequestServer manages itself, which a listener may not set.
-const MANAGED_REQUEST_HEADERS: [&str; 9] = [
+pub(super) const MANAGED_REQUEST_HEADERS: [&str; 9] = [
     "connection",
     "content-length",
     "host",
@@ -154,6 +154,28 @@ struct Listener {
     with_request_body: bool,
 }
 
+/// The tab and the window of a request, and whether it's of a private window.
+#[derive(Clone, Copy)]
+pub struct RequestPlace {
+    pub tab_id: i64,
+    pub window_id: i64,
+    pub incognito: bool,
+}
+
+impl Listener {
+    /// Whether the event of the request goes to the listener, of an extension that may see the request.
+    fn matches(&self, event: &str, url: &Url, resource_type: &str, place: RequestPlace) -> bool {
+        self.event == event
+            && self.urls.matches(url)
+            && self
+                .types
+                .is_none_or(|types| resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0))
+            && self.tab_id.is_none_or(|tab_id| tab_id == place.tab_id)
+            && self.window_id.is_none_or(|window_id| window_id == place.window_id)
+            && self.incognito.is_none_or(|incognito| incognito == place.incognito)
+    }
+}
+
 /// A request that the extension may see, as RequestServer described it.
 pub struct RequestInfo<'a> {
     pub web_request_id: u64,
@@ -162,6 +184,7 @@ pub struct RequestInfo<'a> {
     pub resource_type: &'a str,
     /// The URL of the document that the request is for, if there is one.
     pub document_url: Option<&'a str>,
+    pub parent_document_url: Option<&'a str>,
     /// The headers of the request, for onBeforeSendHeaders.
     pub request_headers: &'a [Header],
     /// The status code and the headers of the response, for onHeadersReceived and the events after it.
@@ -668,9 +691,11 @@ impl WebRequestListeners {
     }
 
     /// Forgets the listeners of each document that is not one of the documents, which are those of the extension that
-    /// are still active.
-    pub fn retain_documents(&mut self, documents: &[DocumentKey]) {
+    /// are still active. Returns whether it forgot any.
+    pub fn retain_documents(&mut self, documents: &[DocumentKey]) -> bool {
+        let count_before = self.listeners.len();
         self.listeners.retain(|document, _| documents.contains(document));
+        self.listeners.len() != count_before
     }
 
     /// Whether a page of the extension has a listener of any event.
@@ -764,6 +789,28 @@ impl WebRequestListeners {
             && self.may_see_request(&url, document_url.as_ref(), normalized_resource_type(resource_type))
     }
 
+    /// Whether the event of the request goes to any listener.
+    pub fn has_recipients(
+        &self,
+        event: &str,
+        url: &str,
+        resource_type: &str,
+        document_url: Option<&str>,
+        place: RequestPlace,
+    ) -> bool {
+        let Some(url) = parse_url(url) else {
+            return false;
+        };
+        let document_url = document_url.and_then(parse_url);
+        let resource_type = normalized_resource_type(resource_type);
+        self.may_see_request(&url, document_url.as_ref(), resource_type)
+            && self
+                .listeners
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|listener| listener.matches(event, &url, resource_type, place))
+    }
+
     /// The listeners that the event of the request goes to, by document.
     pub fn recipients(&self, event: &str, request: &RequestInfo) -> Vec<Recipient> {
         let Some(url) = parse_url(request.url) else {
@@ -797,7 +844,13 @@ impl WebRequestListeners {
         //          origin with initiator. Extensions read whichever their browser has. A top-level navigation has no
         //          document yet, only the one that started it.
         if may_see_document && let Some(document_url) = request.document_url {
-            if resource_type != "main_frame" {
+            if resource_type == "sub_frame" {
+                if let Some(parent) = request.parent_document_url
+                    && parse_url(parent).is_some_and(|url| self.may_see_document(&url))
+                {
+                    details.insert("documentUrl".to_owned(), json!(parent));
+                }
+            } else if resource_type != "main_frame" {
                 details.insert("documentUrl".to_owned(), json!(document_url));
             }
             details.insert("originUrl".to_owned(), json!(document_url));
@@ -875,6 +928,11 @@ impl WebRequestListeners {
                 details
             });
 
+        let place = RequestPlace {
+            tab_id: request.tab_id,
+            window_id: request.window_id,
+            incognito: request.incognito,
+        };
         let mut recipients = Vec::new();
         for (document, listeners) in &self.listeners {
             for (blocking, with_headers, with_request_body) in [
@@ -888,21 +946,10 @@ impl WebRequestListeners {
                 let ids: Vec<u64> = listeners
                     .iter()
                     .filter(|(_, listener)| {
-                        listener.event == event
-                            && listener.blocking == blocking
+                        listener.blocking == blocking
                             && listener.with_headers == with_headers
                             && (listener.with_request_body && details_with_request_body.is_some()) == with_request_body
-                            && listener.urls.matches(&url)
-                            && listener.types.is_none_or(|types| {
-                                resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0)
-                            })
-                            && listener.tab_id.is_none_or(|tab_id| tab_id == request.tab_id)
-                            && listener
-                                .window_id
-                                .is_none_or(|window_id| window_id == request.window_id)
-                            && listener
-                                .incognito
-                                .is_none_or(|incognito| incognito == request.incognito)
+                            && listener.matches(event, &url, resource_type, place)
                     })
                     .map(|(id, _)| *id)
                     .collect();
@@ -959,7 +1006,7 @@ fn challenge_of(headers: &[Header], is_proxy: bool) -> (String, Option<String>) 
 /// The requestBody of the details of onBeforeRequest, with the bytes of a body that is not a form in base64, which the
 /// pages of the extension decode to an ArrayBuffer.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRequest#requestbody
-pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8]) -> String) -> Value {
+pub fn request_body_json(request_body: &RequestBody) -> Value {
     match request_body {
         RequestBody::FormData(pairs) => {
             let mut form_data = Map::new();
@@ -971,7 +1018,8 @@ pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8
             json!({ "formData": form_data })
         }
         RequestBody::Raw { bytes, original_size } => {
-            let mut chunk = json!({ "bytes": encode_base64(bytes) });
+            let mut chunk =
+                json!({ "bytes": ak::base64::encode_to_string(bytes, ak::base64::Alphabet::Standard, false) });
             // INTEROP: A body over the limit is cut, and says so, as other browsers do.
             if *original_size > bytes.len() as u64
                 && let Value::Object(chunk) = &mut chunk
@@ -999,7 +1047,7 @@ fn headers_json(headers: &[Header]) -> Value {
 }
 
 // https://httpwg.org/specs/rfc9110.html#tokens
-fn is_token(bytes: &[u8]) -> bool {
+pub(super) fn is_token(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes
             .iter()
@@ -1007,7 +1055,7 @@ fn is_token(bytes: &[u8]) -> bool {
 }
 
 // https://httpwg.org/specs/rfc9110.html#fields.values
-fn is_field_value(bytes: &[u8]) -> bool {
+pub(super) fn is_field_value(bytes: &[u8]) -> bool {
     !bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | b'\0'))
 }
 
@@ -1220,6 +1268,7 @@ mod tests {
             method: "GET",
             resource_type,
             document_url,
+            parent_document_url: None,
             request_headers: &[],
             status_code: None,
             status_line: "",
@@ -1239,8 +1288,21 @@ mod tests {
     }
 
     fn recipient_ids(listeners: &WebRequestListeners, request: &RequestInfo) -> Vec<(bool, Value)> {
-        listeners
-            .recipients("onBeforeRequest", request)
+        let recipients = listeners.recipients("onBeforeRequest", request);
+        let place = RequestPlace {
+            tab_id: request.tab_id,
+            window_id: request.window_id,
+            incognito: request.incognito,
+        };
+        let has_recipients = listeners.has_recipients(
+            "onBeforeRequest",
+            request.url,
+            request.resource_type,
+            request.document_url,
+            place,
+        );
+        assert_eq!(has_recipients, !recipients.is_empty());
+        recipients
             .into_iter()
             .map(|recipient| {
                 let arguments: Value = serde_json::from_str(&recipient.arguments_json).unwrap();
@@ -1344,6 +1406,19 @@ mod tests {
             serde_json::from_str(&listeners.recipients("onBeforeRequest", &navigation)[0].arguments_json).unwrap();
         assert!(details[1].get("documentUrl").is_none());
         assert_eq!(details[1]["originUrl"], "https://b.example.com/page");
+        let subframe = RequestInfo {
+            parent_document_url: Some("https://page.org/"),
+            ..request(
+                "https://a.example.com/",
+                "sub_frame",
+                Some("https://b.example.com/page"),
+            )
+        };
+        let details: Value =
+            serde_json::from_str(&listeners.recipients("onBeforeRequest", &subframe)[0].arguments_json).unwrap();
+        assert!(details[1].get("documentUrl").is_none());
+        assert_eq!(details[1]["originUrl"], "https://b.example.com/page");
+        assert_eq!(details[1]["initiator"], "https://b.example.com");
         // A type that the API does not have.
         let unknown_type = request("https://a.example.com/x.js", "nothing", None);
         let details: Value =
@@ -1376,7 +1451,10 @@ mod tests {
 
         assert!(listeners.handle(DOCUMENT, "removeListener", &[json!(1)]).is_ok());
         assert!(recipient_ids(&listeners, &image).is_empty());
-        listeners.retain_documents(&[]);
+        assert!(!listeners.retain_documents(&[DOCUMENT]));
+        assert!(!recipient_ids(&listeners, &script).is_empty());
+        assert!(listeners.retain_documents(&[]));
+        assert!(!listeners.retain_documents(&[]));
         assert!(recipient_ids(&listeners, &script).is_empty());
     }
 
@@ -2091,10 +2169,10 @@ mod tests {
         }
         assert_eq!(listeners.request_body_url_patterns(), ["*://a.example.com/form"]);
 
-        let body = request_body_json(
-            &RequestBody::FormData(vec![("a".into(), "1".into()), ("a".into(), "2".into())]),
-            &|_| unreachable!(),
-        );
+        let body = request_body_json(&RequestBody::FormData(vec![
+            ("a".into(), "1".into()),
+            ("a".into(), "2".into()),
+        ]));
         assert_eq!(body, json!({ "formData": { "a": ["1", "2"] } }));
         let details_of = |request: &RequestInfo| -> Vec<(Value, Option<Value>)> {
             listeners
@@ -2141,29 +2219,22 @@ mod tests {
 
     #[test]
     fn raw_request_bodies_say_whether_they_were_cut() {
-        let encode = |bytes: &[u8]| format!("<{}>", bytes.len());
         assert_eq!(
-            request_body_json(
-                &RequestBody::Raw {
-                    bytes: vec![1, 2],
-                    original_size: 2
-                },
-                &encode
-            ),
-            json!({ "raw": [{ "bytes": "<2>" }] })
+            request_body_json(&RequestBody::Raw {
+                bytes: vec![1, 2],
+                original_size: 2,
+            }),
+            json!({ "raw": [{ "bytes": "AQI=" }] })
         );
         assert_eq!(
-            request_body_json(
-                &RequestBody::Raw {
-                    bytes: vec![1, 2],
-                    original_size: 9
-                },
-                &encode
-            ),
-            json!({ "raw": [{ "bytes": "<2>", "truncated": true, "originalSize": 9 }] })
+            request_body_json(&RequestBody::Raw {
+                bytes: vec![1, 2],
+                original_size: 9,
+            }),
+            json!({ "raw": [{ "bytes": "AQI=", "truncated": true, "originalSize": 9 }] })
         );
         assert_eq!(
-            request_body_json(&RequestBody::Error("Form data is too large"), &encode),
+            request_body_json(&RequestBody::Error("Form data is too large")),
             json!({ "error": "Form data is too large" })
         );
     }

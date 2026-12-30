@@ -9,6 +9,7 @@
 
 use super::Shared;
 use super::child_windows::{create_child_window, destroy_child_window};
+use super::surface::CompositionTexture;
 use super::swap_chain::CompositionSwapChain;
 use crate::presenting::{rect_of_size, size_of};
 use crate::surfaces::presentable_surface::{PresentableSurface, PresentableSurfaceLease};
@@ -27,8 +28,8 @@ use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
     DCOMPOSITION_BORDER_MODE_SOFT, DCOMPOSITION_OPACITY_MODE_LAYER, DCOMPOSITION_OPACITY_MODE_MULTIPLY,
-    IDCompositionClip, IDCompositionRectangleClip, IDCompositionTarget, IDCompositionTexture, IDCompositionVisual,
-    IDCompositionVisual2, IDCompositionVisual3,
+    IDCompositionClip, IDCompositionRectangleClip, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
+    IDCompositionVisual3,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
@@ -137,11 +138,24 @@ pub(super) struct Visuals {
     rounded_clip_visual_and_clip: Option<(IDCompositionVisual2, IDCompositionRectangleClip)>,
     swap_chain: Option<CompositionSwapChain>,
     content: Option<PresentableSurfaceLease>,
-    content_visual_shows_composition_texture_of_surface: bool,
+    /// What the content visual shows `content` by, where it needs no copy of the surface.
+    composition_texture: Option<Rc<CompositionTexture>>,
     /// What a group, a tile or a color was last shown with, so that a frame sets only what it changes.
     shown_group: Option<Group>,
     shown_rect: Option<IntRect>,
     shown_color: Option<Color>,
+}
+
+/// What the frame's visual shows a store by.
+enum ShownStore {
+    /// The window server reads the store as it is, so a commit that shows another one changes the sublayers above it at
+    /// the same time.
+    AsItIs {
+        composition_texture: Rc<CompositionTexture>,
+        _store: PresentableSurfaceLease,
+    },
+    /// The store is copied into a swap chain, which presents in no order with the commits that change the sublayers.
+    CopiedInto(CompositionSwapChain),
 }
 
 /// The visuals of the frame, and what the sublayers of the frame are shown with.
@@ -157,7 +171,7 @@ pub(super) struct LayerState {
     target: Option<IDCompositionTarget>,
     // The visual that the target shows, which holds the frame's visual.
     _root_visual: IDCompositionVisual2,
-    frame_swap_chain: Option<CompositionSwapChain>,
+    shown_store: Option<ShownStore>,
     sublayers: ShownSublayers<Visuals>,
     painted_size: IntSize,
     window_size: IntSize,
@@ -205,7 +219,7 @@ impl DirectCompositionRemoteLayer {
                 window,
                 target: Some(target),
                 _root_visual: root_visual,
-                frame_swap_chain: None,
+                shown_store: None,
                 sublayers: ShownSublayers::default(),
                 painted_size: IntSize::default(),
                 window_size: IntSize::default(),
@@ -224,12 +238,12 @@ impl Drop for DirectCompositionRemoteLayer {
     fn drop(&mut self) {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
+        state.stop_showing_store();
         state.sublayers.stop_showing_all(&mut state.natives);
         if let Some(target) = state.target.take() {
             // SAFETY: The target is live.
             let _ = unsafe { target.SetRoot(None) };
         }
-        state.frame_swap_chain = None;
         state.natives.shared.commit();
         destroy_child_window(state.window);
     }
@@ -260,9 +274,8 @@ impl RemoteLayer for DirectCompositionRemoteLayer {
     fn show_frame(&self, frame: Frame) -> bool {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        if let Some(store) = &frame.store {
-            let store = store.surface();
-            let store_size = store.size();
+        if let Some(store) = frame.store {
+            let store_size = store.surface().size();
             let painted_size = IntSize {
                 width: frame.painted_size.width.min(store_size.width),
                 height: frame.painted_size.height.min(store_size.height),
@@ -270,25 +283,7 @@ impl RemoteLayer for DirectCompositionRemoteLayer {
             if painted_size.is_empty() {
                 return true;
             }
-            if state.frame_swap_chain.is_none() {
-                match CompositionSwapChain::create(&state.natives.shared, painted_size, DXGI_ALPHA_MODE_IGNORE) {
-                    Ok(swap_chain) => {
-                        // SAFETY: The visual and the swap chain are live.
-                        let _ = unsafe { state.natives.frame_visual.SetContent(&swap_chain.content()) };
-                        state.frame_swap_chain = Some(swap_chain);
-                    }
-                    Err(error) => {
-                        ak::warnln!("Compositor: Unable to create the swap chain of a remote layer: {error}");
-                        state.stop_showing_frame();
-                        return false;
-                    }
-                }
-            }
-            let swap_chain = state
-                .frame_swap_chain
-                .as_mut()
-                .expect("a swap chain the frame is shown in");
-            if let Err(error) = swap_chain.draw(store.painting_surface(), painted_size) {
+            if let Err(error) = state.show_store(store, painted_size) {
                 ak::warnln!("Compositor: Unable to show a frame in a remote layer: {error}");
                 state.stop_showing_frame();
                 return false;
@@ -298,7 +293,7 @@ impl RemoteLayer for DirectCompositionRemoteLayer {
             if frame.painted_size.is_empty() {
                 return true;
             }
-            if state.frame_swap_chain.is_some() {
+            if state.shown_store.is_some() {
                 state.stop_showing_store();
             }
             state.painted_size = frame.painted_size;
@@ -327,10 +322,46 @@ impl RemoteLayer for DirectCompositionRemoteLayer {
 }
 
 impl LayerState {
+    fn show_store(&mut self, store: PresentableSurfaceLease, painted_size: IntSize) -> windows::core::Result<()> {
+        // A store can be larger than the frame painted into it, which the clip of the frame's visual cuts off.
+        let rect_of_store = rect_of_size(store.surface().size());
+        if let Some(composition_texture) =
+            self.natives
+                .composition_texture_of(store.surface(), DXGI_ALPHA_MODE_IGNORE, rect_of_store)
+        {
+            if let Some(ShownStore::AsItIs {
+                composition_texture: shown,
+                ..
+            }) = &self.shown_store
+                && Rc::ptr_eq(shown, &composition_texture)
+            {
+                return Ok(());
+            }
+            store.surface().did_hand_to_window_server();
+            // SAFETY: The visual and the texture are live.
+            unsafe { self.natives.frame_visual.SetContent(composition_texture.texture()) }?;
+            self.shown_store = Some(ShownStore::AsItIs {
+                composition_texture,
+                _store: store,
+            });
+            return Ok(());
+        }
+        if !matches!(self.shown_store, Some(ShownStore::CopiedInto(_))) {
+            let swap_chain = CompositionSwapChain::create(&self.natives.shared, painted_size, DXGI_ALPHA_MODE_IGNORE)?;
+            // SAFETY: The visual and the swap chain are live.
+            unsafe { self.natives.frame_visual.SetContent(&swap_chain.content()) }?;
+            self.shown_store = Some(ShownStore::CopiedInto(swap_chain));
+        }
+        let Some(ShownStore::CopiedInto(swap_chain)) = &mut self.shown_store else {
+            unreachable!("the store is copied into a swap chain");
+        };
+        swap_chain.draw(store.surface().painting_surface(), painted_size)
+    }
+
     fn stop_showing_store(&mut self) {
         // SAFETY: The visual is live.
         let _ = unsafe { self.natives.frame_visual.SetContent(None) };
-        self.frame_swap_chain = None;
+        self.shown_store = None;
     }
 
     fn stop_showing_frame(&mut self) {
@@ -440,12 +471,12 @@ impl LayerState {
             }
             self.window_is_shown = window_is_to_show;
         }
-        if let Some(swap_chain) = &mut self.frame_swap_chain {
-            swap_chain.show_drawing();
+        if let Some(ShownStore::CopiedInto(swap_chain)) = &mut self.shown_store {
+            swap_chain.show_drawing(&self.natives.shared);
         }
         self.sublayers.for_each_native_mut(|visuals| {
             if let Some(swap_chain) = &mut visuals.swap_chain {
-                swap_chain.show_drawing();
+                swap_chain.show_drawing(&self.natives.shared);
             }
         });
     }
@@ -457,11 +488,11 @@ impl Natives {
         surface: &PresentableSurface,
         alpha_mode: DXGI_ALPHA_MODE,
         source_rect: IntRect,
-    ) -> Option<IDCompositionTexture> {
+    ) -> Option<Rc<CompositionTexture>> {
         let device = self.shared.device_showing_composition_textures.as_ref()?;
         surface
             .shared_texture()?
-            .composition_texture_shown_by(self.shared.id, device, alpha_mode, source_rect)
+            .composition_texture_showing(source_rect, alpha_mode, self.shared.id, device)
     }
 
     fn create_visuals(&mut self, kind: SublayerKind) -> windows::core::Result<Visuals> {
@@ -475,7 +506,7 @@ impl Natives {
             rounded_clip_visual_and_clip: None,
             swap_chain: None,
             content: None,
-            content_visual_shows_composition_texture_of_surface: false,
+            composition_texture: None,
             shown_group: None,
             shown_rect: None,
             shown_color: None,
@@ -612,8 +643,8 @@ impl Natives {
             visuals.swap_chain = None;
             surface.did_hand_to_window_server();
             // SAFETY: The visual and the texture are live.
-            unsafe { content_visual.SetContent(&composition_texture) }?;
-            visuals.content_visual_shows_composition_texture_of_surface = true;
+            unsafe { content_visual.SetContent(composition_texture.texture()) }?;
+            visuals.composition_texture = Some(composition_texture);
         } else {
             if visuals.swap_chain.is_none() {
                 let swap_chain =
@@ -621,7 +652,7 @@ impl Natives {
                 // SAFETY: The visual and the swap chain are live.
                 unsafe { content_visual.SetContent(&swap_chain.content()) }?;
                 visuals.swap_chain = Some(swap_chain);
-                visuals.content_visual_shows_composition_texture_of_surface = false;
+                visuals.composition_texture = None;
             }
             visuals
                 .swap_chain
@@ -697,9 +728,11 @@ impl Natives {
         every_pixel_is_opaque: bool,
     ) {
         let tile_visual = visuals.outermost_visual.clone();
-        let surface_size = surface.surface().size();
-        let shown_surface_size = visuals.content.as_ref().map(|shown| shown.surface().size());
-        if visuals.shown_rect != Some(rect) || shown_surface_size != Some(surface_size) {
+        let shown_rect_in_surface = visuals
+            .composition_texture
+            .as_ref()
+            .map(|composition_texture| composition_texture.source_rect());
+        if visuals.shown_rect != Some(rect) || shown_rect_in_surface.map(size_of) != Some(size_of(rect_in_surface)) {
             let matrix = matrix_placing_content_of_size_at(size_of(rect_in_surface), rect);
             // SAFETY: The visual is live.
             let _ = unsafe { tile_visual.SetTransform2(&raw const matrix) };
@@ -711,27 +744,26 @@ impl Natives {
             DXGI_ALPHA_MODE_PREMULTIPLIED
         };
         let composition_texture = self.composition_texture_of(surface.surface(), alpha_mode, rect_in_surface);
-        if visuals
-            .content
-            .as_ref()
-            .is_some_and(|shown| Rc::ptr_eq(shown.surface(), surface.surface()))
-        {
-            return;
-        }
         let Some(composition_texture) = composition_texture else {
             ak::warnln!("Compositor: The window server cannot show the surface of a tile");
-            if visuals.content_visual_shows_composition_texture_of_surface {
+            if visuals.composition_texture.take().is_some() {
                 // SAFETY: The visual is live.
                 let _ = unsafe { tile_visual.SetContent(None) };
-                visuals.content_visual_shows_composition_texture_of_surface = false;
             }
             visuals.content = None;
             return;
         };
+        if visuals
+            .composition_texture
+            .as_ref()
+            .is_some_and(|shown| Rc::ptr_eq(shown, &composition_texture))
+        {
+            return;
+        }
         surface.surface().did_hand_to_window_server();
         // SAFETY: The visual and the texture are live.
-        let _ = unsafe { tile_visual.SetContent(&composition_texture) };
-        visuals.content_visual_shows_composition_texture_of_surface = true;
+        let _ = unsafe { tile_visual.SetContent(composition_texture.texture()) };
+        visuals.composition_texture = Some(composition_texture);
         visuals.content = Some(surface);
     }
 
@@ -793,7 +825,7 @@ impl NativeSublayers for Natives {
     /// A composition texture reads as available again only once no visual has it as its content, not even one that is
     /// no longer in the tree, so a sublayer takes it out of its visual before the visual goes.
     fn stop_showing(&mut self, visuals: Visuals) {
-        if visuals.content_visual_shows_composition_texture_of_surface
+        if visuals.composition_texture.is_some()
             && let Some(content_visual) = &visuals.content_visual
         {
             // SAFETY: The visual is live.

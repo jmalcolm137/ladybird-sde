@@ -10,7 +10,6 @@
 #include <LibGC/Heap.h>
 #include <LibGC/RootVector.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Geolocation/GeolocationCoordinates.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/History.h>
@@ -51,7 +50,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     // NB: A traversable with no owning process, such as an SVG image's, mints its own entry
     auto initial_entry = initial_history_entry_from_owner.has_value()
         ? initial_history_entry_from_owner.release_value()
-        : create_initial_session_history_entry_descriptor(page->client().allocate_cross_process_id(),
+        : create_initial_session_history_entry_descriptor(page->client().allocate_cross_process_id(), page->client().allocate_cross_process_id(),
               opener ? Optional<URL::URL> { opener->active_document()->base_url() } : Optional<URL::URL> {}, {});
 
     // 1. Let document be null.
@@ -71,7 +70,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     // 4. Let documentState be a new document state, with
     auto document_state = DocumentState::create(initial_entry.document_state.id);
 
-    // document: document (now owned by LocalNavigable::m_active_document, not DocumentState)
+    // document: document (now owned by the LocalNavigable, not DocumentState)
 
     // initiator origin: null if opener is null; otherwise, document's origin
     document_state->set_initiator_origin(opener ? document->origin() : Optional<URL::Origin> {});
@@ -89,7 +88,7 @@ GC::Ref<LocalTraversableNavigable> LocalTraversableNavigable::create_a_new_top_l
     auto traversable = GC::Heap::the().allocate<LocalTraversableNavigable>(page);
 
     // 6. Initialize the navigable traversable given documentState.
-    traversable->initialize_navigable(document_state, nullptr, *document, page->system_visibility_state());
+    traversable->initialize_navigable(document_state, initial_entry.directive_state_id, nullptr, *document, page->system_visibility_state());
 
     // 7. Let initialHistoryEntry be traversable's active session history entry.
     auto initial_history_entry = traversable->active_session_history_entry();
@@ -201,7 +200,6 @@ void LocalTraversableNavigable::reset_session_history_for_testing()
 
     active_entry->set_step(0);
     set_active_session_history_entry(active_entry);
-    set_current_session_history_entry(active_entry);
     m_session_history_entry_count = 1;
 
     auto document = active_document();

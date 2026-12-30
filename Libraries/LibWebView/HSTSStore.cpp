@@ -7,6 +7,7 @@
 #include <AK/Array.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Time.h>
+#include <AK/Vector.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/HSTSStore.h>
 
@@ -40,7 +41,9 @@ ErrorOr<NonnullOwnPtr<HSTSStore>> HSTSStore::create(Database::Database& database
     Statements statements {};
 
     statements.insert_policy = TRY(database.prepare_statement("INSERT OR REPLACE INTO HSTSPolicies (domain, expiry_time, include_sub_domains, last_observed_time) VALUES (?, ?, ?, ?);"sv));
+    statements.delete_policy = TRY(database.prepare_statement("DELETE FROM HSTSPolicies WHERE domain = ?;"sv));
     statements.delete_expired = TRY(database.prepare_statement("DELETE FROM HSTSPolicies WHERE (expiry_time < ?);"sv));
+    statements.delete_observed_since = TRY(database.prepare_statement("DELETE FROM HSTSPolicies WHERE last_observed_time >= ? OR expiry_time < ?;"sv));
     statements.select_all_policies = TRY(database.prepare_statement("SELECT domain, expiry_time, include_sub_domains, last_observed_time FROM HSTSPolicies;"sv));
 
     return adopt_own(*new HSTSStore { PersistedStorage { database, statements } });
@@ -121,7 +124,7 @@ void HSTSStore::store_policy(String const& domain, HTTP::HSTS::ParsedHSTSPolicy 
         };
     }
 
-    m_transient_storage.set_policy(domain.to_ascii_lowercase(), stored_policy);
+    m_transient_storage.set_policy(HTTP::HSTS::canonicalize_domain_name(domain), stored_policy);
     m_transient_storage.purge_expired_policies();
 }
 
@@ -134,7 +137,7 @@ bool HSTSStore::is_known_hsts_host(StringView domain)
     // For each Known HSTS Host's domain name, the comparison is done with the given domain name label-by-label
     // (comparing only labels) using an ASCII case-insensitive comparison beginning with the rightmost label,
     // and continuing right-to-left.
-    auto canonical = domain.to_ascii_lowercase_string();
+    auto canonical = HTTP::HSTS::canonicalize_domain_name(domain);
 
     // Congruent Match: If a label-for-label match between a Known HSTS Host's domain name and the given domain name
     // is found -- i.e., there are no further labels to compare -- then the given domain name congruently matches
@@ -163,15 +166,38 @@ bool HSTSStore::is_known_hsts_host(StringView domain)
     return false;
 }
 
-void HSTSStore::remove_policies_observed_since(UnixDateTime since)
+ErrorOr<void> HSTSStore::remove_policies_observed_since(UnixDateTime since)
 {
-    m_transient_storage.remove_policies_observed_since(since);
+    return m_transient_storage.remove_policies_observed_since(since, m_persisted_storage.ptr());
 }
 
 void HSTSStore::TransientStorage::set_policies(Policies policies)
 {
     m_policies = move(policies);
     purge_expired_policies();
+
+    // Lookups go by the canonical name of a domain, so a policy saved under a name with a trailing dot would never
+    // match.
+    Vector<String> names_with_trailing_dot;
+    for (auto const& [domain, policy] : m_policies) {
+        if (domain.bytes_as_string_view().ends_with('.'))
+            names_with_trailing_dot.append(domain);
+    }
+    for (auto const& domain : names_with_trailing_dot) {
+        auto policy = m_policies.take(domain).release_value();
+        auto canonical = HTTP::HSTS::canonicalize_domain_name(domain);
+        if (auto other = get_policy(canonical); other.has_value()) {
+            auto last_observed_time = max(policy.last_observed_time, other->last_observed_time);
+            if (other->expiry > policy.expiry || (other->expiry == policy.expiry && other->include_sub_domains))
+                policy = *other;
+            policy.last_observed_time = last_observed_time;
+        }
+        set_policy(canonical, policy);
+
+        // Saving the policy as expired has the next synchronization delete it from the database.
+        policy.expiry = UnixDateTime::earliest();
+        m_dirty_policies.set(domain, policy);
+    }
 }
 
 void HSTSStore::TransientStorage::restore_dirty_policy(String const& domain, StoredPolicy const& policy)
@@ -180,10 +206,12 @@ void HSTSStore::TransientStorage::restore_dirty_policy(String const& domain, Sto
     m_dirty_policies.ensure(domain, [&] { return policy; });
 }
 
-void HSTSStore::TransientStorage::set_policy(String const& domain, StoredPolicy const& policy)
+void HSTSStore::TransientStorage::set_policy(String const& domain, StoredPolicy policy)
 {
-    auto now = UnixDateTime::now();
-    if (policy.expiry < now && !m_policies.contains(domain))
+    // Like a lookup, a renewal after a clock rollback must leave the policy in range for a timed clear.
+    if (auto existing = get_policy(domain); existing.has_value())
+        policy.last_observed_time = max(policy.last_observed_time, existing->last_observed_time);
+    else if (policy.expiry < UnixDateTime::now())
         return;
 
     m_policies.set(domain, policy);
@@ -204,20 +232,37 @@ void HSTSStore::TransientStorage::update_last_observed_time(StringView domain)
     if (it == m_policies.end())
         return;
 
-    it->value.last_observed_time = UnixDateTime::now();
+    // A clock rollback must not move this policy out of a pending timed clear.
+    it->value.last_observed_time = max(it->value.last_observed_time, UnixDateTime::now());
     m_dirty_policies.set(it->key, it->value);
 }
 
-void HSTSStore::TransientStorage::remove_policies_observed_since(UnixDateTime since)
+ErrorOr<void> HSTSStore::TransientStorage::remove_policies_observed_since(UnixDateTime since, PersistedStorage* storage)
 {
-    for (auto& [domain, policy] : m_policies) {
-        if (policy.last_observed_time >= since) {
-            policy.expiry = UnixDateTime::earliest();
-            m_dirty_policies.set(domain, policy);
-        }
+    // The last observation may be newer than the one on disk. A policy that has already
+    // expired in memory may also still have an unexpired row there.
+    auto now = UnixDateTime::now();
+    auto should_remove = [&](auto const&, StoredPolicy const& policy) {
+        return policy.last_observed_time >= since || policy.expiry < now;
+    };
+    if (storage) {
+        TRY(storage->database->transaction([&]() -> ErrorOr<void> {
+            for (auto const& [domain, policy] : m_policies) {
+                if (should_remove(domain, policy))
+                    TRY(storage->database->try_execute_statement(storage->statements.delete_policy, {}, domain));
+            }
+            for (auto const& [domain, policy] : m_dirty_policies) {
+                if (!m_policies.contains(domain) && should_remove(domain, policy))
+                    TRY(storage->database->try_execute_statement(storage->statements.delete_policy, {}, domain));
+            }
+            // An expired policy evicted since the last sync can look unexpired on disk after a clock rollback.
+            return storage->database->try_execute_statement(storage->statements.delete_observed_since, {}, since, now);
+        }));
     }
 
-    purge_expired_policies();
+    m_policies.remove_all_matching(should_remove);
+    m_dirty_policies.remove_all_matching(should_remove);
+    return {};
 }
 
 UnixDateTime HSTSStore::TransientStorage::purge_expired_policies()

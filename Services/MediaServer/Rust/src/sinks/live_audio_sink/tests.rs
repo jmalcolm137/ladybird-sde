@@ -8,7 +8,7 @@ use super::*;
 use crate::sinks::audio_output_factory::test_support::*;
 use crate::tests::*;
 use libmedia_rust::media_time::MediaTimeProgression;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 // A live sink playing the producer's blocks on the clock, whose output is played by hand once it has data.
 struct LiveSinkFixture {
@@ -83,6 +83,36 @@ fn live_audio_sink_skips_audio_that_is_already_late() {
 
     let output = fixture.outputs.stream().render_heard_at(480, fixture.clock.anchor);
     assert_eq!(first_channel_at(&output, 0), 48_000.0);
+}
+
+// The input gives a pause in what it plays as blocks of silence, once it knows how long the pause was. By then they are
+// all late, and many more than the sink holds.
+#[test]
+fn live_audio_sink_plays_what_follows_a_long_pause_from_its_start() {
+    const BLOCK_LENGTH: usize = 2_048;
+    let event_loop = ManuallyPumpedEventLoop::create();
+    let producer = ScriptedAudioProducer::create(&[(48_000, 480)], PipelineStatus::Pending);
+    let fixture = LiveSinkFixture::new(&event_loop, milliseconds(1000), &producer);
+    let stream = fixture.outputs.stream();
+    let before_pause = stream.render_heard_at(480, fixture.clock.anchor);
+    assert_eq!(first_channel_at(&before_pause, 0), 48_000.0);
+
+    let end_of_pause = 48_000 + 480_000;
+    let during_pause = stream.render_heard_at(480, fixture.clock.anchor + milliseconds(9_990));
+    assert_eq!(first_channel_at(&during_pause, 479), 0.0);
+
+    producer.give_more_blocks(
+        (48_480..end_of_pause)
+            .step_by(BLOCK_LENGTH)
+            .map(|first_frame| (first_frame, BLOCK_LENGTH.min((end_of_pause - first_frame) as usize)))
+            .chain([(end_of_pause, 480)]),
+    );
+    let sink_has_queued_a_block = || !fixture.sink.output_thread_data.lock().blocks.is_empty();
+    assert!(event_loop.pump_until(sink_has_queued_a_block, TEST_TIME_LIMIT));
+
+    let after_pause = stream.render_heard_at(480, fixture.clock.anchor + milliseconds(10_000));
+    assert_eq!(first_channel_at(&after_pause, 0), 528_000.0);
+    assert_eq!(first_channel_at(&after_pause, 479), 528_479.0);
 }
 
 // A buffer is filled in whole frames, and what the sink says it wrote leaves out the samples past the last of them.
@@ -255,13 +285,7 @@ fn live_audio_sink_can_be_started_again_after_its_output_failed_to_open() {
         FakeOutputs::factory_for(outputs.clone(), event_loop.handle()),
     )
     .unwrap();
-    let error_count = Arc::new(AtomicUsize::new(0));
-    sink.set_on_audio_output_error(Some(Box::new({
-        let error_count = error_count.clone();
-        move |_| {
-            error_count.fetch_add(1, Ordering::SeqCst);
-        }
-    })));
+    let error_count = count_output_errors(&*sink);
 
     outputs.fail_to_open.store(true, Ordering::SeqCst);
     sink.start();
@@ -286,13 +310,7 @@ fn live_audio_sink_drops_an_output_whose_format_its_input_refused() {
         FakeOutputs::factory_for(outputs.clone(), event_loop.handle()),
     )
     .unwrap();
-    let error_count = Arc::new(AtomicUsize::new(0));
-    sink.set_on_audio_output_error(Some(Box::new({
-        let error_count = error_count.clone();
-        move |_| {
-            error_count.fetch_add(1, Ordering::SeqCst);
-        }
-    })));
+    let error_count = count_output_errors(&*sink);
     let producer = RecordingAudioProducer::create();
     let input: Arc<dyn AudioProducer> = producer.clone();
     sink.connect_input(&input).unwrap();

@@ -33,7 +33,8 @@ public:
 
     virtual ~IndexedDBStore() override = default;
 
-    virtual bool load(StringView storage_key, OnDatabase const&, OnRecord const&) override;
+    virtual bool load(StringView storage_key, size_t largest_value, OnDatabase const&, OnRecord const&) override;
+    virtual Optional<ByteBuffer> read_value(StringView storage_key, ReadonlyBytes database, u64 store, ReadonlyBytes key) override;
 
     virtual void begin_write(StringView storage_key, ReadonlyBytes database) override;
     virtual void put_metadata(ReadonlyBytes metadata) override;
@@ -42,11 +43,10 @@ public:
     virtual void delete_store(u64 store) override;
     virtual void delete_database() override;
     virtual bool end_write(bool durable) override;
+    virtual bool delete_storage_key(StringView storage_key) override;
 
-    Vector<String> storage_keys_written_since(UnixDateTime) const;
+    ErrorOr<Vector<String>> storage_keys_written_since(UnixDateTime) const;
     Vector<String> storage_keys_in_range(String const& first, String const& end) const;
-
-    bool delete_storage_key(StringView storage_key);
 
     // The bytes that the rows take, of every storage key, and of those whose databases changed at or after the time.
     Requests::CacheSizes estimate_size_written_since(UnixDateTime) const;
@@ -55,6 +55,7 @@ private:
     struct Statements {
         Database::StatementID select_databases { 0 };
         Database::StatementID select_records { 0 };
+        Database::StatementID select_value { 0 };
         Database::StatementID put_database { 0 };
         Database::StatementID put_record { 0 };
         Database::StatementID delete_record { 0 };
